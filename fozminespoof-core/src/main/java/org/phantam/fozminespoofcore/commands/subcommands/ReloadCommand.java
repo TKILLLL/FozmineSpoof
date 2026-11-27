@@ -1,8 +1,11 @@
 package org.phantam.fozminespoofcore.commands.subcommands;
 
 import org.bukkit.command.CommandSender;
+import org.bukkit.command.ConsoleCommandSender;
 import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofcore.FozmineSpoofCore;
+import org.phantam.fozminespoofcore.config.AiConfig;
+import org.phantam.fozminespoofcore.config.ChatConfig;
 import org.phantam.fozminespoofcore.config.ConfigManager;
 import org.phantam.fozminespoofcore.world.VoidWorldFactory;
 
@@ -42,11 +45,13 @@ public class ReloadCommand implements SubCommand {
         ConfigManager config = plugin.getConfigManager();
         DebugLogger.log(plugin.getLogger(), "ReloadCommand: executed by %s", sender.getName());
 
-        sender.sendMessage(config.getMessages().getOnlyMessage("system.prefix") + "§eReloading system configuration...");
+        String prefix = config.getMessages().getOnlyMessage("system.prefix");
+        sender.sendMessage(prefix + "§eReloading system configuration...");
 
         try {
             // 1. Reload config.yml & messages.yml
             config.reloadAllConfigs();
+            prefix = config.getMessages().getOnlyMessage("system.prefix");
             DebugLogger.log(plugin.getLogger(), "ReloadCommand: config reloaded");
 
             // 2. Ensure bot void world exists
@@ -78,6 +83,16 @@ public class ReloadCommand implements SubCommand {
                 DebugLogger.log(plugin.getLogger(), "ReloadCommand: AI personality manager reloaded");
             }
 
+            if (plugin.getAiTrafficController() != null) {
+                plugin.getAiTrafficController().reset();
+                DebugLogger.log(plugin.getLogger(), "ReloadCommand: AI traffic controller reset");
+            }
+
+            if (plugin.getAiChatProcessor() != null) {
+                plugin.getAiChatProcessor().resetRuntimeState();
+                DebugLogger.log(plugin.getLogger(), "ReloadCommand: AI chat runtime state reset");
+            }
+
             // 4. Restart Chat Scheduler with updated config
             if (plugin.getChatScheduler() != null) {
                 plugin.getChatScheduler().stop();
@@ -85,37 +100,69 @@ public class ReloadCommand implements SubCommand {
                 DebugLogger.log(plugin.getLogger(), "ReloadCommand: chat scheduler restarted");
             }
 
-            // 5. Reload Fake Player System & apply updated hide-in-tab packets via NMS bridge
+            // 5. Reload Fake Player System & reconcile AI helper bot strictly AFTER RAM cache refresh completes
+            Runnable postCacheSync = () -> {
+                if (plugin.getAiHelperBotManager() != null) {
+                    plugin.getAiHelperBotManager().updateHelperBot();
+                }
+                if (plugin.getChatTabCompleteListener() != null) {
+                    plugin.getChatTabCompleteListener().syncChatCompletionsForAllPlayers();
+                }
+            };
+
             if (plugin.getFakePlayerManager() != null) {
-                plugin.getFakePlayerManager().reloadSystem();
+                plugin.getFakePlayerManager().reloadSystem(postCacheSync);
                 if (plugin.getBridge() != null) {
                     plugin.getBridge().sendKeepAlivePackets(config.isHideInTab());
                 }
                 DebugLogger.log(plugin.getLogger(), "ReloadCommand: fake player system reloaded");
+            } else {
+                postCacheSync.run();
             }
 
-            // 6. Reload Lifecycle Manager & reconcile AI helper bot
+            // 6. Reload Lifecycle Manager
             if (plugin.getBotLifecycleManager() != null) {
                 plugin.getBotLifecycleManager().reload();
                 DebugLogger.log(plugin.getLogger(), "ReloadCommand: lifecycle manager reloaded");
-            }
-
-            if (plugin.getAiHelperBotManager() != null) {
-                plugin.getAiHelperBotManager().updateHelperBot();
             }
 
             // 7. Synchronize ProxySyncTask state with updated config
             plugin.syncProxyTaskState();
 
             sender.sendMessage(config.getMessages().getMessage("system.reload-success"));
+            reportChatStatusAndDiagnostics(sender, prefix, config.getChatConfig(), plugin.getAiConfig());
             DebugLogger.log(plugin.getLogger(), "ReloadCommand: reload completed successfully");
 
         } catch (Exception e) {
-            sender.sendMessage(config.getMessages().getOnlyMessage("system.prefix") +
-                    "§cA critical error occurred during reload. Check console.");
+            sender.sendMessage(prefix + "§cA critical error occurred during reload. Check console.");
             plugin.getLogger().severe("Error executing reload command:");
             e.printStackTrace();
             DebugLogger.log(plugin.getLogger(), "ReloadCommand: critical error: %s", e.getMessage());
+        }
+    }
+
+    private void reportChatStatusAndDiagnostics(CommandSender sender, String prefix, ChatConfig chatConfig, AiConfig aiConfig) {
+        if (chatConfig == null || !chatConfig.isEnabled()) {
+            sender.sendMessage(prefix + "§7Chat mode: §cDISABLED §8(chat-system.enable is false)");
+        } else if (chatConfig.isAiMode() && aiConfig != null) {
+            String helperInfo = (aiConfig.isAiHelpEnabled() && aiConfig.getAiHelpBotName() != null
+                    && !aiConfig.getAiHelpBotName().isBlank())
+                    ? "§8, Helper: §b" + aiConfig.getAiHelpBotName()
+                    : "";
+            sender.sendMessage(prefix + "§7Chat mode: §aAI §8(Provider: §b" + aiConfig.getModelProvider()
+                    + "§8, Model: §b" + aiConfig.getActiveModelName() + helperInfo + "§8)");
+        } else {
+            sender.sendMessage(prefix + "§7Chat mode: §eNORMAL §8(set chat-system.mode: \"ai\" in config.yml to enable AI)");
+        }
+
+        if (aiConfig != null) {
+            List<String> warnings = aiConfig.collectDiagnostics();
+            for (String warning : warnings) {
+                plugin.getLogger().warning("[AI] " + warning);
+                if (!(sender instanceof ConsoleCommandSender)) {
+                    sender.sendMessage(prefix + "§e⚠ " + warning);
+                }
+            }
         }
     }
 

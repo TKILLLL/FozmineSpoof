@@ -3,10 +3,12 @@ package org.phantam.fozminespoofcore.chat;
 import org.bukkit.scheduler.BukkitTask;
 import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofcore.FozmineSpoofCore;
+import org.phantam.fozminespoofcore.config.AiConfig;
 import org.phantam.fozminespoofcore.config.ChatConfig;
 import org.phantam.fozminespoofcore.config.ConfigManager;
 import org.phantam.fozminespoofcore.manager.FakePlayerManager;
 import org.phantam.fozminespoofcore.tasks.ChatTickerTask;
+import org.phantam.fozminespoofcore.utils.Range;
 
 import java.util.logging.Logger;
 
@@ -71,11 +73,23 @@ public class ChatScheduler {
             currentTask = null;
         }
 
-        long delayTicks = Math.max(1L, chatConfig.getRandomIntervalTicks());
+        long delayTicks = resolveNextDelayTicks();
         DebugLogger.log(logger, "ChatScheduler: Next chat cycle sleeping for %d ticks (%.2f seconds)", delayTicks, delayTicks / 20.0);
 
         ChatTickerTask task = new ChatTickerTask(plugin, chatConfig, botSelector, chatProcessor, messageLoader, this);
         this.currentTask = task.runTaskLater(plugin, delayTicks);
+    }
+
+    private long resolveNextDelayTicks() {
+        if (chatConfig != null && chatConfig.isAiMode()) {
+            AiConfig aiConfig = plugin.getAiConfig();
+            Range aiInterval = (aiConfig != null) ? aiConfig.getAiToAiIntervalSeconds() : null;
+            if (aiInterval != null) {
+                return Math.max(20L, aiInterval.getRandomTicks());
+            }
+            return Math.max(20L, new Range(45.0, 90.0).getRandomTicks());
+        }
+        return Math.max(1L, chatConfig.getRandomIntervalTicks());
     }
 
     public void stop() {

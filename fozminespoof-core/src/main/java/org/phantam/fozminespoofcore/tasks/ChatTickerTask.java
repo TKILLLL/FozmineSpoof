@@ -11,10 +11,11 @@ import org.phantam.fozminespoofcore.chat.ChatScheduler;
 import org.phantam.fozminespoofcore.chat.MessageLoader;
 import org.phantam.fozminespoofcore.config.AiConfig;
 import org.phantam.fozminespoofcore.config.ChatConfig;
+import org.phantam.fozminespoofcore.manager.FakePlayerManager;
 
 import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
-import java.util.stream.Collectors;
+import java.util.logging.Level;
 
 /**
  * Scheduled task executing periodic simulated chatter (AI-to-AI ambient banter or standard chat cycles).
@@ -53,6 +54,8 @@ public class ChatTickerTask extends BukkitRunnable {
             } else {
                 executeNormalChatCycle();
             }
+        } catch (Exception e) {
+            plugin.getLogger().log(Level.WARNING, "[ChatTickerTask] Error during chat cycle: " + e.getMessage(), e);
         } finally {
             if (plugin.isEnabled() && chatConfig != null && chatConfig.isEnabled()) {
                 scheduler.scheduleNextCycle();
@@ -60,13 +63,33 @@ public class ChatTickerTask extends BukkitRunnable {
         }
     }
 
+    private int countRealPlayers() {
+        FakePlayerManager fpm = plugin.getFakePlayerManager();
+        int realPlayers = 0;
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            if (player == null) {
+                continue;
+            }
+            if (fpm != null && fpm.isBotOnline(player.getName())) {
+                continue;
+            }
+            if (plugin.getBridge() != null && plugin.getBridge().isFakePlayer(player.getUniqueId())) {
+                continue;
+            }
+            realPlayers++;
+        }
+        return realPlayers;
+    }
+
     /**
      * Executes autonomous ambient conversation between simulated fake players.
      */
     private void executeAiToAiCycle() {
-        int totalOnline = Bukkit.getOnlinePlayers().size();
-        int botOnline = plugin.getFakePlayerManager().getOnlineBotsData().size();
-        int realPlayers = Math.max(0, totalOnline - botOnline);
+        if (plugin.getFakePlayerManager() == null) {
+            return;
+        }
+
+        int realPlayers = countRealPlayers();
 
         // Safeguard: Do not spend API tokens if real player count is below threshold
         if (realPlayers < chatConfig.getMinRealPlayers()) {
@@ -77,7 +100,7 @@ public class ChatTickerTask extends BukkitRunnable {
         }
 
         AiConfig aiConfig = plugin.getAiConfig();
-        if (aiConfig == null || !aiConfig.isAiToAiEnabled()) {
+        if (aiConfig == null || !aiConfig.isEnabled() || !aiConfig.isAiToAiEnabled()) {
             DebugLogger.log(plugin.getLogger(), "AiToAiCycle: Skipped. AI-to-AI mode is disabled in ai-chat-bot.yml");
             return;
         }
@@ -89,20 +112,11 @@ public class ChatTickerTask extends BukkitRunnable {
 
         // Probability check for initiating ambient banter
         double initiateChance = aiConfig.getAiToAiInitiateChance();
-        if (initiateChance <= 0.0 || ThreadLocalRandom.current().nextDouble() >= initiateChance) {
-            DebugLogger.log(plugin.getLogger(), "AiToAiCycle: Initiation probability roll failed.");
-            return;
-        }
-
-        // Select candidate bots, strictly excluding the dedicated AI Help support bot
-        String configuredHelpBot = aiConfig.isAiHelpEnabled() ? aiConfig.getAiHelpBotName() : null;
-        String helpBotName = (configuredHelpBot != null) ? configuredHelpBot : "";
-        List<Player> availableBots = botSelector.selectRandomBots(10).stream()
-                .filter(b -> helpBotName.isEmpty() || !b.getName().equalsIgnoreCase(helpBotName))
-                .collect(Collectors.toList());
-
-        if (availableBots.size() < 2) {
-            DebugLogger.log(plugin.getLogger(), "AiToAiCycle: Skipped. Need at least 2 non-support bots for conversation.");
+        double roll = ThreadLocalRandom.current().nextDouble();
+        if (initiateChance <= 0.0 || roll >= initiateChance) {
+            DebugLogger.log(plugin.getLogger(),
+                    "AiToAiCycle: Initiation probability roll failed (roll=%.3f >= chance=%.3f).",
+                    roll, initiateChance);
             return;
         }
 
@@ -110,22 +124,19 @@ public class ChatTickerTask extends BukkitRunnable {
             return;
         }
 
-        Player botA = availableBots.get(0);
-        Player botB = availableBots.get(1);
-
-        DebugLogger.log(plugin.getLogger(), "AiToAiCycle: Initiating autonomous conversation between %s and %s",
-                botA.getName(), botB.getName());
-
-        plugin.getAiChatProcessor().processAiToAiInitiationAsync(botA, botB);
+        DebugLogger.log(plugin.getLogger(), "AiToAiCycle: Triggering context-aware AI-to-AI conversations.");
+        plugin.getAiChatProcessor().triggerAiToAiConversations();
     }
 
     /**
      * Executes standard periodic chat broadcast using pre-loaded template phrases.
      */
     private void executeNormalChatCycle() {
-        int totalOnline = Bukkit.getOnlinePlayers().size();
-        int botOnline = plugin.getFakePlayerManager().getOnlineBotsData().size();
-        int realPlayers = Math.max(0, totalOnline - botOnline);
+        if (plugin.getFakePlayerManager() == null) {
+            return;
+        }
+
+        int realPlayers = countRealPlayers();
 
         if (realPlayers < chatConfig.getMinRealPlayers()) {
             DebugLogger.log(plugin.getLogger(),

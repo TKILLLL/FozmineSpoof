@@ -20,6 +20,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.logging.Level;
 
@@ -51,6 +52,12 @@ public class FakePlayerManager {
      * {@code PlayerList.remove} and MONITOR {@code PlayerQuitEvent} listeners complete first.
      */
     private final Set<UUID> pendingBridgeCleanup = ConcurrentHashMap.newKeySet();
+
+    /**
+     * Monotonic generation guard ensuring overlapping async database cache loads never apply stale snapshots
+     * or run stale completion callbacks out of order.
+     */
+    private final AtomicLong cacheLoadGeneration = new AtomicLong(0L);
 
     private final AddBotAction addAction;
     private final SpawnBotAction spawnAction;
@@ -93,14 +100,17 @@ public class FakePlayerManager {
         if (!plugin.isEnabled()) {
             return;
         }
+        final long generation = cacheLoadGeneration.incrementAndGet();
         Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+            Map<String, FakePlayerData> staged = null;
+            boolean loadedOk = false;
             try {
                 if (resetActiveFlags) {
                     database.resetAllActiveFlags();
                 }
 
                 Collection<FakePlayerData> all = database.loadAllPlayers();
-                Map<String, FakePlayerData> staged = new HashMap<>(all.size());
+                staged = new HashMap<>(all.size());
                 for (FakePlayerData data : all) {
                     if (data != null && data.getName() != null && data.getName().length() <= 16) {
                         String key = data.getName().toLowerCase(Locale.ROOT);
@@ -109,23 +119,39 @@ public class FakePlayerManager {
                         staged.put(key, effective);
                     }
                 }
-                // Preserve any online bot not yet written to DB
-                for (FakePlayerData online : registry.getOnlineData()) {
-                    if (online != null && online.getName() != null && online.getName().length() <= 16) {
-                        staged.putIfAbsent(online.getName().toLowerCase(Locale.ROOT), online.withActive(true));
-                    }
-                }
-
-                botCache.putAll(staged);
-                botCache.keySet().retainAll(staged.keySet());
-
-                plugin.getLogger().info("[FakePlayerManager] Cached " + botCache.size() + " bots into RAM.");
+                loadedOk = true;
             } catch (Exception e) {
                 plugin.getLogger().log(Level.SEVERE, "[FakePlayerManager] Error loading RAM cache: " + e.getMessage(), e);
-            } finally {
-                if (onComplete != null && plugin.isEnabled()) {
-                    Bukkit.getScheduler().runTask(plugin, onComplete);
-                }
+            }
+
+            final Map<String, FakePlayerData> finalStaged = staged;
+            final boolean finalLoadedOk = loadedOk;
+            if (plugin.isEnabled()) {
+                Bukkit.getScheduler().runTask(plugin, () -> {
+                    if (!plugin.isEnabled() || generation != cacheLoadGeneration.get()) {
+                        return;
+                    }
+                    if (finalLoadedOk && finalStaged != null) {
+                        // Preserve any online bot or bot currently in-flight spawning on the main thread
+                        for (FakePlayerData online : registry.getOnlineData()) {
+                            if (online != null && online.getName() != null && online.getName().length() <= 16) {
+                                finalStaged.put(online.getName().toLowerCase(Locale.ROOT), online.withActive(true));
+                            }
+                        }
+                        for (String inFlightKey : spawningInFlight) {
+                            FakePlayerData existing = botCache.get(inFlightKey);
+                            if (existing != null) {
+                                finalStaged.putIfAbsent(inFlightKey, existing);
+                            }
+                        }
+                        botCache.putAll(finalStaged);
+                        botCache.keySet().retainAll(finalStaged.keySet());
+                        plugin.getLogger().info("[FakePlayerManager] Cached " + botCache.size() + " bots into RAM.");
+                    }
+                    if (onComplete != null) {
+                        onComplete.run();
+                    }
+                });
             }
         });
     }
@@ -322,8 +348,18 @@ public class FakePlayerManager {
      * Reloads the bot system from the database and refreshes the RAM cache asynchronously.
      */
     public void reloadSystem() {
+        reloadSystem(null);
+    }
+
+    /**
+     * Reloads the bot system from the database, refreshes the RAM cache asynchronously,
+     * and invokes {@code onComplete} on the main thread after the RAM cache swap completes.
+     *
+     * @param onComplete optional main-thread callback executed strictly after cache refresh
+     */
+    public void reloadSystem(Runnable onComplete) {
         reloadAction.execute(null);
-        loadCacheFromDatabaseAsync(false, null);
+        loadCacheFromDatabaseAsync(false, onComplete);
     }
 
     private String resolveCanonicalName(String name) {
@@ -354,6 +390,10 @@ public class FakePlayerManager {
 
     public boolean isBotOnline(String name) {
         return registry.isOnline(name);
+    }
+
+    public boolean isBotSpawning(String name) {
+        return name != null && !name.isBlank() && spawningInFlight.contains(name.toLowerCase(Locale.ROOT));
     }
 
     /**

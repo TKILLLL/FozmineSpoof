@@ -1,28 +1,44 @@
 package org.phantam.fozminespoofcore.listener;
 
+import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.server.TabCompleteEvent;
+import org.bukkit.plugin.IllegalPluginAccessException;
 import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofcore.FozmineSpoofCore;
 import org.phantam.fozminespoofcore.config.AiConfig;
 import org.phantam.fozminespoofcore.utils.StringUtils;
 
+import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Tab Completion Listener for the AI Help Bot (ai-help.bot-name).
- * Only active when AI chat mode AND ai-help are enabled and the helper bot is online.
+ * Tab Completion Listener for the AI Help Bot ({@code ai-help.bot-name}).
+ * Synchronizes modern MC 1.19.1+ client-side chat completions ({@code @FozmineBot}) via Paper's
+ * {@code Player#addCustomChatCompletions} (with Spigot-safe reflection fallback) and augments
+ * {@code /msg} tab-completion when AI chat mode and ai-help are active.
  */
 public class ChatTabCompleteListener implements Listener {
 
     private final FozmineSpoofCore plugin;
+    private final Map<UUID, Set<String>> appliedCustomCompletions = new ConcurrentHashMap<>();
+
+    private static final Method ADD_CUSTOM_COMPLETIONS_METHOD = resolvePlayerCompletionsMethod("addCustomChatCompletions");
+    private static final Method REMOVE_CUSTOM_COMPLETIONS_METHOD = resolvePlayerCompletionsMethod("removeCustomChatCompletions");
 
     private static final Set<String> PM_COMMANDS = Set.of(
             "msg", "tell", "w", "whisper", "pm", "m", "emsg", "etell", "ewhisper", "t"
@@ -34,6 +50,127 @@ public class ChatTabCompleteListener implements Listener {
 
     public ChatTabCompleteListener(FozmineSpoofCore plugin) {
         this.plugin = plugin;
+    }
+
+    /**
+     * Synchronizes {@code @<helpBotName>} custom chat completions for all online real players.
+     * Safe to invoke after startup, helper bot spawn/despawn, and {@code /fp reload}.
+     */
+    public void syncChatCompletionsForAllPlayers() {
+        if (plugin == null || !plugin.isEnabled() || Bukkit.getServer() == null) {
+            return;
+        }
+        if (!Bukkit.isPrimaryThread()) {
+            try {
+                Bukkit.getScheduler().runTask(plugin, this::syncChatCompletionsForAllPlayers);
+            } catch (IllegalPluginAccessException ignored) {
+                // Plugin disabled concurrently
+            }
+            return;
+        }
+
+        Set<String> desired = computeDesiredCustomCompletions();
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            if (player == null || !player.isOnline() || isBotPlayer(player)) {
+                continue;
+            }
+            syncChatCompletionsForPlayer(player, desired);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onPlayerJoin(PlayerJoinEvent event) {
+        Player player = event.getPlayer();
+        if (player == null || isBotPlayer(player)) {
+            return;
+        }
+        syncChatCompletionsForPlayer(player, computeDesiredCustomCompletions());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onPlayerQuit(PlayerQuitEvent event) {
+        Player player = event.getPlayer();
+        if (player != null) {
+            appliedCustomCompletions.remove(player.getUniqueId());
+        }
+    }
+
+    private Set<String> computeDesiredCustomCompletions() {
+        AiConfig aiConfig = plugin.getAiConfig();
+        if (aiConfig == null || !aiConfig.isEnabled() || !aiConfig.isAiHelpEnabled()) {
+            return Collections.emptySet();
+        }
+        String helpBotName = aiConfig.getAiHelpBotName();
+        if (helpBotName == null || helpBotName.isBlank()) {
+            return Collections.emptySet();
+        }
+        if (plugin.getFakePlayerManager() == null || !plugin.getFakePlayerManager().isBotOnline(helpBotName)) {
+            return Collections.emptySet();
+        }
+        String tagPrefix = (aiConfig.getAiHelpTagPrefix() != null) ? aiConfig.getAiHelpTagPrefix() : "@";
+        String suggestion = tagPrefix.isEmpty() ? helpBotName : tagPrefix + helpBotName;
+        return Set.of(suggestion);
+    }
+
+    private void syncChatCompletionsForPlayer(Player player, Set<String> desired) {
+        UUID uuid = player.getUniqueId();
+        Set<String> previous = appliedCustomCompletions.getOrDefault(uuid, Collections.emptySet());
+
+        Set<String> toRemove = new LinkedHashSet<>();
+        for (String oldEntry : previous) {
+            if (!desired.contains(oldEntry)) {
+                toRemove.add(oldEntry);
+            }
+        }
+        Set<String> toAdd = new LinkedHashSet<>();
+        for (String newEntry : desired) {
+            if (!previous.contains(newEntry)) {
+                toAdd.add(newEntry);
+            }
+        }
+
+        if (!toRemove.isEmpty()) {
+            invokeCustomCompletions(REMOVE_CUSTOM_COMPLETIONS_METHOD, player, toRemove);
+        }
+        if (!toAdd.isEmpty()) {
+            invokeCustomCompletions(ADD_CUSTOM_COMPLETIONS_METHOD, player, toAdd);
+        }
+
+        if (desired.isEmpty()) {
+            appliedCustomCompletions.remove(uuid);
+        } else {
+            appliedCustomCompletions.put(uuid, Set.copyOf(desired));
+        }
+    }
+
+    private void invokeCustomCompletions(Method method, Player player, Collection<String> entries) {
+        if (method == null || player == null || entries == null || entries.isEmpty()) {
+            return;
+        }
+        try {
+            method.invoke(player, entries);
+        } catch (NoSuchMethodError | UnsupportedOperationException ignored) {
+            // Spigot / non-Paper runtimes without custom chat completion packet support
+        } catch (Exception e) {
+            if (plugin != null && plugin.getLogger() != null) {
+                DebugLogger.logFine(plugin.getLogger(), "ChatTabComplete: custom completion sync skipped: %s", e.getMessage());
+            }
+        }
+    }
+
+    private static Method resolvePlayerCompletionsMethod(String methodName) {
+        try {
+            return Player.class.getMethod(methodName, Collection.class);
+        } catch (NoSuchMethodException | SecurityException e) {
+            return null;
+        }
+    }
+
+    private boolean isBotPlayer(Player player) {
+        if (player == null) return true;
+        return (plugin.getBridge() != null && plugin.getBridge().isFakePlayer(player.getUniqueId()))
+                || player.hasMetadata("NPC")
+                || (plugin.getFakePlayerManager() != null && plugin.getFakePlayerManager().isBotOnline(player.getName()));
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
@@ -67,10 +204,18 @@ public class ChatTabCompleteListener implements Listener {
         handlePublicChatTab(event, buffer, tagPrefix, helpBotName, aiConfig);
     }
 
-    private void handlePublicChatTab(TabCompleteEvent event, String buffer, String tagPrefix, String helpBotName, AiConfig aiConfig) {
-        int lastPrefixIndex = tagPrefix.isEmpty() ? buffer.lastIndexOf(' ') + 1 : buffer.lastIndexOf(tagPrefix);
-
-        if (!tagPrefix.isEmpty()) {
+    void handlePublicChatTab(TabCompleteEvent event, String buffer, String tagPrefix, String helpBotName, AiConfig aiConfig) {
+        String afterPrefix;
+        if (tagPrefix.isEmpty()) {
+            int botMatchStart = findTrailingEmptyPrefixMentionStart(buffer, helpBotName);
+            if (botMatchStart != -1) {
+                afterPrefix = buffer.substring(botMatchStart);
+            } else {
+                int lastSpace = buffer.lastIndexOf(' ');
+                afterPrefix = (lastSpace == -1) ? buffer : buffer.substring(lastSpace + 1);
+            }
+        } else {
+            int lastPrefixIndex = buffer.lastIndexOf(tagPrefix);
             if (lastPrefixIndex == -1) {
                 return;
             }
@@ -78,9 +223,9 @@ public class ChatTabCompleteListener implements Listener {
             if (lastPrefixIndex > 0 && !Character.isWhitespace(buffer.charAt(lastPrefixIndex - 1))) {
                 return;
             }
+            afterPrefix = buffer.substring(lastPrefixIndex);
         }
 
-        String afterPrefix = (lastPrefixIndex != -1) ? buffer.substring(lastPrefixIndex) : buffer;
         int spaceIndex = afterPrefix.indexOf(' ');
 
         if (spaceIndex == -1) {
@@ -133,6 +278,25 @@ public class ChatTabCompleteListener implements Listener {
             DebugLogger.logFine(plugin.getLogger(), "ChatTabComplete: suggested %d knowledge-base questions for query '%s'",
                     suggestions.size(), questionToken);
         }
+    }
+
+    /**
+     * Locates the last standalone {@code "<helpBotName> "} mention in {@code buffer} when {@code tagPrefix} is empty.
+     */
+    static int findTrailingEmptyPrefixMentionStart(String buffer, String helpBotName) {
+        if (buffer == null || helpBotName == null || helpBotName.isBlank()) return -1;
+        String lowerBuf = buffer.toLowerCase(Locale.ROOT);
+        String target = helpBotName.toLowerCase(Locale.ROOT) + " ";
+        int searchFrom = lowerBuf.length();
+        while (searchFrom >= 0) {
+            int idx = lowerBuf.lastIndexOf(target, searchFrom);
+            if (idx == -1) return -1;
+            if (idx == 0 || Character.isWhitespace(lowerBuf.charAt(idx - 1))) {
+                return idx;
+            }
+            searchFrom = idx - 1;
+        }
+        return -1;
     }
 
     private List<String> getDynamicKnowledgeBaseQuestions(AiConfig aiConfig) {

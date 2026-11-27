@@ -7,12 +7,14 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.phantam.fozminespoofcore.FozmineSpoofCore;
+import org.phantam.fozminespoofcore.chat.ai.ServerContextTracker;
 import org.phantam.fozminespoofcore.config.ChatConfig;
 
 /**
  * Handles join/quit lifecycle hooks for fake players and real players.
  * Runs at HIGHEST priority to reliably suppress vanilla/plugin join and quit broadcasts when configured,
- * and identifies bots via the NMS bridge (which is populated before PlayerList.placeNewPlayer fires PlayerJoinEvent).
+ * feeds join/quit events into {@link ServerContextTracker}, and identifies bots via the NMS bridge
+ * (which is populated before PlayerList.placeNewPlayer fires PlayerJoinEvent).
  */
 public class BotJoinQuitListener implements Listener {
 
@@ -42,6 +44,8 @@ public class BotJoinQuitListener implements Listener {
                 return;
             }
 
+            recordContextEvent(name + " joined");
+
             ChatConfig chatConfig = plugin.getConfigManager().getChatConfig();
             if (chatConfig != null && chatConfig.isEnabled() && "ai".equalsIgnoreCase(chatConfig.getMode())) {
                 if (plugin.getAiPersonalityManager() != null) {
@@ -53,6 +57,8 @@ public class BotJoinQuitListener implements Listener {
                 plugin.getJoinChatProcessor().handleBotSessionJoin(player);
             }
         } else {
+            recordContextEvent(name + " joined");
+
             boolean isBotName = plugin.getFakePlayerManager() != null
                     && plugin.getFakePlayerManager().getBotData(name) != null;
 
@@ -85,6 +91,8 @@ public class BotJoinQuitListener implements Listener {
                 return;
             }
 
+            recordContextEvent(player.getName() + " left");
+
             if (plugin.getAiPersonalityManager() != null) {
                 plugin.getAiPersonalityManager().removeProfile(player.getName());
             }
@@ -101,9 +109,18 @@ public class BotJoinQuitListener implements Listener {
                 plugin.getFakePlayerManager().handleExternalQuit(player.getName());
             }
         } else {
+            recordContextEvent(player.getName() + " left");
+
             if (plugin.getJoinChatProcessor() != null) {
                 plugin.getJoinChatProcessor().pruneExpiredCooldowns();
             }
+        }
+    }
+
+    private void recordContextEvent(String summary) {
+        ServerContextTracker contextTracker = plugin.getServerContextTracker();
+        if (contextTracker != null && summary != null && !summary.isBlank()) {
+            contextTracker.recordEvent(summary);
         }
     }
 

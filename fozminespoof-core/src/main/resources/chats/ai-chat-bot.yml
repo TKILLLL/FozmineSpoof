@@ -6,6 +6,13 @@
 # Fully compatible with OpenAI GPT, Google Gemini, and Local LLM Endpoints (Ollama/vLLM).
 # Documentation & Support: https://github.com/TKILLLL/FozmineSpoof/wiki
 # ==================================================================================== #
+# IMPORTANT ACTIVATION REQUIREMENT:
+#   To activate AI chat, you MUST ALSO set the following in config.yml:
+#     chat-system:
+#       enable: true
+#       mode: "ai"
+#   Then run `/spoof reload` (or restart the server).
+# ==================================================================================== #
 
 ai-settings:
   # ---------------------------------------------------------------------------------- #
@@ -31,7 +38,7 @@ ai-settings:
       # Recommended Models: "gpt-4o-mini" (Cost/Speed optimal), "gpt-4o"
       model-name: "gpt-4o-mini"
       # Maximum token output limit per request
-      max-tokens: 128
+      max-tokens: 256
       # Temperature (0.0 to 1.0): Balances creativity and factual consistency
       temperature: 0.45
       # Penalties discourage repetitive phrasing, ensuring varied responses
@@ -40,9 +47,9 @@ ai-settings:
 
     # Google Gemini Provider Profile
     gemini:
-      # Recommended Models: "gemini-1.5-flash" (Ultra-low latency), "gemini-1.5-pro"
-      model-name: "gemini-1.5-flash"
-      max-tokens: 128
+      # Recommended Models: "gemini-2.5-flash" (Fast & balanced), "gemini-2.5-flash-lite" (Ultra-low latency)
+      model-name: "gemini-2.5-flash"
+      max-tokens: 256
       temperature: 0.45
 
     # Self-Hosted / Local LLM Profile (OpenAI v1 Compatible)
@@ -50,7 +57,7 @@ ai-settings:
       # Endpoint URL (Ollama: http://localhost:11434/v1 | LM Studio: http://localhost:1234/v1)
       api-url: "http://localhost:1234/v1"
       model-name: "your-local-model"
-      max-tokens: 128
+      max-tokens: 256
       temperature: 0.45
 
   # ---------------------------------------------------------------------------------- #
@@ -108,10 +115,10 @@ ai-settings:
     answer-in-same-world: false
     # Maximum hearing radius in blocks (-1 for infinite/global hearing range)
     max-hearing-distance: -1
-    # Server reference timezone
-    time-zone: "Asia/Ho_Chi_Minh"
-    # Active operational hours (Format: HH:mm-HH:mm). Prevents responses during unrealistic hours
-    active-hours: "06:00-02:00"
+    # Server reference timezone ("System", "UTC", "Asia/Ho_Chi_Minh", "America/New_York", etc.)
+    time-zone: "System"
+    # Active operational hours (Format: HH:mm-HH:mm). "00:00-24:00" = 24/7; overnight windows like "06:00-02:00" are supported.
+    active-hours: "00:00-24:00"
 
   # ---------------------------------------------------------------------------------- #
   # 5. TIMING, DELAYS & SIMULATION DYNAMICS                                            #
@@ -119,6 +126,10 @@ ai-settings:
   timing:
     # Base typing reaction delay in seconds (Format: "min-max")
     typing-delay: "1-3"
+    # Window in milliseconds to coalesce rapid consecutive player lines into one prompt
+    message-coalesce-ms: 1200
+    # Rolling sliding-window conversation memory (retains last N turns without locking players out)
+    max-history-turns: 6
     cooldowns:
       # Cooldown in seconds before a player can trigger another response from the same bot
       receiver: "15-30"
@@ -126,7 +137,7 @@ ai-settings:
       sender: "20-40"
       # Session memory expiration window after player inactivity
       conversation-expiry: "60-90"
-    # Maximum conversation turns per active session before the bot naturally disengages
+    # Legacy turn range (retained for backwards compatibility)
     max-responses-per-session: "3-4"
     # Terminate current interaction if another player mentions or tags the bot
     close-on-new-player-mention: true
@@ -139,17 +150,44 @@ ai-settings:
     player-to-ai:
       enabled: true
       # Base probability (0.0 to 1.0) of acknowledging initial mentions
-      response-chance: 0.20
+      response-chance: 0.85
+      # Probability (0.0 to 1.0) of replying when a player directly mentions a bot by name
+      direct-mention-chance: 0.95
       # Fuzzy matching similarity threshold (0.0 to 1.0) to catch misspelled bot names
       name-similarity-threshold: 0.80
+      # Open / general server chat participation (allows 1-2 bots to join unaddressed public chat)
+      general-chat:
+        enabled: true
+        # Probability (0.0 to 1.0) of replying to general statements in public chat
+        response-chance: 0.75
+        # Elevated probability (0.0 to 1.0) when a player asks a question in public chat
+        question-response-chance: 0.95
+        # Number of bots replying to a single general-chat message (Format: "min-max")
+        responders-count: "1-2"
+        # Stagger delay in seconds between multi-bot replies (Format: "min-max")
+        reply-delay-stagger: "2-5"
+        # Cooldown in seconds between general-chat triggers (Format: "min-max")
+        cooldown-seconds: "4-8"
 
     # Mode B: Ambient Autonomous Bot-to-Bot Chatter Engine
     ai-to-ai:
       enabled: false
-      # Periodic chance to trigger an organic conversation starter
-      initiate-chance: 0.05
-      # Probability that the targeted bot responds to the conversation starter
+      # Cadence in seconds between ambient AI-to-AI cycles when chat-system.mode is "ai" (Format: "min-max")
+      interval-seconds: "45-90"
+      # Probability (0.0 to 1.0) rolled each interval-seconds cycle to initiate ambient banter
+      initiate-chance: 0.75
+      # Probability that the targeted bot responds to the conversation starter (legacy fallback)
       response-chance: 0.40
+      # Number of concurrent disjoint bot conversation groups launched per cycle (Format: "min-max")
+      concurrent-groups: "1-2"
+      # Number of bots participating in each group conversation (Format: "min-max")
+      participants-per-group: "2-3"
+      # Total chat lines generated per group conversation in a single API call (Format: "min-max")
+      messages-per-group: "3-6"
+      # Delay in seconds between consecutive lines in a group conversation (Format: "min-max")
+      line-delay-seconds: "3-8"
+      # Inject live server world time, weather, online count, recent events, and recent chat into banter
+      context-aware: true
       # Optimized System Prompt for autonomous ambient banter starters
       initiation-prompt: |-
         [CONTEXT & ROLE]
@@ -181,6 +219,8 @@ ai-settings:
       bot-name: "FozmineBot"
       # Response probability for support queries
       response-chance: 1.0
+      # TTL in seconds to cache repeated AI-Help FAQ responses (<= 0 disables caching)
+      cache-ttl-seconds: 300
       # Public chat format template for support responses
       response-format: "&b@{bot} &8- &f{message}"
       # Prefix required to trigger the support bot in public chat (e.g., "@FozmineBot")
@@ -251,8 +291,19 @@ ai-settings:
     # Maximum allowed character count per incoming player message
     max-input-length: 80
 
-    # Rate Limiting Engine to stop token exhaustion attacks and spam
+    # Rate Limiting & Traffic Shaping Engine (smooth token buckets, global pacing, priority queue)
     rate-limiting:
+      # Per-player token bucket burst capacity (allows natural back-and-forth without abrupt lockouts)
+      burst-capacity: 6
+      # Continuous fractional token refill per minute per player (<= 0 disables per-player throttling)
+      refill-per-minute: 12
+      # Global outbound AI requests per minute across all players and ambient banter
+      global-requests-per-minute: 20
+      # Maximum concurrent in-flight AI provider HTTP requests
+      max-concurrent-requests: 3
+      # Maximum bounded priority-queue depth (HELP > PLAYER > AMBIENT)
+      max-queued-requests: 12
+      # Legacy fallback key (used only if refill-per-minute is removed)
       max-requests-per-minute: 2
       punishment:
         command:
@@ -274,7 +325,8 @@ ai-settings:
         - "cannot fulfill"
         - "gemini"
         - "chatgpt"
-        - "assistant"
+        - "ai assistant"
+        - "virtual assistant"
         - "i am an ai"
 
     # Input Firewall: Drops requests containing blacklisted phrases or prompt injection attempts

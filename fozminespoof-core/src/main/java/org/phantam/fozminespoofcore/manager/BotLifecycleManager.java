@@ -208,7 +208,7 @@ public class BotLifecycleManager {
             }
         }
         AiConfig aiConfig = plugin.getAiConfig();
-        if (aiConfig != null && aiConfig.isAiHelpEnabled()) {
+        if (aiConfig != null && aiConfig.isEnabled() && aiConfig.isAiHelpEnabled()) {
             String configuredHelper = aiConfig.getAiHelpBotName();
             if (configuredHelper != null && !configuredHelper.isBlank() && name.equalsIgnoreCase(configuredHelper)) {
                 return true;

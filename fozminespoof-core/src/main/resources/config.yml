@@ -168,7 +168,7 @@ chat-system:
   enable: true
 
   # Chat Engine Operating Mode:
-  #   "ai"     - Uses LLM Neural Simulation Engine (Configured in ai-chat-bot.yml).
+  #   "ai"     - Uses LLM Neural Simulation Engine (Configured in chats/ai-chat-bot.yml).
   #   "normal" - Uses deterministic keyword, greeting, and random-message systems.
   mode: "normal"
 
@@ -192,6 +192,7 @@ chat-system:
 
   # Chat Discussion Cycle Frequency (in Minutes):
   # Interval range between autonomous simulated conversation threads.
+  # Note: In "ai" mode, this interval also controls how often ai-to-ai banter rolls initiate-chance.
   interval-minutes: "5-15"
 
   # Active Bot Speaker Count per Chat Cycle

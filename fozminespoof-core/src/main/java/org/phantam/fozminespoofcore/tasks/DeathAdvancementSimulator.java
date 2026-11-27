@@ -75,7 +75,7 @@ public class DeathAdvancementSimulator extends BukkitRunnable {
         }
 
         AiConfig aiConfig = plugin.getAiConfig();
-        String helpBotName = (aiConfig != null && aiConfig.isAiHelpEnabled() && aiConfig.getAiHelpBotName() != null)
+        String helpBotName = (aiConfig != null && aiConfig.isEnabled() && aiConfig.isAiHelpEnabled() && aiConfig.getAiHelpBotName() != null)
                 ? aiConfig.getAiHelpBotName()
                 : "";
 

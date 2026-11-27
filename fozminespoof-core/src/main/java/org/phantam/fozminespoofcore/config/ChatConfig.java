@@ -31,7 +31,8 @@ public class ChatConfig {
      */
     public ChatConfig(FileConfiguration config) {
         this.enabled = config.getBoolean("chat-system.enable", config.getBoolean("chat-system.enabled", false));
-        this.mode = config.getString("chat-system.mode", "normal");
+        String rawMode = config.getString("chat-system.mode", "normal");
+        this.mode = (rawMode != null && !rawMode.isBlank()) ? rawMode.trim() : "normal";
         this.minRealPlayers = Math.max(0, config.getInt("chat-system.min-real-players", 1));
         this.translationTarget = config.getString("chat-system.translation-target", "en");
         this.translationProvider = config.getString("chat-system.translation-provider", "google");
@@ -46,6 +47,8 @@ public class ChatConfig {
 
     public boolean isEnabled() { return enabled; }
     public String getMode() { return mode; }
+    public boolean isAiMode() { return "ai".equalsIgnoreCase(mode); }
+    public boolean isRecognizedMode() { return "ai".equalsIgnoreCase(mode) || "normal".equalsIgnoreCase(mode); }
 
     public int getMinRealPlayers() {
         return minRealPlayers;

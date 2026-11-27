@@ -10,8 +10,11 @@ import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofcore.chat.*;
 import org.phantam.fozminespoofcore.chat.ai.AiChatProcessor;
 import org.phantam.fozminespoofcore.chat.ai.AiPersonalityManager;
+import org.phantam.fozminespoofcore.chat.ai.AiTrafficController;
+import org.phantam.fozminespoofcore.chat.ai.ServerContextTracker;
 import org.phantam.fozminespoofcore.commands.CommandManager;
 import org.phantam.fozminespoofcore.config.AiConfig;
+import org.phantam.fozminespoofcore.config.ChatConfig;
 import org.phantam.fozminespoofcore.config.ConfigManager;
 import org.phantam.fozminespoofcore.config.InteractiveMessageConfig;
 import org.phantam.fozminespoofcore.config.JoinMessageConfig;
@@ -49,9 +52,12 @@ public class FozmineSpoofCore extends JavaPlugin {
     private JoinChatProcessor joinChatProcessor;
     private InteractiveMessageConfig interactiveMessageConfig;
     private AiConfig aiConfig;
+    private AiTrafficController aiTrafficController;
+    private ServerContextTracker serverContextTracker;
     private AiPersonalityManager aiPersonalityManager;
     private AiChatProcessor aiChatProcessor;
     private AiHelperBotManager aiHelperBotManager;
+    private ChatTabCompleteListener chatTabCompleteListener;
     private SkinManager skinManager;
     private PingJitterTask pingJitterTask;
 
@@ -110,10 +116,10 @@ public class FozmineSpoofCore extends JavaPlugin {
             VoidWorldFactory.createVoidWorld(this, configManager.getBotWorldName());
             logConsole("&#00F2FE[5/8] &#10B981Isolated Void World '" + configManager.getBotWorldName() + "' confirmed.");
 
-            logConsole("&#00F2FE[6/8] &#3B82F6Setting up AI Chat Simulation Engine & Interceptors...");
+            logConsole("&#00F2FE[6/8] &#3B82F6Setting up Chat Simulation Engine & Interceptors...");
             setupChatSystem();
             registerExternalExtensions();
-            logConsole("&#00F2FE[6/8] &#10B981AI Chat Engine & Commands registered.");
+            logChatEngineStatus();
 
             logConsole("&#00F2FE[7/8] &#3B82F6Starting KeepAlive, Ping Jitter, Simulator and Proxy Schedulers...");
             startKeepAliveTask();
@@ -160,9 +166,36 @@ public class FozmineSpoofCore extends JavaPlugin {
         if (this.chatScheduler != null) {
             try {
                 this.chatScheduler.stop();
-                logConsole("&#00F2FE  ▪ &#9CA3AFAI Chat Scheduler stopped.");
+                logConsole("&#00F2FE  ▪ &#9CA3AFChat Scheduler stopped.");
             } catch (Exception e) {
                 DebugLogger.log(getLogger(), "FozmineSpoofCore: error stopping chat scheduler: %s", e.getMessage());
+            }
+        }
+
+        if (this.serverContextTracker != null) {
+            try {
+                this.serverContextTracker.stop();
+                logConsole("&#00F2FE  ▪ &#9CA3AFServer Context Tracker stopped.");
+            } catch (Exception e) {
+                DebugLogger.log(getLogger(), "FozmineSpoofCore: error stopping server context tracker: %s", e.getMessage());
+            }
+        }
+
+        if (this.aiTrafficController != null) {
+            try {
+                this.aiTrafficController.shutdown();
+                logConsole("&#00F2FE  ▪ &#9CA3AFAI Traffic Controller shut down.");
+            } catch (Exception e) {
+                DebugLogger.log(getLogger(), "FozmineSpoofCore: error shutting down AI traffic controller: %s", e.getMessage());
+            }
+        }
+
+        if (this.aiChatProcessor != null) {
+            try {
+                this.aiChatProcessor.shutdown();
+                logConsole("&#00F2FE  ▪ &#9CA3AFAI Chat Processor shut down.");
+            } catch (Exception e) {
+                DebugLogger.log(getLogger(), "FozmineSpoofCore: error shutting down AI chat processor: %s", e.getMessage());
             }
         }
 
@@ -244,6 +277,9 @@ public class FozmineSpoofCore extends JavaPlugin {
         this.interactiveMessageConfig = new InteractiveMessageConfig(this);
 
         this.aiConfig = new AiConfig(this, this.configManager);
+        this.aiTrafficController = new AiTrafficController(this.aiConfig, getLogger());
+        this.serverContextTracker = new ServerContextTracker(this);
+        this.serverContextTracker.start();
         this.aiPersonalityManager = new AiPersonalityManager(this);
         this.aiChatProcessor = new AiChatProcessor(this, this.aiConfig, this.aiPersonalityManager);
 
@@ -272,7 +308,8 @@ public class FozmineSpoofCore extends JavaPlugin {
                 translator
         );
         getServer().getPluginManager().registerEvents(interactiveListener, this);
-        getServer().getPluginManager().registerEvents(new ChatTabCompleteListener(this), this);
+        this.chatTabCompleteListener = new ChatTabCompleteListener(this);
+        getServer().getPluginManager().registerEvents(this.chatTabCompleteListener, this);
         ServerListPingListener.registerIfSupported(this);
 
         AiChatListener aiListener = new AiChatListener(
@@ -289,6 +326,29 @@ public class FozmineSpoofCore extends JavaPlugin {
                 this.aiChatProcessor
         );
         getServer().getPluginManager().registerEvents(pmListener, this);
+    }
+
+    private void logChatEngineStatus() {
+        ChatConfig chatConfig = (this.configManager != null) ? this.configManager.getChatConfig() : null;
+        if (chatConfig == null || !chatConfig.isEnabled()) {
+            logConsole("&#00F2FE[6/8] &#9CA3AFChat Engine & Commands registered (Mode: DISABLED — chat-system.enable is false).");
+        } else if (chatConfig.isAiMode() && this.aiConfig != null) {
+            String helperSuffix = (this.aiConfig.isAiHelpEnabled() && this.aiConfig.getAiHelpBotName() != null
+                    && !this.aiConfig.getAiHelpBotName().isBlank())
+                    ? " | Helper: " + this.aiConfig.getAiHelpBotName()
+                    : "";
+            logConsole("&#00F2FE[6/8] &#10B981Chat Engine & Commands registered (Mode: AI | Provider: "
+                    + this.aiConfig.getModelProvider() + " | Model: " + this.aiConfig.getActiveModelName()
+                    + helperSuffix + ").");
+        } else {
+            logConsole("&#00F2FE[6/8] &#10B981Chat Engine & Commands registered (Mode: NORMAL — set chat-system.mode: \"ai\" in config.yml to enable AI chat).");
+        }
+
+        if (this.aiConfig != null) {
+            for (String warning : this.aiConfig.collectDiagnostics()) {
+                getLogger().warning("[AI] " + warning);
+            }
+        }
     }
 
     private void registerExternalExtensions() {
@@ -396,9 +456,12 @@ public class FozmineSpoofCore extends JavaPlugin {
     public JoinChatProcessor getJoinChatProcessor() { return joinChatProcessor; }
     public InteractiveMessageConfig getInteractiveMessageConfig() { return interactiveMessageConfig; }
     public AiConfig getAiConfig() { return aiConfig; }
+    public AiTrafficController getAiTrafficController() { return aiTrafficController; }
+    public ServerContextTracker getServerContextTracker() { return serverContextTracker; }
     public AiPersonalityManager getAiPersonalityManager() { return aiPersonalityManager; }
     public AiChatProcessor getAiChatProcessor() { return aiChatProcessor; }
     public AiHelperBotManager getAiHelperBotManager() { return aiHelperBotManager; }
+    public ChatTabCompleteListener getChatTabCompleteListener() { return chatTabCompleteListener; }
     public SkinManager getSkinManager() { return skinManager; }
     public PingJitterTask getPingJitterTask() { return pingJitterTask; }
 }

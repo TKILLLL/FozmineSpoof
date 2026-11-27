@@ -1,0 +1,488 @@
+package org.phantam.fozminespoofcore.config;
+
+import org.bukkit.configuration.file.YamlConfiguration;
+import org.bukkit.plugin.java.JavaPlugin;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.LocalTime;
+import java.time.ZoneId;
+import java.util.List;
+import java.util.UUID;
+import java.util.logging.Logger;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+class AiConfigTest {
+
+    @TempDir
+    Path tempDir;
+
+    private JavaPlugin plugin;
+    private YamlConfiguration rootConfig;
+    private ConfigManager configManager;
+    private Path aiConfigFile;
+
+    @BeforeEach
+    void setUp() throws Exception {
+        Path messagesFile = tempDir.resolve("messages.yml");
+        Files.writeString(messagesFile, "system:\n  prefix: \"&7[FozmineSpoof] \"\n  reload-success: \"&aReloaded!\"\n");
+
+        Path chatsDir = tempDir.resolve("chats");
+        Files.createDirectories(chatsDir);
+        aiConfigFile = chatsDir.resolve("ai-chat-bot.yml");
+
+        try (InputStream in = getClass().getClassLoader().getResourceAsStream("chats/ai-chat-bot.yml")) {
+            assertNotNull(in, "Bundled chats/ai-chat-bot.yml resource must exist on test classpath");
+            Files.copy(in, aiConfigFile);
+        }
+
+        Logger logger = Logger.getLogger("AiConfigTest-" + UUID.randomUUID());
+        logger.setUseParentHandlers(false);
+
+        rootConfig = new YamlConfiguration();
+        rootConfig.set("chat-system.enable", true);
+        rootConfig.set("chat-system.mode", "normal");
+
+        plugin = mock(JavaPlugin.class);
+        when(plugin.getDataFolder()).thenReturn(tempDir.toFile());
+        when(plugin.getLogger()).thenReturn(logger);
+        when(plugin.getConfig()).thenReturn(rootConfig);
+
+        configManager = new ConfigManager(plugin);
+    }
+
+    @Test
+    @DisplayName("Bundled chats/ai-chat-bot.yml loads modern Gemini default, 256 max-tokens, AI Chat v2 traffic/general-chat/ai-to-ai defaults, and safe sensitive words")
+    void testBundledResourceDefaults() {
+        AiConfig aiConfig = new AiConfig(plugin, configManager);
+
+        assertEquals("GPT", aiConfig.getModelProvider());
+        assertFalse(aiConfig.hasConfiguredApiKey(), "Placeholder API key must not count as configured");
+        assertEquals("gpt-4o-mini", aiConfig.getGptConfig().modelName());
+        assertEquals(256, aiConfig.getGptConfig().maxTokens());
+        assertEquals("gemini-2.5-flash", aiConfig.getGeminiConfig().modelName());
+        assertEquals(256, aiConfig.getGeminiConfig().maxTokens());
+        assertEquals(256, aiConfig.getCustomConfig().maxTokens());
+        assertEquals("System", aiConfig.getTimeZone());
+        assertEquals("00:00-24:00", aiConfig.getActiveHours());
+        assertEquals(0.85, aiConfig.getPlayerToAiChance(), 1e-6);
+        assertEquals(0.95, aiConfig.getDirectMentionResponseChance(), 1e-6);
+        assertTrue(aiConfig.isGeneralChatEnabled());
+        assertEquals(0.75, aiConfig.getGeneralChatResponseChance(), 1e-6);
+        assertEquals(0.95, aiConfig.getGeneralChatQuestionChance(), 1e-6);
+        int responders = aiConfig.getGeneralChatRespondersCount();
+        assertTrue(responders >= 1 && responders <= 2);
+        assertEquals(2.0, aiConfig.getGeneralChatStaggerDelay().getMin(), 1e-6);
+        assertEquals(5.0, aiConfig.getGeneralChatStaggerDelay().getMax(), 1e-6);
+        long generalCooldown = aiConfig.getGeneralChatCooldownMs();
+        assertTrue(generalCooldown >= 4_000L && generalCooldown <= 8_000L);
+
+        assertEquals(0.75, aiConfig.getAiToAiInitiateChance(), 1e-6);
+        assertEquals(45.0, aiConfig.getAiToAiIntervalSeconds().getMin(), 1e-6);
+        assertEquals(90.0, aiConfig.getAiToAiIntervalSeconds().getMax(), 1e-6);
+        int groups = aiConfig.getAiToAiConcurrentGroups();
+        assertTrue(groups >= 1 && groups <= 2);
+        int participants = aiConfig.getAiToAiParticipantsPerGroup();
+        assertTrue(participants >= 2 && participants <= 3);
+        int msgsPerGroup = aiConfig.getAiToAiMessagesPerGroup();
+        assertTrue(msgsPerGroup >= 3 && msgsPerGroup <= 6);
+        assertEquals(3.0, aiConfig.getAiToAiLineDelaySeconds().getMin(), 1e-6);
+        assertEquals(8.0, aiConfig.getAiToAiLineDelaySeconds().getMax(), 1e-6);
+        assertTrue(aiConfig.isAiToAiContextAware());
+
+        assertEquals(6, aiConfig.getPlayerBurstCapacity());
+        assertEquals(12, aiConfig.getPlayerRefillPerMinute());
+        assertEquals(20, aiConfig.getGlobalMaxRequestsPerMinute());
+        assertEquals(3, aiConfig.getMaxConcurrentRequests());
+        assertEquals(12, aiConfig.getMaxQueuedRequests());
+        assertEquals(1200L, aiConfig.getMessageCoalesceMs());
+        assertEquals(6, aiConfig.getMaxHistoryTurns());
+        assertEquals(300, aiConfig.getHelpCacheTtlSeconds());
+
+        assertEquals("FozmineBot", aiConfig.getAiHelpBotName());
+        assertEquals("sorry bro i have to go now", aiConfig.getTimeoutMessage());
+        assertFalse(aiConfig.getSystemRule().isBlank());
+        assertFalse(aiConfig.getAiHelpServerPrompt().isBlank());
+        assertFalse(aiConfig.getBlockSensitiveWords().contains("assistant"),
+                "Default block-sensitive-words must not contain bare 'assistant' which collides with ai-help prompt");
+        assertTrue(aiConfig.getBlockSensitiveWords().contains("ai assistant"));
+        assertTrue(aiConfig.getAiHelpServerKnowledgeBase().containsKey("store"));
+    }
+
+    @Test
+    @DisplayName("AI Chat v2 config getters stay backwards-compatible on legacy YAML and respect explicit overrides")
+    void testV2BackwardsCompatibilityAndCustomOverrides() throws Exception {
+        // 1. Legacy v1 file without new v2 keys (only max-requests-per-minute: 2 and max-responses-per-session: "3-4")
+        Files.writeString(aiConfigFile, """
+                ai-settings:
+                  model: "GPT"
+                  timing:
+                    max-responses-per-session: "3-4"
+                  security-safeguards:
+                    rate-limiting:
+                      max-requests-per-minute: 2
+                """);
+        AiConfig aiConfig = new AiConfig(plugin, configManager);
+        assertEquals(6, aiConfig.getPlayerBurstCapacity());
+        assertEquals(6, aiConfig.getPlayerRefillPerMinute(),
+                "Legacy max-requests-per-minute: 2 should smoothly upgrade to Math.max(6, 2) = 6");
+        assertEquals(4, aiConfig.getMaxHistoryTurns(),
+                "Legacy max-responses-per-session: 3-4 should fall back to Math.max(4, 4) = 4");
+        assertEquals(20, aiConfig.getGlobalMaxRequestsPerMinute());
+        assertEquals(3, aiConfig.getMaxConcurrentRequests());
+        assertEquals(12, aiConfig.getMaxQueuedRequests());
+        assertEquals(1200L, aiConfig.getMessageCoalesceMs());
+        assertEquals(300, aiConfig.getHelpCacheTtlSeconds());
+        assertEquals(0.95, aiConfig.getDirectMentionResponseChance(), 1e-6);
+        assertTrue(aiConfig.isGeneralChatEnabled());
+        assertTrue(aiConfig.isAiToAiContextAware());
+
+        // 2. Legacy file with max-requests-per-minute: 0 disables per-player throttling; large max-responses carries over
+        Files.writeString(aiConfigFile, """
+                ai-settings:
+                  model: "GPT"
+                  timing:
+                    max-responses-per-session: "6-10"
+                  security-safeguards:
+                    rate-limiting:
+                      max-requests-per-minute: 0
+                """);
+        aiConfig.reload();
+        assertEquals(0, aiConfig.getPlayerRefillPerMinute(),
+                "Legacy max-requests-per-minute <= 0 must keep per-player throttling disabled");
+        assertEquals(10, aiConfig.getMaxHistoryTurns());
+
+        // 3. Explicit v2 overrides
+        Files.writeString(aiConfigFile, """
+                ai-settings:
+                  model: "GEMINI"
+                  timing:
+                    message-coalesce-ms: 800
+                    max-history-turns: 9
+                  interaction-modes:
+                    player-to-ai:
+                      direct-mention-chance: 0.90
+                      general-chat:
+                        enabled: false
+                        response-chance: 0.50
+                        question-response-chance: 0.88
+                        responders-count: "2-2"
+                        reply-delay-stagger: "1-3"
+                        cooldown-seconds: "5-5"
+                    ai-to-ai:
+                      interval-seconds: "30-60"
+                      concurrent-groups: "2-2"
+                      participants-per-group: "3-3"
+                      messages-per-group: "4-4"
+                      line-delay-seconds: "2-4"
+                      context-aware: false
+                    ai-help:
+                      cache-ttl-seconds: 120
+                  security-safeguards:
+                    rate-limiting:
+                      burst-capacity: 8
+                      refill-per-minute: 16
+                      global-requests-per-minute: 30
+                      max-concurrent-requests: 5
+                      max-queued-requests: 20
+                """);
+        aiConfig.reload();
+        assertEquals(800L, aiConfig.getMessageCoalesceMs());
+        assertEquals(9, aiConfig.getMaxHistoryTurns());
+        assertEquals(0.90, aiConfig.getDirectMentionResponseChance(), 1e-6);
+        assertFalse(aiConfig.isGeneralChatEnabled());
+        assertEquals(0.50, aiConfig.getGeneralChatResponseChance(), 1e-6);
+        assertEquals(0.88, aiConfig.getGeneralChatQuestionChance(), 1e-6);
+        assertEquals(2, aiConfig.getGeneralChatRespondersCount());
+        assertEquals(1.0, aiConfig.getGeneralChatStaggerDelay().getMin(), 1e-6);
+        assertEquals(3.0, aiConfig.getGeneralChatStaggerDelay().getMax(), 1e-6);
+        assertEquals(5_000L, aiConfig.getGeneralChatCooldownMs());
+        assertEquals(30.0, aiConfig.getAiToAiIntervalSeconds().getMin(), 1e-6);
+        assertEquals(60.0, aiConfig.getAiToAiIntervalSeconds().getMax(), 1e-6);
+        assertEquals(2, aiConfig.getAiToAiConcurrentGroups());
+        assertEquals(3, aiConfig.getAiToAiParticipantsPerGroup());
+        assertEquals(4, aiConfig.getAiToAiMessagesPerGroup());
+        assertEquals(2.0, aiConfig.getAiToAiLineDelaySeconds().getMin(), 1e-6);
+        assertEquals(4.0, aiConfig.getAiToAiLineDelaySeconds().getMax(), 1e-6);
+        assertFalse(aiConfig.isAiToAiContextAware());
+        assertEquals(120, aiConfig.getHelpCacheTtlSeconds());
+        assertEquals(8, aiConfig.getPlayerBurstCapacity());
+        assertEquals(16, aiConfig.getPlayerRefillPerMinute());
+        assertEquals(30, aiConfig.getGlobalMaxRequestsPerMinute());
+        assertEquals(5, aiConfig.getMaxConcurrentRequests());
+        assertEquals(20, aiConfig.getMaxQueuedRequests());
+    }
+
+    @Test
+    @DisplayName("Trims provider/model/bot-name/mode strings, clamps max-tokens >= 1, lowercases language-hints, and preserves dotted KB keys")
+    void testTrimmingClampingDottedKbAndLanguageHints() throws Exception {
+        Files.writeString(aiConfigFile, """
+                ai-settings:
+                  model: "  gemini  "
+                  api-key: "  fake-test-token-value  "
+                  providers:
+                    gemini:
+                      model-name: "  gemini-2.5-flash-lite  "
+                      max-tokens: 0
+                      temperature: 0.5
+                  language-settings:
+                    mode: " auto "
+                    default-language: " VI "
+                    language-hints:
+                      VI: "Vietnamese gamer slang"
+                      EN: "English gamer slang"
+                  chat-format:
+                    method: " custom "
+                  interaction-modes:
+                    ai-help:
+                      enabled: true
+                      bot-name: "  SupportBot  "
+                      knowledge-base:
+                        "mc.fozmine.net": "Server IP is mc.fozmine.net"
+                        "store": "https://store.fozmine.net"
+                """);
+
+        rootConfig.set("chat-system.mode", "  ai  ");
+        configManager.reloadAllConfigs();
+
+        AiConfig aiConfig = new AiConfig(plugin, configManager);
+
+        assertTrue(aiConfig.isEnabled(), "Trimmed '  ai  ' mode must enable AI");
+        assertEquals("ai", configManager.getChatConfig().getMode());
+        assertEquals("GEMINI", aiConfig.getModelProvider());
+        assertEquals("gemini-2.5-flash-lite", aiConfig.getGeminiConfig().modelName());
+        assertEquals("gemini-2.5-flash-lite", aiConfig.getActiveModelName());
+        assertEquals(1, aiConfig.getGeminiConfig().maxTokens(), "Non-positive max-tokens must clamp to >= 1");
+        assertEquals("vi", aiConfig.getDefaultLanguage());
+        assertEquals("Vietnamese gamer slang", aiConfig.getLanguageHint("VI"));
+        assertEquals("Vietnamese gamer slang", aiConfig.getLanguageHint("vi"));
+        assertEquals("English gamer slang", aiConfig.getLanguageHint("unknown"));
+        assertEquals("custom", aiConfig.getChatFormatMethod());
+        assertEquals("SupportBot", aiConfig.getAiHelpBotName());
+        assertEquals("Server IP is mc.fozmine.net", aiConfig.getAiHelpServerKnowledgeBase().get("mc.fozmine.net"));
+        assertEquals("https://store.fozmine.net", aiConfig.getAiHelpServerKnowledgeBase().get("store"));
+        assertFalse(aiConfig.getFormattedServerKnowledgeBase().contains("MemorySection"),
+                "Dotted KB keys must not serialize as Bukkit MemorySection objects");
+    }
+
+    @Test
+    @DisplayName("AiConfig.isEnabled() dynamically stays in sync across ConfigManager reloads")
+    void testIsEnabledSyncsWithConfigReload() {
+        AiConfig aiConfig = new AiConfig(plugin, configManager);
+        assertFalse(aiConfig.isEnabled());
+
+        rootConfig.set("chat-system.mode", "ai");
+        configManager.reloadAllConfigs();
+        assertTrue(aiConfig.isEnabled());
+
+        rootConfig.set("chat-system.enable", false);
+        configManager.reloadAllConfigs();
+        assertFalse(aiConfig.isEnabled());
+    }
+
+    @Test
+    @DisplayName("isInActiveHours handles 00:00-24:00, overnight 06:00-02:00, daytime, single-digit hours, and timezone aliases")
+    void testActiveHoursAndTimezoneAliases() throws Exception {
+        AiConfig aiConfig = new AiConfig(plugin, configManager);
+
+        // Default 00:00-24:00 -> always active
+        assertTrue(aiConfig.isInActiveHours(LocalTime.of(0, 0)));
+        assertTrue(aiConfig.isInActiveHours(LocalTime.of(12, 30)));
+        assertTrue(aiConfig.isInActiveHours(LocalTime.of(23, 59, 59)));
+
+        // Overnight window 06:00-02:00
+        Files.writeString(aiConfigFile, """
+                ai-settings:
+                  conditions:
+                    time-zone: "Vietnam"
+                    active-hours: "06:00-02:00"
+                """);
+        aiConfig.reload();
+        assertTrue(aiConfig.isInActiveHours(LocalTime.of(0, 18)));
+        assertTrue(aiConfig.isInActiveHours(LocalTime.of(1, 59)));
+        assertFalse(aiConfig.isInActiveHours(LocalTime.of(2, 0)));
+        assertFalse(aiConfig.isInActiveHours(LocalTime.of(5, 59)));
+        assertTrue(aiConfig.isInActiveHours(LocalTime.of(6, 0)));
+        assertTrue(aiConfig.isInActiveHours(LocalTime.of(23, 59)));
+
+        // Single-digit overnight window 6:00-2:00
+        Files.writeString(aiConfigFile, """
+                ai-settings:
+                  conditions:
+                    active-hours: "6:00-2:00"
+                """);
+        aiConfig.reload();
+        assertTrue(aiConfig.isInActiveHours(LocalTime.of(1, 0)));
+        assertFalse(aiConfig.isInActiveHours(LocalTime.of(3, 0)));
+        assertTrue(aiConfig.isInActiveHours(LocalTime.of(6, 0)));
+
+        // Daytime window 08:00-18:00
+        Files.writeString(aiConfigFile, """
+                ai-settings:
+                  conditions:
+                    active-hours: "08:00-18:00"
+                """);
+        aiConfig.reload();
+        assertFalse(aiConfig.isInActiveHours(LocalTime.of(7, 59)));
+        assertTrue(aiConfig.isInActiveHours(LocalTime.of(8, 0)));
+        assertTrue(aiConfig.isInActiveHours(LocalTime.of(17, 59)));
+        assertFalse(aiConfig.isInActiveHours(LocalTime.of(18, 0)));
+
+        // Timezone parsing aliases
+        assertEquals(ZoneId.systemDefault(), AiConfig.parseZoneIdOrNull("System"));
+        assertEquals(ZoneId.of("Asia/Ho_Chi_Minh"), AiConfig.parseZoneIdOrNull("Vietnam"));
+        assertEquals(ZoneId.of("Asia/Ho_Chi_Minh"), AiConfig.parseZoneIdOrNull("VN"));
+        assertEquals(ZoneId.of("+07:00"), AiConfig.parseZoneIdOrNull("+7"));
+        assertEquals(ZoneId.of("-05:00"), AiConfig.parseZoneIdOrNull("-05:00"));
+        assertEquals(ZoneId.of("GMT+7"), AiConfig.parseZoneIdOrNull("7"));
+        assertNull(AiConfig.parseZoneIdOrNull("Not/A_Real_Zone"));
+    }
+
+    @Test
+    @DisplayName("collectDiagnostics warns when API key is configured while mode is 'normal' and NEVER leaks the key")
+    void testDiagnosticsWarnsNormalModeWithKeyAndNeverLeaksSecret() throws Exception {
+        String fakeSecret = "SUPER_SECRET_DO_NOT_LEAK_987654321";
+        Files.writeString(aiConfigFile, """
+                ai-settings:
+                  model: "GEMINI"
+                  api-key: "%s"
+                  providers:
+                    gemini:
+                      model-name: "gemini-2.5-flash"
+                """.formatted(fakeSecret));
+
+        rootConfig.set("chat-system.enable", true);
+        rootConfig.set("chat-system.mode", "normal");
+        configManager.reloadAllConfigs();
+
+        AiConfig aiConfig = new AiConfig(plugin, configManager);
+        List<String> warnings = aiConfig.collectDiagnostics();
+
+        assertEquals(1, warnings.size());
+        assertTrue(warnings.get(0).contains("chat-system.mode: \"ai\""));
+        for (String warning : warnings) {
+            assertFalse(warning.contains(fakeSecret), "Diagnostic messages must NEVER leak API keys");
+        }
+    }
+
+    @Test
+    @DisplayName("collectDiagnostics catches missing API key, retired Gemini 1.5, invalid bot-name, invalid mode/provider/url/hours")
+    void testDiagnosticsCatchesMisconfigurations() throws Exception {
+        // 1. Active AI mode with retired Gemini 1.5 + placeholder key + invalid bot name + invalid timezone/hours
+        Files.writeString(aiConfigFile, """
+                ai-settings:
+                  model: "GEMINI"
+                  api-key: "YOUR_API_KEY_HERE"
+                  providers:
+                    gemini:
+                      model-name: "gemini-1.5-flash"
+                  conditions:
+                    time-zone: "Mars/Olympus"
+                    active-hours: "not-a-range"
+                  interaction-modes:
+                    ai-help:
+                      enabled: true
+                      bot-name: "@FozmineBot"
+                """);
+
+        rootConfig.set("chat-system.enable", true);
+        rootConfig.set("chat-system.mode", "ai");
+        configManager.reloadAllConfigs();
+
+        AiConfig aiConfig = new AiConfig(plugin, configManager);
+        List<String> warnings = aiConfig.collectDiagnostics();
+
+        assertTrue(warnings.stream().anyMatch(w -> w.contains("YOUR_API_KEY_HERE")), "Must warn on placeholder API key");
+        assertTrue(warnings.stream().anyMatch(w -> w.contains("gemini-1.5-flash") && w.contains("gemini-2.5-flash")),
+                "Must warn on retired Gemini 1.5 model");
+        assertTrue(warnings.stream().anyMatch(w -> w.contains("@FozmineBot")), "Must warn on invalid helper bot name");
+        assertTrue(warnings.stream().anyMatch(w -> w.contains("Mars/Olympus")), "Must warn on invalid time-zone");
+        assertTrue(warnings.stream().anyMatch(w -> w.contains("not-a-range")), "Must warn on invalid active-hours");
+
+        // 2. Unrecognized chat-system.mode
+        rootConfig.set("chat-system.mode", "gemini");
+        configManager.reloadAllConfigs();
+        List<String> badModeWarnings = aiConfig.collectDiagnostics();
+        assertTrue(badModeWarnings.stream().anyMatch(w -> w.contains("Unrecognized chat-system.mode='gemini'")));
+
+        // 3. Unknown provider + invalid custom URL
+        rootConfig.set("chat-system.mode", "ai");
+        configManager.reloadAllConfigs();
+        Files.writeString(aiConfigFile, """
+                ai-settings:
+                  model: "CUSTOM"
+                  api-key: ""
+                  providers:
+                    custom-local:
+                      api-url: "not-a-valid-url"
+                      model-name: ""
+                  interaction-modes:
+                    ai-help:
+                      enabled: false
+                """);
+        aiConfig.reload();
+        List<String> customWarnings = aiConfig.collectDiagnostics();
+        assertTrue(customWarnings.stream().anyMatch(w -> w.contains("custom-local.api-url")));
+        assertTrue(customWarnings.stream().anyMatch(w -> w.contains("custom-local.model-name")));
+
+        // 4. Clean valid config -> 0 warnings
+        Files.writeString(aiConfigFile, """
+                ai-settings:
+                  model: "GEMINI"
+                  api-key: "valid-test-token"
+                  providers:
+                    gemini:
+                      model-name: "gemini-2.5-flash"
+                  conditions:
+                    time-zone: "System"
+                    active-hours: "00:00-24:00"
+                  interaction-modes:
+                    ai-help:
+                      enabled: true
+                      bot-name: "FozmineBot"
+                """);
+        aiConfig.reload();
+        assertTrue(aiConfig.collectDiagnostics().isEmpty(), "Valid AI configuration should produce zero warnings");
+
+        // 5. Provider aliases aligned with AiProviderService (GOOGLE, LMSTUDIO, VLLM, LOCAL)
+        Files.writeString(aiConfigFile, """
+                ai-settings:
+                  model: "GOOGLE"
+                  api-key: "valid-test-token"
+                  providers:
+                    gemini:
+                      model-name: "gemini-2.5-flash-lite"
+                  interaction-modes:
+                    ai-help:
+                      enabled: false
+                """);
+        aiConfig.reload();
+        assertEquals("gemini-2.5-flash-lite", aiConfig.getActiveModelName());
+        assertTrue(aiConfig.collectDiagnostics().isEmpty(), "GOOGLE alias must be recognized as Gemini");
+
+        for (String localAlias : List.of("LOCAL", "LMSTUDIO", "VLLM", "OLLAMA", "CUSTOM-LOCAL")) {
+            Files.writeString(aiConfigFile, """
+                    ai-settings:
+                      model: "%s"
+                      api-key: ""
+                      providers:
+                        custom-local:
+                          api-url: "http://localhost:11434/v1"
+                          model-name: "llama3.2"
+                      interaction-modes:
+                        ai-help:
+                          enabled: false
+                    """.formatted(localAlias));
+            aiConfig.reload();
+            assertEquals("llama3.2", aiConfig.getActiveModelName(), "Alias " + localAlias + " must resolve custom model name");
+            assertTrue(aiConfig.collectDiagnostics().isEmpty(), "Alias " + localAlias + " must produce zero warnings");
+        }
+    }
+}

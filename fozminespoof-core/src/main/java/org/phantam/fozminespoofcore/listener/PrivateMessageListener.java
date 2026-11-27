@@ -43,7 +43,7 @@ public class PrivateMessageListener implements Listener {
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onPlayerCommand(PlayerCommandPreprocessEvent event) {
-        if (!plugin.isEnabled() || aiConfig == null || !aiConfig.isEnabled()) {
+        if (!plugin.isEnabled() || aiConfig == null || aiProcessor == null) {
             return;
         }
 
@@ -57,18 +57,45 @@ public class PrivateMessageListener implements Listener {
             return;
         }
 
-        Player bot = plugin.getFakePlayerManager().getOnlineBotEntity(parsed.targetName());
-        if (bot == null || !bot.isOnline() || !plugin.getFakePlayerManager().isBotOnline(bot.getName())) {
+        String helpBotName = aiConfig.getAiHelpBotName();
+        String tagPrefix = (aiConfig.getAiHelpTagPrefix() != null) ? aiConfig.getAiHelpTagPrefix() : "@";
+        String resolvedTarget = resolveTargetName(parsed.targetName(), helpBotName, tagPrefix);
+
+        if (!aiConfig.isEnabled()) {
+            if (plugin.getFakePlayerManager() != null
+                    && (plugin.getFakePlayerManager().isBotOnline(resolvedTarget)
+                    || (aiConfig.isAiHelpEnabled() && helpBotName != null && resolvedTarget.equalsIgnoreCase(helpBotName)))) {
+                DebugLogger.log(plugin.getLogger(),
+                        "PrivateMessageListener: Ignored PM from %s to '%s' because chat-system.mode is not 'ai' (or chat-system is disabled).",
+                        sender.getName(), resolvedTarget);
+            }
             return;
         }
 
-        String helpBotName = aiConfig.getAiHelpBotName();
-        boolean isHelpMode = aiConfig.isAiHelpEnabled()
+        if (plugin.getFakePlayerManager() == null) {
+            return;
+        }
+
+        boolean targetsHelpBot = aiConfig.isAiHelpEnabled()
                 && helpBotName != null
                 && !helpBotName.isBlank()
-                && bot.getName().equalsIgnoreCase(helpBotName);
+                && resolvedTarget.equalsIgnoreCase(helpBotName);
 
+        Player bot = plugin.getFakePlayerManager().getOnlineBotEntity(resolvedTarget);
+        if (bot == null || !bot.isOnline() || !plugin.getFakePlayerManager().isBotOnline(bot.getName())) {
+            if (targetsHelpBot) {
+                plugin.getLogger().warning("[PrivateMessageListener] Player " + sender.getName()
+                        + " messaged AI Help Bot '" + helpBotName
+                        + "', but the helper bot is not online.");
+            }
+            return;
+        }
+
+        boolean isHelpMode = targetsHelpBot;
         if (!isHelpMode && !aiConfig.isPlayerToAiEnabled()) {
+            DebugLogger.log(plugin.getLogger(),
+                    "PrivateMessageListener: Ignored PM from %s to %s because player-to-ai is disabled.",
+                    sender.getName(), bot.getName());
             return;
         }
 
@@ -78,10 +105,13 @@ public class PrivateMessageListener implements Listener {
             event.setCancelled(true);
             String outgoingFormatted = formatOutgoingPm(aiConfig.getPmOutgoingFormat(), bot.getName(), rawMessage);
             sender.sendMessage(outgoingFormatted);
+        } else if (!parsed.targetName().equalsIgnoreCase(bot.getName())) {
+            // Re-target "/msg @FozmineBot hi" to "/msg FozmineBot hi" so Essentials/vanilla recognizes the recipient.
+            event.setMessage(rewriteCommandTarget(event.getMessage(), parsed.targetName(), bot.getName()));
         }
 
-        DebugLogger.log(plugin.getLogger(), "PrivateMessageListener: Intercepted PM from %s to %s: '%s'",
-                sender.getName(), bot.getName(), rawMessage);
+        DebugLogger.log(plugin.getLogger(), "PrivateMessageListener: Intercepted PM from %s to %s (Help=%b): '%s'",
+                sender.getName(), bot.getName(), isHelpMode, rawMessage);
 
         aiProcessor.processPlayerToAiChatAsync(sender, bot, rawMessage, isHelpMode, true);
     }
@@ -89,7 +119,42 @@ public class PrivateMessageListener implements Listener {
     private boolean isBotSender(Player sender) {
         return (plugin.getBridge() != null && plugin.getBridge().isFakePlayer(sender.getUniqueId()))
                 || sender.hasMetadata("NPC")
-                || plugin.getFakePlayerManager().isBotOnline(sender.getName());
+                || (plugin.getFakePlayerManager() != null && plugin.getFakePlayerManager().isBotOnline(sender.getName()));
+    }
+
+    /**
+     * Strips an optional leading tag prefix (such as "@") when addressing the configured AI Help Bot
+     * via PM (e.g., {@code /msg @FozmineBot hi}) without touching vanilla entity selectors ({@code @a}, {@code @p}).
+     */
+    static String resolveTargetName(String rawTarget, String helpBotName, String tagPrefix) {
+        if (rawTarget == null) return "";
+        String trimmed = rawTarget.trim();
+        if (helpBotName == null || helpBotName.isBlank()) {
+            return trimmed;
+        }
+        if (tagPrefix != null && !tagPrefix.isEmpty()
+                && trimmed.regionMatches(true, 0, tagPrefix, 0, tagPrefix.length())) {
+            String stripped = trimmed.substring(tagPrefix.length());
+            if (stripped.equalsIgnoreCase(helpBotName)) {
+                return stripped;
+            }
+        }
+        if (trimmed.startsWith("@")) {
+            String stripped = trimmed.substring(1);
+            if (stripped.equalsIgnoreCase(helpBotName)) {
+                return stripped;
+            }
+        }
+        return trimmed;
+    }
+
+    static String rewriteCommandTarget(String rawCommandLine, String originalTarget, String replacementTarget) {
+        if (rawCommandLine == null || originalTarget == null || replacementTarget == null) {
+            return rawCommandLine;
+        }
+        int idx = rawCommandLine.indexOf(originalTarget);
+        if (idx == -1) return rawCommandLine;
+        return rawCommandLine.substring(0, idx) + replacementTarget + rawCommandLine.substring(idx + originalTarget.length());
     }
 
     static ParsedPmCommand parsePmCommand(String rawCommandLine) {
