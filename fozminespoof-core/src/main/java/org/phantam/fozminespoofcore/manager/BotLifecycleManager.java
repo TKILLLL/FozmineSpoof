@@ -18,21 +18,38 @@ import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
 
 /**
  * High-performance, adaptive Bot Lifecycle Manager.
- * Manages bot session lifetimes, staggered joins/quits, and target population scaling.
+ * Manages bot session lifetimes, staggered joins/quits, target population scaling,
+ * and circuit-breaker protection against rapid external kick/failure storms.
  */
 public class BotLifecycleManager {
 
+    static final long SHORT_LIVED_QUIT_THRESHOLD_MS = 10_000L;
+    static final long FAULT_WINDOW_MS = 30_000L;
+    static final int FAULT_TRIP_THRESHOLD = 5;
+    static final long[] BACKOFF_STEPS_MS = {30_000L, 60_000L, 120_000L, 300_000L};
+
+    enum CircuitState {
+        CLOSED,
+        OPEN,
+        HALF_OPEN
+    }
+
     private record BotSession(String canonicalName, long expireAt) {}
+    private record CircuitTripInfo(int tripCount, long backoffMs, String reason) {}
 
     private final FozmineSpoofCore plugin;
     private final FakePlayerManager manager;
     private final ConfigManager config;
+    private final LongSupplier clockMillis;
+    private final boolean schedulersEnabled;
 
     private final Map<String, BotSession> botExpirationTimes = new ConcurrentHashMap<>();
+    private final Map<String, Long> botSpawnTimes = new ConcurrentHashMap<>();
     private final Map<String, Long> despawnCooldowns = new ConcurrentHashMap<>();
     private final Set<String> spawning = ConcurrentHashMap.newKeySet();
 
@@ -41,25 +58,49 @@ public class BotLifecycleManager {
     private final Set<BukkitTask> pendingSpawnTasks = ConcurrentHashMap.newKeySet();
     private final AtomicInteger pendingDelayedSpawns = new AtomicInteger(0);
 
+    private final Object circuitLock = new Object();
+    private final Deque<Long> recentFaultTimestamps = new ArrayDeque<>();
+    private CircuitState circuitState = CircuitState.CLOSED;
+    private int circuitTripCount = 0;
+    private long spawnPausedUntilMillis = 0L;
+    private boolean halfOpenProbeInFlight = false;
+    private String halfOpenProbeBotLower = null;
+
+    private final Object maintainTaskLock = new Object();
+    private BukkitTask pendingMaintainTask;
+
     private BukkitRunnable lifecycleCheckTask;
     private BukkitRunnable maintenanceCheckTask;
     private BukkitRunnable despawnQueueTask;
 
     public BotLifecycleManager(FozmineSpoofCore plugin, FakePlayerManager manager, ConfigManager config) {
+        this(plugin, manager, config, System::currentTimeMillis, true);
+    }
+
+    BotLifecycleManager(FozmineSpoofCore plugin, FakePlayerManager manager, ConfigManager config,
+                        LongSupplier clockMillis, boolean startSchedulers) {
         this.plugin = plugin;
         this.manager = manager;
         this.config = config;
+        this.clockMillis = (clockMillis != null) ? clockMillis : System::currentTimeMillis;
+        this.schedulersEnabled = startSchedulers;
 
-        startLifecycleCheck();
-        startMaintenanceCheck();
-        startDespawnQueueProcessor();
+        if (startSchedulers) {
+            startLifecycleCheck();
+            startMaintenanceCheck();
+            startDespawnQueueProcessor();
+        }
     }
 
     public void reload() {
         cancelPendingSpawnTasks();
-        startLifecycleCheck();
-        startMaintenanceCheck();
-        startDespawnQueueProcessor();
+        cancelPendingMaintainTask();
+        resetCircuitBreaker();
+        if (schedulersEnabled) {
+            startLifecycleCheck();
+            startMaintenanceCheck();
+            startDespawnQueueProcessor();
+        }
         DebugLogger.log(plugin.getLogger(), "BotLifecycleManager: adaptive scheduler reloaded.");
     }
 
@@ -80,10 +121,13 @@ public class BotLifecycleManager {
             despawnQueueTask = null;
         }
         cancelPendingSpawnTasks();
+        cancelPendingMaintainTask();
+        resetCircuitBreaker();
         despawnQueue.clear();
         pendingDespawnSet.clear();
         spawning.clear();
         botExpirationTimes.clear();
+        botSpawnTimes.clear();
         despawnCooldowns.clear();
     }
 
@@ -96,6 +140,56 @@ public class BotLifecycleManager {
         }
         pendingSpawnTasks.clear();
         pendingDelayedSpawns.set(0);
+    }
+
+    private void cancelPendingMaintainTask() {
+        synchronized (maintainTaskLock) {
+            if (pendingMaintainTask != null) {
+                try {
+                    pendingMaintainTask.cancel();
+                } catch (Exception ignored) {
+                }
+                pendingMaintainTask = null;
+            }
+        }
+    }
+
+    private void resetCircuitBreaker() {
+        synchronized (circuitLock) {
+            recentFaultTimestamps.clear();
+            circuitState = CircuitState.CLOSED;
+            circuitTripCount = 0;
+            spawnPausedUntilMillis = 0L;
+            halfOpenProbeInFlight = false;
+            halfOpenProbeBotLower = null;
+        }
+    }
+
+    private void scheduleCoalescedMaintain() {
+        if (!plugin.isEnabled() || isCircuitOpen()) {
+            return;
+        }
+        synchronized (maintainTaskLock) {
+            if (pendingMaintainTask != null && !pendingMaintainTask.isCancelled()) {
+                return;
+            }
+            long delayTicks = Math.max(1L, config.getJoinQuitIntervalTicks());
+            final boolean[] completed = new boolean[1];
+            final BukkitTask[] holder = new BukkitTask[1];
+            BukkitTask task = Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                synchronized (maintainTaskLock) {
+                    completed[0] = true;
+                    if (pendingMaintainTask == holder[0]) {
+                        pendingMaintainTask = null;
+                    }
+                }
+                maintainBotCount();
+            }, delayTicks);
+            holder[0] = task;
+            if (!completed[0]) {
+                pendingMaintainTask = task;
+            }
+        }
     }
 
     /**
@@ -129,30 +223,77 @@ public class BotLifecycleManager {
     public void onBotSpawn(String name) {
         if (name == null || name.isBlank()) return;
         String lowerName = name.toLowerCase(Locale.ROOT);
+        long now = clockMillis.getAsLong();
 
         spawning.remove(lowerName);
         despawnCooldowns.remove(lowerName);
 
         if (isAiHelperBot(name)) {
             botExpirationTimes.remove(lowerName);
+            botSpawnTimes.remove(lowerName);
             return;
         }
 
         long sessionLifetime = config.getLifetimeIntervalMillis();
-        botExpirationTimes.put(lowerName, new BotSession(name, System.currentTimeMillis() + sessionLifetime));
+        botSpawnTimes.put(lowerName, now);
+        botExpirationTimes.put(lowerName, new BotSession(name, now + sessionLifetime));
 
         DebugLogger.log(plugin.getLogger(), "BotLifecycleManager: %s spawned (Session lifetime: %.1fs).",
                 name, sessionLifetime / 1000.0);
     }
 
     /**
-     * Handles bot despawn cleanup and assigns an adaptive rejoin cooldown.
+     * Handles planned bot despawn cleanup and assigns an adaptive rejoin cooldown.
+     * Intentional despawns do not count toward external-kick circuit-breaker faults.
      */
     public void onBotDespawn(String name) {
         if (name == null || name.isBlank()) return;
         String lowerName = name.toLowerCase(Locale.ROOT);
+        long now = clockMillis.getAsLong();
 
         botExpirationTimes.remove(lowerName);
+        Long spawnedAt = botSpawnTimes.remove(lowerName);
+        spawning.remove(lowerName);
+        pendingDespawnSet.remove(lowerName);
+
+        if (isAiHelperBot(name)) {
+            return;
+        }
+
+        boolean closedFromProbe = false;
+        synchronized (circuitLock) {
+            if (circuitState == CircuitState.HALF_OPEN && lowerName.equals(halfOpenProbeBotLower)) {
+                if (spawnedAt != null && (now - spawnedAt) > SHORT_LIVED_QUIT_THRESHOLD_MS) {
+                    closeCircuitLocked();
+                    closedFromProbe = true;
+                } else {
+                    halfOpenProbeInFlight = false;
+                    halfOpenProbeBotLower = null;
+                }
+            }
+        }
+        if (closedFromProbe) {
+            plugin.getLogger().info("[BotLifecycleManager] Circuit breaker closed: probe bot survived health check; resuming normal bot scaling.");
+        }
+
+        long adaptiveCooldown = Math.max(5000L, config.getLifetimeIntervalMillis() / 2);
+        despawnCooldowns.put(lowerName, now + adaptiveCooldown);
+
+        scheduleCoalescedMaintain();
+    }
+
+    /**
+     * Handles an unexpected external bot quit/kick (e.g., kicked by another plugin).
+     * Short-lived external disconnects feed the sliding-window circuit breaker to prevent
+     * infinite respawn storms.
+     */
+    public void onBotExternalQuit(String name) {
+        if (name == null || name.isBlank()) return;
+        String lowerName = name.toLowerCase(Locale.ROOT);
+        long now = clockMillis.getAsLong();
+
+        botExpirationTimes.remove(lowerName);
+        Long spawnedAt = botSpawnTimes.remove(lowerName);
         spawning.remove(lowerName);
         pendingDespawnSet.remove(lowerName);
 
@@ -161,12 +302,177 @@ public class BotLifecycleManager {
         }
 
         long adaptiveCooldown = Math.max(5000L, config.getLifetimeIntervalMillis() / 2);
-        despawnCooldowns.put(lowerName, System.currentTimeMillis() + adaptiveCooldown);
+        despawnCooldowns.put(lowerName, now + adaptiveCooldown);
 
-        if (plugin.isEnabled()) {
-            long delayTicks = Math.max(1L, config.getJoinQuitIntervalTicks());
-            Bukkit.getScheduler().runTaskLater(plugin, this::maintainBotCount, delayTicks);
+        boolean shortLived = (spawnedAt == null) || (now - spawnedAt) <= SHORT_LIVED_QUIT_THRESHOLD_MS;
+        CircuitTripInfo tripInfo = null;
+        boolean closedFromProbe = false;
+        synchronized (circuitLock) {
+            if (circuitState == CircuitState.OPEN) {
+                return;
+            }
+            if (circuitState == CircuitState.HALF_OPEN) {
+                if (lowerName.equals(halfOpenProbeBotLower)) {
+                    if (shortLived) {
+                        long livedMs = (spawnedAt != null) ? Math.max(0L, now - spawnedAt) : 0L;
+                        tripInfo = tripCircuitLocked(now,
+                                "probe bot '" + name + "' disconnected externally after " + livedMs + "ms");
+                    } else {
+                        closeCircuitLocked();
+                        closedFromProbe = true;
+                    }
+                } else if (shortLived) {
+                    long livedMs = (spawnedAt != null) ? Math.max(0L, now - spawnedAt) : 0L;
+                    tripInfo = tripCircuitLocked(now,
+                            "bot '" + name + "' disconnected externally after " + livedMs + "ms during half-open probe");
+                }
+            } else if (shortLived) {
+                tripInfo = recordClosedFaultLocked(now,
+                        "rapid external bot disconnects (<= " + (SHORT_LIVED_QUIT_THRESHOLD_MS / 1000L) + "s lifetime)");
+            }
         }
+
+        if (tripInfo != null) {
+            handleCircuitTripped(tripInfo);
+            return;
+        }
+        if (closedFromProbe) {
+            plugin.getLogger().info("[BotLifecycleManager] Circuit breaker closed: probe bot survived health check; resuming normal bot scaling.");
+        }
+
+        scheduleCoalescedMaintain();
+    }
+
+    private void recordSpawnFailure(String lowerName) {
+        long now = clockMillis.getAsLong();
+        CircuitTripInfo tripInfo = null;
+        synchronized (circuitLock) {
+            if (circuitState == CircuitState.OPEN) {
+                return;
+            }
+            if (circuitState == CircuitState.HALF_OPEN) {
+                if (lowerName != null && (lowerName.equals(halfOpenProbeBotLower) || halfOpenProbeBotLower == null)) {
+                    tripInfo = tripCircuitLocked(now, "probe bot failed to spawn");
+                }
+            } else {
+                tripInfo = recordClosedFaultLocked(now, "consecutive bot spawn failures/disconnects");
+            }
+        }
+        if (tripInfo != null) {
+            handleCircuitTripped(tripInfo);
+        }
+    }
+
+    private CircuitTripInfo recordClosedFaultLocked(long now, String reasonDetail) {
+        pruneOldFaultsLocked(now);
+        recentFaultTimestamps.addLast(now);
+        if (recentFaultTimestamps.size() >= FAULT_TRIP_THRESHOLD) {
+            int count = recentFaultTimestamps.size();
+            return tripCircuitLocked(now,
+                    count + " faults within " + (FAULT_WINDOW_MS / 1000L) + "s (" + reasonDetail + ")");
+        }
+        return null;
+    }
+
+    private CircuitTripInfo tripCircuitLocked(long now, String reason) {
+        circuitTripCount++;
+        long backoffMs = BACKOFF_STEPS_MS[Math.min(circuitTripCount - 1, BACKOFF_STEPS_MS.length - 1)];
+        circuitState = CircuitState.OPEN;
+        spawnPausedUntilMillis = now + backoffMs;
+        recentFaultTimestamps.clear();
+        halfOpenProbeInFlight = false;
+        halfOpenProbeBotLower = null;
+        return new CircuitTripInfo(circuitTripCount, backoffMs, reason);
+    }
+
+    private void handleCircuitTripped(CircuitTripInfo tripInfo) {
+        cancelPendingSpawnTasks();
+        cancelPendingMaintainTask();
+        plugin.getLogger().warning(String.format(
+                "[BotLifecycleManager] Circuit breaker tripped (#%d): %s. Pausing automatic bot spawning for %ds.",
+                tripInfo.tripCount(), tripInfo.reason(), tripInfo.backoffMs() / 1000L));
+    }
+
+    private void pruneOldFaultsLocked(long now) {
+        long cutoff = now - FAULT_WINDOW_MS;
+        while (!recentFaultTimestamps.isEmpty() && recentFaultTimestamps.peekFirst() < cutoff) {
+            recentFaultTimestamps.pollFirst();
+        }
+    }
+
+    private void closeCircuitLocked() {
+        circuitState = CircuitState.CLOSED;
+        circuitTripCount = 0;
+        spawnPausedUntilMillis = 0L;
+        recentFaultTimestamps.clear();
+        halfOpenProbeInFlight = false;
+        halfOpenProbeBotLower = null;
+    }
+
+    /**
+     * Closes a half-open circuit once its probe bot survives past {@link #SHORT_LIVED_QUIT_THRESHOLD_MS}.
+     */
+    void checkCircuitRecovery() {
+        long now = clockMillis.getAsLong();
+        boolean recovered = false;
+        synchronized (circuitLock) {
+            pruneOldFaultsLocked(now);
+            if (circuitState == CircuitState.HALF_OPEN && halfOpenProbeInFlight && halfOpenProbeBotLower != null) {
+                Long spawnedAt = botSpawnTimes.get(halfOpenProbeBotLower);
+                boolean online = manager.isBotOnline(halfOpenProbeBotLower);
+                if (spawnedAt != null && online && (now - spawnedAt) > SHORT_LIVED_QUIT_THRESHOLD_MS) {
+                    closeCircuitLocked();
+                    recovered = true;
+                } else if (!online && !spawning.contains(halfOpenProbeBotLower)) {
+                    // Probe vanished without triggering a quit/failure callback; allow next probe
+                    halfOpenProbeInFlight = false;
+                    halfOpenProbeBotLower = null;
+                }
+            }
+        }
+        if (recovered) {
+            plugin.getLogger().info("[BotLifecycleManager] Circuit breaker closed: probe bot survived health check; resuming normal bot scaling.");
+        }
+    }
+
+    private boolean isCircuitBlocked() {
+        synchronized (circuitLock) {
+            return circuitState != CircuitState.CLOSED;
+        }
+    }
+
+    boolean isCircuitOpen() {
+        synchronized (circuitLock) {
+            return circuitState == CircuitState.OPEN;
+        }
+    }
+
+    boolean isCircuitHalfOpen() {
+        synchronized (circuitLock) {
+            return circuitState == CircuitState.HALF_OPEN;
+        }
+    }
+
+    int getCircuitTripCount() {
+        synchronized (circuitLock) {
+            return circuitTripCount;
+        }
+    }
+
+    long getSpawnPausedUntilMillis() {
+        synchronized (circuitLock) {
+            return spawnPausedUntilMillis;
+        }
+    }
+
+    boolean hasPendingMaintainTask() {
+        synchronized (maintainTaskLock) {
+            return pendingMaintainTask != null && !pendingMaintainTask.isCancelled();
+        }
+    }
+
+    int getPendingDelayedSpawnsCount() {
+        return pendingDelayedSpawns.get();
     }
 
     public void initializeAndSpawn() {
@@ -229,7 +535,7 @@ public class BotLifecycleManager {
     }
 
     private void spawnInitialBotsInternal() {
-        if (!plugin.isEnabled()) return;
+        if (!plugin.isEnabled() || isCircuitBlocked()) return;
         int initial = config.getEffectiveBaseAmount();
         if (initial <= 0) return;
 
@@ -238,7 +544,7 @@ public class BotLifecycleManager {
     }
 
     private void scheduleStaggeredSpawns(int count) {
-        if (!plugin.isEnabled() || count <= 0) return;
+        if (!plugin.isEnabled() || count <= 0 || isCircuitBlocked()) return;
 
         int maxSlots = Math.max(0, Bukkit.getMaxPlayers() - Bukkit.getOnlinePlayers().size());
         int toSchedule = Math.min(count, maxSlots);
@@ -249,14 +555,16 @@ public class BotLifecycleManager {
             long delay = accumDelay;
             pendingDelayedSpawns.incrementAndGet();
 
+            final boolean[] completed = new boolean[1];
             final BukkitTask[] holder = new BukkitTask[1];
-            holder[0] = Bukkit.getScheduler().runTaskLater(plugin, () -> {
+            BukkitTask task = Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                completed[0] = true;
                 if (holder[0] != null) {
                     pendingSpawnTasks.remove(holder[0]);
                 }
                 pendingDelayedSpawns.updateAndGet(v -> Math.max(0, v - 1));
 
-                if (!plugin.isEnabled()) return;
+                if (!plugin.isEnabled() || isCircuitBlocked()) return;
                 if (Bukkit.getOnlinePlayers().size() >= Bukkit.getMaxPlayers()) return;
 
                 int realPlayers = getRealPlayersCount();
@@ -264,10 +572,13 @@ public class BotLifecycleManager {
                 int currentEffectiveBots = calculateEffectiveBotCount();
 
                 if (currentEffectiveBots < target) {
-                    spawnOneBot();
+                    trySpawnOneBot(false);
                 }
             }, delay);
-            pendingSpawnTasks.add(holder[0]);
+            holder[0] = task;
+            if (!completed[0] && task != null) {
+                pendingSpawnTasks.add(task);
+            }
 
             accumDelay += Math.max(1L, config.getJoinQuitIntervalTicks());
         }
@@ -287,6 +598,7 @@ public class BotLifecycleManager {
                     cancel();
                     return;
                 }
+                checkCircuitRecovery();
                 checkExpiredBots();
                 cleanCooldowns();
             }
@@ -297,7 +609,7 @@ public class BotLifecycleManager {
     private void checkExpiredBots() {
         if (botExpirationTimes.isEmpty()) return;
 
-        long now = System.currentTimeMillis();
+        long now = clockMillis.getAsLong();
         for (Map.Entry<String, BotSession> entry : new ArrayList<>(botExpirationTimes.entrySet())) {
             BotSession session = entry.getValue();
             if (session == null) continue;
@@ -317,7 +629,7 @@ public class BotLifecycleManager {
 
     private void cleanCooldowns() {
         if (despawnCooldowns.isEmpty()) return;
-        long now = System.currentTimeMillis();
+        long now = clockMillis.getAsLong();
         despawnCooldowns.entrySet().removeIf(entry -> now >= entry.getValue());
     }
 
@@ -369,8 +681,10 @@ public class BotLifecycleManager {
         return onlineCount + spawning.size() + pendingDelayedSpawns.get() - pendingDespawnSet.size();
     }
 
-    private void maintainBotCount() {
+    void maintainBotCount() {
         if (!plugin.isEnabled()) return;
+
+        checkCircuitRecovery();
 
         int realPlayers = getRealPlayersCount();
         int effectiveBotCount = calculateEffectiveBotCount();
@@ -383,9 +697,43 @@ public class BotLifecycleManager {
                 effectiveBotCount, onlineCount, spawning.size(), pendingDelayedSpawns.get(), pendingDespawnSet.size(), target);
 
         if (effectiveBotCount < target) {
+            long now = clockMillis.getAsLong();
+            boolean shouldProbe = false;
+            synchronized (circuitLock) {
+                if (circuitState == CircuitState.OPEN) {
+                    if (now < spawnPausedUntilMillis) {
+                        return;
+                    }
+                    circuitState = CircuitState.HALF_OPEN;
+                    halfOpenProbeInFlight = true;
+                    halfOpenProbeBotLower = null;
+                    shouldProbe = true;
+                } else if (circuitState == CircuitState.HALF_OPEN) {
+                    if (halfOpenProbeInFlight) {
+                        return;
+                    }
+                    halfOpenProbeInFlight = true;
+                    halfOpenProbeBotLower = null;
+                    shouldProbe = true;
+                }
+            }
+
+            if (shouldProbe) {
+                DebugLogger.log(plugin.getLogger(),
+                        "BotLifecycleManager: circuit breaker half-open; launching single probe bot.");
+                if (!trySpawnOneBot(true)) {
+                    synchronized (circuitLock) {
+                        if (circuitState == CircuitState.HALF_OPEN && halfOpenProbeBotLower == null) {
+                            halfOpenProbeInFlight = false;
+                        }
+                    }
+                }
+                return;
+            }
+
             int needed = target - effectiveBotCount;
             if (needed == 1) {
-                spawnOneBot();
+                trySpawnOneBot(false);
             } else {
                 scheduleStaggeredSpawns(needed);
             }
@@ -456,14 +804,19 @@ public class BotLifecycleManager {
      * Spawns a single managed bot using adaptive cooldown fallback while respecting server capacity.
      */
     public void spawnOneBot() {
-        if (!plugin.isEnabled()) return;
+        trySpawnOneBot(false);
+    }
+
+    private boolean trySpawnOneBot(boolean isProbe) {
+        if (!plugin.isEnabled()) return false;
+        if (!isProbe && isCircuitBlocked()) return false;
         if (Bukkit.getOnlinePlayers().size() >= Bukkit.getMaxPlayers()) {
             DebugLogger.logFine(plugin.getLogger(), "BotLifecycleManager: server is at max capacity, skipping spawn.");
-            return;
+            return false;
         }
 
         Collection<FakePlayerData> allBots = manager.getAllDatabaseBots();
-        long now = System.currentTimeMillis();
+        long now = clockMillis.getAsLong();
 
         List<FakePlayerData> availableOfflineBots = allBots.stream()
                 .filter(d -> d != null && d.getName() != null)
@@ -493,14 +846,23 @@ public class BotLifecycleManager {
             final String lowerKey = name.toLowerCase(Locale.ROOT);
 
             if (spawning.add(lowerKey)) {
+                if (isProbe) {
+                    synchronized (circuitLock) {
+                        if (circuitState == CircuitState.HALF_OPEN) {
+                            halfOpenProbeBotLower = lowerKey;
+                        }
+                    }
+                }
                 manager.spawnBotAsync(name, success -> {
                     if (!Boolean.TRUE.equals(success)) {
                         spawning.remove(lowerKey);
                         DebugLogger.log(plugin.getLogger(), "BotLifecycleManager: failed to spawn inactive bot '%s'", name);
+                        recordSpawnFailure(lowerKey);
                     }
                 });
+                return true;
             }
-            return;
+            return false;
         }
 
         Set<String> usedNamesLower = new HashSet<>();
@@ -519,19 +881,29 @@ public class BotLifecycleManager {
             if (loc != null) {
                 if (!manager.addBot(newName, loc)) {
                     spawning.remove(newLowerKey);
-                    return;
+                    return false;
+                }
+                if (isProbe) {
+                    synchronized (circuitLock) {
+                        if (circuitState == CircuitState.HALF_OPEN) {
+                            halfOpenProbeBotLower = newLowerKey;
+                        }
+                    }
                 }
                 manager.spawnBotAsync(newName, success -> {
                     if (!Boolean.TRUE.equals(success)) {
                         spawning.remove(newLowerKey);
                         DebugLogger.log(plugin.getLogger(), "BotLifecycleManager: failed to spawn new bot '%s'", newName);
+                        recordSpawnFailure(newLowerKey);
                     }
                 });
+                return true;
             } else {
                 spawning.remove(newLowerKey);
                 plugin.getLogger().warning("[BotLifecycleManager] No spawn location available.");
             }
         }
+        return false;
     }
 
     private Location getSpawnLocation() {

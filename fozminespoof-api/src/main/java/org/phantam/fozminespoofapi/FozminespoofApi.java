@@ -4,6 +4,7 @@ import org.bukkit.Location;
 import org.bukkit.entity.Player;
 
 import java.util.UUID;
+import java.util.function.Predicate;
 
 /**
  * Core bridge interface between the plugin core and version-specific NMS implementations.
@@ -23,6 +24,29 @@ public interface FozminespoofApi {
      * @return the Bukkit Player representation of the spawned fake player
      */
     Player spawnPlayer(String name, UUID uuid, Location loc, boolean hideTab);
+
+    /**
+     * Spawns a fake player into the server world, evaluating an optional pre-placement check
+     * (such as {@code PlayerLoginEvent}) after entity construction and before
+     * {@code PlayerList.placeNewPlayer} fires {@code PlayerJoinEvent}.
+     *
+     * @param name          the display name of the fake player
+     * @param uuid          the UUID to assign (must be unique)
+     * @param loc           the spawn location (world + coordinates)
+     * @param hideTab       if true, the fake player will not appear in the tab list
+     * @param prePlaceCheck optional predicate invoked before joining the world; returning
+     *                      {@code false} aborts spawning without firing join events
+     * @return the Bukkit Player representation of the spawned fake player, or {@code null} if aborted
+     */
+    default Player spawnPlayer(String name, UUID uuid, Location loc, boolean hideTab,
+                               Predicate<Player> prePlaceCheck) {
+        Player player = spawnPlayer(name, uuid, loc, hideTab);
+        if (player != null && prePlaceCheck != null && !prePlaceCheck.test(player)) {
+            despawnPlayer(uuid);
+            return null;
+        }
+        return player;
+    }
 
     /**
      * Despawns and removes a fake player from the world and server's player list.

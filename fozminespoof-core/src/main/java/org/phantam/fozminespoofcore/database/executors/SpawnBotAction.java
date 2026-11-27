@@ -115,33 +115,30 @@ public class SpawnBotAction implements org.phantam.fozminespoofapi.action.IBotAc
                         .active(true)
                         .build();
 
-                // Spawn NMS player entity BEFORE persisting active=true to avoid ghost DB rows on failure
-                Player entity = spawnNpcInBotWorld(updatedData, forcedLocation);
+                // Spawn NMS player entity, firing PlayerLoginEvent BEFORE PlayerList.placeNewPlayer (PlayerJoinEvent)
+                Player entity;
+                try {
+                    entity = spawnNpcInBotWorld(updatedData, forcedLocation, address);
+                } catch (Exception e) {
+                    plugin.getLogger().log(Level.WARNING,
+                            "[SpawnBotAction] Failed to spawn bot '" + canonicalName + "': " + e.getMessage(), e);
+                    safeAccept(callback, false);
+                    return;
+                }
                 if (entity == null) {
                     safeAccept(callback, false);
                     return;
                 }
 
-                // Ensure entity is positioned in target world
-                if (!entity.getWorld().getName().equalsIgnoreCase(forcedLocation.getWorld().getName())) {
+                // Fallback guard if the bridge did not place the entity directly in the target world
+                if (entity.getWorld() != null
+                        && !entity.getWorld().getName().equalsIgnoreCase(forcedLocation.getWorld().getName())) {
                     entity.teleport(forcedLocation);
                 }
 
                 registry.register(updatedData, entity);
 
-                // Fire standard player login event
-                PlayerLoginEvent loginEvent = new PlayerLoginEvent(entity, "", address);
-                Bukkit.getPluginManager().callEvent(loginEvent);
-                if (loginEvent.getResult() != PlayerLoginEvent.Result.ALLOWED) {
-                    registry.unregister(canonicalName);
-                    if (plugin.getBridge() != null) {
-                        plugin.getBridge().despawnPlayer(uuid);
-                    }
-                    safeAccept(callback, false);
-                    return;
-                }
-
-                // Persist active state only after spawn & login checks succeed
+                // Persist active state only after spawn & pre-place login checks succeed
                 database.saveFakePlayer(updatedData);
                 if (plugin.getFakePlayerManager() != null) {
                     plugin.getFakePlayerManager().updateCache(updatedData);
@@ -236,7 +233,7 @@ public class SpawnBotAction implements org.phantam.fozminespoofapi.action.IBotAc
         return world.getSpawnLocation();
     }
 
-    private Player spawnNpcInBotWorld(FakePlayerData data, Location forcedLocation) {
+    Player spawnNpcInBotWorld(FakePlayerData data, Location forcedLocation, InetAddress address) {
         if (plugin.getBridge() == null) {
             plugin.getLogger().severe("[SpawnBotAction] NMS bridge is not available!");
             return null;
@@ -246,7 +243,20 @@ public class SpawnBotAction implements org.phantam.fozminespoofapi.action.IBotAc
         }
 
         boolean hideTab = plugin.getConfigManager().isHideInTab();
-        return plugin.getBridge().spawnPlayer(data.getName(), data.getUuid(), forcedLocation, hideTab);
+        InetAddress loginAddress = (address != null) ? address : InetAddress.getLoopbackAddress();
+        return plugin.getBridge().spawnPlayer(
+                data.getName(),
+                data.getUuid(),
+                forcedLocation,
+                hideTab,
+                candidate -> firePlayerLoginEvent(candidate, loginAddress)
+        );
+    }
+
+    boolean firePlayerLoginEvent(Player entity, InetAddress address) {
+        PlayerLoginEvent loginEvent = new PlayerLoginEvent(entity, "", address);
+        Bukkit.getPluginManager().callEvent(loginEvent);
+        return loginEvent.getResult() == PlayerLoginEvent.Result.ALLOWED;
     }
 
     public void setLifecycleManager(BotLifecycleManager lifecycle) {

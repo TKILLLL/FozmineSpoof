@@ -40,6 +40,11 @@ public class FakeServerPlayer extends ServerPlayer {
     }
 
     @Override
+    public void fudgeSpawnLocation(ServerLevel level) {
+        // No-op: avoid probing/loading overworld spawn chunks during placeNewPlayer.
+    }
+
+    @Override
     public boolean isCreative() {
         return true;
     }

@@ -46,6 +46,12 @@ public class FakePlayerManager {
      */
     private final Set<String> spawningInFlight = ConcurrentHashMap.newKeySet();
 
+    /**
+     * UUIDs of externally-disconnected bots awaiting next-tick NMS bridge cleanup so
+     * {@code PlayerList.remove} and MONITOR {@code PlayerQuitEvent} listeners complete first.
+     */
+    private final Set<UUID> pendingBridgeCleanup = ConcurrentHashMap.newKeySet();
+
     private final AddBotAction addAction;
     private final SpawnBotAction spawnAction;
     private final DespawnBotAction despawnAction;
@@ -275,8 +281,11 @@ public class FakePlayerManager {
             if (cached != null) {
                 updateCache(cached.withActive(false));
             }
-            if (pingJitterTask != null && existing != null) {
-                pingJitterTask.removeBot(existing.getUuid());
+            if (existing != null && existing.getUuid() != null) {
+                pendingBridgeCleanup.remove(existing.getUuid());
+                if (pingJitterTask != null) {
+                    pingJitterTask.removeBot(existing.getUuid());
+                }
             }
         }
         return result;
@@ -348,19 +357,36 @@ public class FakePlayerManager {
     }
 
     /**
-     * Despawns all online bots during plugin shutdown.
+     * Despawns all online bots during plugin shutdown and drains any pending bridge cleanups
+     * from externally-kicked bots whose scheduled next-tick cleanup was cancelled on disable.
      */
     public void despawnAllOnShutdown() {
         spawningInFlight.clear();
         Collection<FakePlayerData> onlineData = this.getOnlineBotsData();
-        if (onlineData == null || onlineData.isEmpty()) return;
+        if (onlineData != null && !onlineData.isEmpty()) {
+            for (FakePlayerData bot : new ArrayList<>(onlineData)) {
+                if (bot != null && bot.getName() != null) {
+                    try {
+                        despawnBot(bot.getName());
+                    } catch (Exception e) {
+                        plugin.getLogger().log(Level.WARNING, "[FakePlayerManager] Failed to despawn bot '" + bot.getName() + "' on shutdown: " + e.getMessage(), e);
+                    }
+                }
+            }
+        }
 
-        for (FakePlayerData bot : new ArrayList<>(onlineData)) {
-            if (bot != null && bot.getName() != null) {
-                try {
-                    despawnBot(bot.getName());
-                } catch (Exception e) {
-                    plugin.getLogger().log(Level.WARNING, "[FakePlayerManager] Failed to despawn bot '" + bot.getName() + "' on shutdown: " + e.getMessage(), e);
+        if (!pendingBridgeCleanup.isEmpty()) {
+            ArrayList<UUID> pendingUuids = new ArrayList<>(pendingBridgeCleanup);
+            pendingBridgeCleanup.clear();
+            if (plugin.getBridge() != null) {
+                for (UUID uuid : pendingUuids) {
+                    if (uuid != null) {
+                        try {
+                            plugin.getBridge().despawnPlayer(uuid);
+                        } catch (Exception e) {
+                            plugin.getLogger().log(Level.WARNING, "[FakePlayerManager] Failed to clean up bridge entry for '" + uuid + "' on shutdown: " + e.getMessage(), e);
+                        }
+                    }
                 }
             }
         }
@@ -380,6 +406,14 @@ public class FakePlayerManager {
         return this.pingJitterTask;
     }
 
+    FakePlayerRegistry getRegistry() {
+        return this.registry;
+    }
+
+    int getPendingBridgeCleanupCount() {
+        return this.pendingBridgeCleanup.size();
+    }
+
     /**
      * Handles an external quit event (e.g., when a bot is removed by another plugin).
      * Intentionally initiated despawns unregister from {@link FakePlayerRegistry} before firing
@@ -395,11 +429,15 @@ public class FakePlayerManager {
         FakePlayerData onlineData = registry.getData(name);
         Player entity = registry.getEntity(name);
         String canonicalName = (onlineData != null && onlineData.getName() != null) ? onlineData.getName() : name;
+        String lowerKey = canonicalName.toLowerCase(Locale.ROOT);
+        UUID kickedUuid = (onlineData != null && onlineData.getUuid() != null)
+                ? onlineData.getUuid()
+                : (entity != null ? entity.getUniqueId() : null);
 
         registry.unregister(canonicalName);
-        spawningInFlight.remove(canonicalName.toLowerCase(Locale.ROOT));
+        spawningInFlight.remove(lowerKey);
 
-        FakePlayerData cached = botCache.get(canonicalName.toLowerCase(Locale.ROOT));
+        FakePlayerData cached = botCache.get(lowerKey);
         FakePlayerData inactiveData = null;
         if (cached != null) {
             inactiveData = cached.withActive(false);
@@ -408,15 +446,17 @@ public class FakePlayerManager {
             inactiveData = onlineData.withActive(false);
         }
 
-        if (plugin.getRankWeightManager() != null && onlineData != null) {
-            plugin.getRankWeightManager().resetRank(onlineData.getUuid(), entity);
+        if (plugin.getRankWeightManager() != null && kickedUuid != null) {
+            plugin.getRankWeightManager().resetRank(kickedUuid, entity);
         }
-        if (pingJitterTask != null && onlineData != null) {
-            pingJitterTask.removeBot(onlineData.getUuid());
+        if (pingJitterTask != null && kickedUuid != null) {
+            pingJitterTask.removeBot(kickedUuid);
         }
         if (lifecycleManager != null) {
-            lifecycleManager.onBotDespawn(canonicalName);
+            lifecycleManager.onBotExternalQuit(canonicalName);
         }
+
+        scheduleExternalBridgeCleanup(canonicalName, lowerKey, kickedUuid);
 
         if (plugin.isEnabled()) {
             final FakePlayerData toSave = inactiveData;
@@ -428,6 +468,28 @@ public class FakePlayerManager {
                             .ifPresent(data -> database.saveFakePlayer(data.withActive(false)));
                 }
             });
+        }
+    }
+
+    private void scheduleExternalBridgeCleanup(String canonicalName, String lowerKey, UUID kickedUuid) {
+        if (kickedUuid == null) {
+            return;
+        }
+        pendingBridgeCleanup.add(kickedUuid);
+        if (plugin.isEnabled()) {
+            Bukkit.getScheduler().runTask(plugin, () -> {
+                if (!pendingBridgeCleanup.remove(kickedUuid)) {
+                    return;
+                }
+                if (plugin.isEnabled()
+                        && !registry.isOnline(canonicalName)
+                        && !spawningInFlight.contains(lowerKey)
+                        && plugin.getBridge() != null) {
+                    plugin.getBridge().despawnPlayer(kickedUuid);
+                }
+            });
+        } else if (pendingBridgeCleanup.remove(kickedUuid) && plugin.getBridge() != null) {
+            plugin.getBridge().despawnPlayer(kickedUuid);
         }
     }
 }

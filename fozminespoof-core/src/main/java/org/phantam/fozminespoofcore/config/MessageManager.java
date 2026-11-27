@@ -20,13 +20,19 @@ public class MessageManager {
 
     private final JavaPlugin plugin;
     private final File configFile;
-    private volatile FileConfiguration config;
+    private volatile FileConfiguration config = new YamlConfiguration();
     private volatile String prefix = "";
 
     public MessageManager(JavaPlugin plugin) {
+        this(plugin, true);
+    }
+
+    MessageManager(JavaPlugin plugin, boolean autoLoad) {
         this.plugin = plugin;
         this.configFile = new File(plugin.getDataFolder(), "messages.yml");
-        this.reload();
+        if (autoLoad) {
+            this.reload();
+        }
     }
 
     /**

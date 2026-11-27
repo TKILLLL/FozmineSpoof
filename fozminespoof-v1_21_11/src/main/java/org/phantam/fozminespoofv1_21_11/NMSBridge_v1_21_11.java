@@ -38,6 +38,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.Predicate;
 import java.util.logging.Level;
 
 /**
@@ -112,8 +113,31 @@ public class NMSBridge_v1_21_11 implements FozminespoofApi {
         return plugin;
     }
 
+    private void abortPrePlaceSpawn(UUID uuid, ServerPlayer fakePlayer, Player bukkitPlayer, Plugin plugin) {
+        activeFakePlayers.remove(uuid, fakePlayer);
+        if (plugin != null && bukkitPlayer != null) {
+            bukkitPlayer.removeMetadata("NPC", plugin);
+        }
+        if (fakePlayer.connection != null && fakePlayer.connection.connection != null) {
+            Connection conn = fakePlayer.connection.connection;
+            if (conn instanceof FakeNetworkManager fakeNet) {
+                fakeNet.closeFakeChannel();
+            } else if (conn.channel instanceof EmbeddedChannel embedded) {
+                try {
+                    embedded.finishAndReleaseAll();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
     @Override
     public Player spawnPlayer(String name, UUID uuid, Location loc, boolean hideTab) {
+        return spawnPlayer(name, uuid, loc, hideTab, null);
+    }
+
+    @Override
+    public Player spawnPlayer(String name, UUID uuid, Location loc, boolean hideTab, Predicate<Player> prePlaceCheck) {
         if (name == null || uuid == null || loc == null || loc.getWorld() == null) {
             Bukkit.getLogger().log(Level.WARNING, "[NMSBridge_v1_21_11] spawnPlayer aborted: null name, uuid, location, or world");
             return null;
@@ -132,9 +156,24 @@ public class NMSBridge_v1_21_11 implements FozminespoofApi {
         activeFakePlayers.put(uuid, fakePlayer);
 
         Player bukkitPlayer = fakePlayer.getBukkitEntity();
+        bukkitPlayer.setPersistent(false);
         Plugin plugin = getPluginInstance();
         if (plugin != null) {
             bukkitPlayer.setMetadata("NPC", new FixedMetadataValue(plugin, true));
+        }
+
+        if (prePlaceCheck != null) {
+            boolean allowed;
+            try {
+                allowed = prePlaceCheck.test(bukkitPlayer);
+            } catch (RuntimeException e) {
+                abortPrePlaceSpawn(uuid, fakePlayer, bukkitPlayer, plugin);
+                throw e;
+            }
+            if (!allowed) {
+                abortPrePlaceSpawn(uuid, fakePlayer, bukkitPlayer, plugin);
+                return null;
+            }
         }
 
         try {
@@ -217,6 +256,7 @@ public class NMSBridge_v1_21_11 implements FozminespoofApi {
             activeFakePlayers.put(uuid, newPlayer);
 
             Player bukkitPlayer = newPlayer.getBukkitEntity();
+            bukkitPlayer.setPersistent(false);
             Plugin plugin = getPluginInstance();
             if (plugin != null) {
                 bukkitPlayer.setMetadata("NPC", new FixedMetadataValue(plugin, true));

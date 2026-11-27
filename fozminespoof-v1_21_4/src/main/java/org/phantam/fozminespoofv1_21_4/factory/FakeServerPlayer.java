@@ -1,6 +1,7 @@
 package org.phantam.fozminespoofv1_21_4.factory;
 
 import com.mojang.authlib.GameProfile;
+import net.minecraft.core.BlockPos;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ClientInformation;
 import net.minecraft.server.level.ServerLevel;
@@ -37,6 +38,12 @@ public class FakeServerPlayer extends ServerPlayer {
     @Override
     public boolean isSpectator() {
         return false;
+    }
+
+    @Override
+    public BlockPos adjustSpawnLocation(ServerLevel level, BlockPos pos) {
+        // Return pos directly without probing/loading overworld spawn chunks during placeNewPlayer.
+        return pos;
     }
 
     @Override

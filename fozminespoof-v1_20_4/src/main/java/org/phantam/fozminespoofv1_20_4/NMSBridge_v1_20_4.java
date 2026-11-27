@@ -17,8 +17,12 @@ import org.bukkit.craftbukkit.v1_20_R3.CraftWorld;
 import org.bukkit.craftbukkit.v1_20_R3.entity.CraftPlayer;
 import org.bukkit.craftbukkit.v1_20_R3.util.CraftChatMessage;
 import org.bukkit.entity.Player;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
 import org.bukkit.metadata.FixedMetadataValue;
 import org.bukkit.plugin.Plugin;
+import org.spigotmc.event.player.PlayerSpawnLocationEvent;
 import org.phantam.fozminespoofapi.FozminespoofApi;
 import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofv1_20_4.factory.FakePlayerFactory;
@@ -37,6 +41,8 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Predicate;
 import java.util.logging.Level;
 
 /**
@@ -50,6 +56,8 @@ public class NMSBridge_v1_20_4 implements FozminespoofApi {
 
     private final Map<UUID, ServerPlayer> activeFakePlayers = new ConcurrentHashMap<>();
     private final Set<UUID> skinUpdatingUuids = ConcurrentHashMap.newKeySet();
+    private final Map<UUID, Location> pendingSpawnLocations = new ConcurrentHashMap<>();
+    private final AtomicBoolean spawnLocationListenerRegistered = new AtomicBoolean(false);
     private volatile Plugin pluginInstance;
 
     private static Field findPlayerListMapField(String expectedName, Class<?> expectedKeyType) {
@@ -111,8 +119,53 @@ public class NMSBridge_v1_20_4 implements FozminespoofApi {
         return plugin;
     }
 
+    private void ensureSpawnLocationListenerRegistered(Plugin plugin) {
+        if (plugin == null || !plugin.isEnabled()) {
+            return;
+        }
+        if (spawnLocationListenerRegistered.compareAndSet(false, true)) {
+            try {
+                Bukkit.getPluginManager().registerEvents(new Listener() {
+                    @EventHandler(priority = EventPriority.HIGHEST)
+                    public void onBotSpawnLocation(PlayerSpawnLocationEvent event) {
+                        Location target = pendingSpawnLocations.get(event.getPlayer().getUniqueId());
+                        if (target != null) {
+                            event.setSpawnLocation(target.clone());
+                        }
+                    }
+                }, plugin);
+            } catch (RuntimeException e) {
+                spawnLocationListenerRegistered.set(false);
+                throw e;
+            }
+        }
+    }
+
+    private void abortPrePlaceSpawn(UUID uuid, ServerPlayer fakePlayer, Player bukkitPlayer, Plugin plugin) {
+        activeFakePlayers.remove(uuid, fakePlayer);
+        if (plugin != null && bukkitPlayer != null) {
+            bukkitPlayer.removeMetadata("NPC", plugin);
+        }
+        if (fakePlayer.connection != null && fakePlayer.connection.connection != null) {
+            Connection conn = fakePlayer.connection.connection;
+            if (conn instanceof FakeNetworkManager fakeNet) {
+                fakeNet.closeFakeChannel();
+            } else if (conn.channel instanceof EmbeddedChannel embedded) {
+                try {
+                    embedded.finishAndReleaseAll();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
     @Override
     public Player spawnPlayer(String name, UUID uuid, Location loc, boolean hideTab) {
+        return spawnPlayer(name, uuid, loc, hideTab, null);
+    }
+
+    @Override
+    public Player spawnPlayer(String name, UUID uuid, Location loc, boolean hideTab, Predicate<Player> prePlaceCheck) {
         if (name == null || uuid == null || loc == null || loc.getWorld() == null) {
             Bukkit.getLogger().log(Level.WARNING, "[NMSBridge_v1_20_4] spawnPlayer aborted: null name, uuid, location, or world");
             return null;
@@ -131,11 +184,28 @@ public class NMSBridge_v1_20_4 implements FozminespoofApi {
         activeFakePlayers.put(uuid, fakePlayer);
 
         Player bukkitPlayer = fakePlayer.getBukkitEntity();
+        bukkitPlayer.setPersistent(false);
         Plugin plugin = getPluginInstance();
         if (plugin != null) {
             bukkitPlayer.setMetadata("NPC", new FixedMetadataValue(plugin, true));
         }
 
+        if (prePlaceCheck != null) {
+            boolean allowed;
+            try {
+                allowed = prePlaceCheck.test(bukkitPlayer);
+            } catch (RuntimeException e) {
+                abortPrePlaceSpawn(uuid, fakePlayer, bukkitPlayer, plugin);
+                throw e;
+            }
+            if (!allowed) {
+                abortPrePlaceSpawn(uuid, fakePlayer, bukkitPlayer, plugin);
+                return null;
+            }
+        }
+
+        ensureSpawnLocationListenerRegistered(plugin);
+        pendingSpawnLocations.put(uuid, loc.clone());
         try {
             Connection connection = fakePlayer.connection.connection;
             CommonListenerCookie cookie = CommonListenerCookie.createInitial(fakePlayer.getGameProfile());
@@ -144,6 +214,8 @@ public class NMSBridge_v1_20_4 implements FozminespoofApi {
             activeFakePlayers.remove(uuid, fakePlayer);
             cleanupFakePlayer(server, fakePlayer);
             throw e;
+        } finally {
+            pendingSpawnLocations.remove(uuid);
         }
 
         int initialLatency = ThreadLocalRandom.current().nextInt(20, 201);
@@ -216,11 +288,14 @@ public class NMSBridge_v1_20_4 implements FozminespoofApi {
             activeFakePlayers.put(uuid, newPlayer);
 
             Player bukkitPlayer = newPlayer.getBukkitEntity();
+            bukkitPlayer.setPersistent(false);
             Plugin plugin = getPluginInstance();
             if (plugin != null) {
                 bukkitPlayer.setMetadata("NPC", new FixedMetadataValue(plugin, true));
             }
 
+            ensureSpawnLocationListenerRegistered(plugin);
+            pendingSpawnLocations.put(uuid, currentLoc.clone());
             try {
                 Connection connection = newPlayer.connection.connection;
                 CommonListenerCookie cookie = CommonListenerCookie.createInitial(newPlayer.getGameProfile());
@@ -229,6 +304,8 @@ public class NMSBridge_v1_20_4 implements FozminespoofApi {
                 activeFakePlayers.remove(uuid, newPlayer);
                 cleanupFakePlayer(server, newPlayer);
                 throw e;
+            } finally {
+                pendingSpawnLocations.remove(uuid);
             }
 
             setConnectionLatency(newPlayer, preservedLatency);

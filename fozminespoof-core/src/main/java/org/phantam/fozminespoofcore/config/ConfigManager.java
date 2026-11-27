@@ -98,7 +98,7 @@ public class ConfigManager {
 
     public ConfigManager(JavaPlugin plugin) {
         this.plugin = plugin;
-        this.messageManager = new MessageManager(plugin);
+        this.messageManager = new MessageManager(plugin, false);
         this.reloadAllConfigs();
     }
 
@@ -107,13 +107,14 @@ public class ConfigManager {
             plugin.reloadConfig();
             FileConfiguration config = plugin.getConfig();
 
-            messageManager.reload();
             debug = config.getBoolean(DEBUG, false);
             DebugLogger.setDebugEnabled(debug);
 
             if (debug) {
                 DebugLogger.log(plugin.getLogger(), "ConfigManager: reloading configuration...");
             }
+
+            messageManager.reload();
 
             botWorldName = config.getString(BOT_WORLD, "botworld");
             joinLeaveMessageEnable = config.getBoolean(JOIN_LEAVE_ENABLE, true);

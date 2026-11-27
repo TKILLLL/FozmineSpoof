@@ -13,8 +13,9 @@ import java.net.InetSocketAddress;
 
 /**
  * Fake NetworkManager that provides a virtual connection for fake players in Minecraft 1.20.6.
- * Keeps isConnected() true while open so PlayerList.placeNewPlayer() completes cleanly,
- * while safely dropping all outbound packets.
+ * Uses a named {@link FakeChannel} so ProtocolLib, PacketEvents, and ViaVersion skip Netty
+ * pipeline injection, while keeping {@link #isConnected()} true until closed so
+ * {@code PlayerList.placeNewPlayer()} completes cleanly.
  */
 public class FakeNetworkManager extends Connection {
 
@@ -23,14 +24,14 @@ public class FakeNetworkManager extends Connection {
     public FakeNetworkManager() {
         super(PacketFlow.SERVERBOUND);
 
-        this.channel = new EmbeddedChannel();
+        this.channel = new FakeChannel();
         this.address = new InetSocketAddress("127.0.0.1", 25565);
         this.preparing = false;
     }
 
     @Override
     public boolean isConnected() {
-        return !this.closed && this.channel != null && this.channel.isOpen();
+        return !this.closed && this.channel != null;
     }
 
     @Override
@@ -56,6 +57,11 @@ public class FakeNetworkManager extends Connection {
         completeListener(listener);
     }
 
+    @Override
+    public void flushChannel() {
+        // No-op: no live socket to flush
+    }
+
     private void completeListener(PacketSendListener listener) {
         if (listener != null) {
             try {
@@ -77,8 +83,7 @@ public class FakeNetworkManager extends Connection {
                 embedded.finishAndReleaseAll();
             } catch (Exception ignored) {
             }
-        }
-        if (this.channel != null && this.channel.isOpen()) {
+        } else if (this.channel != null && !this.channel.closeFuture().isDone()) {
             try {
                 this.channel.close();
             } catch (Exception ignored) {

@@ -7,6 +7,11 @@ dependencies {
     compileOnly(project(":fozminespoof-api"))
 
     paperweight.paperDevBundle("26.2.build.+")
+
+    testImplementation(project(":fozminespoof-api"))
+    testImplementation(platform("org.junit:junit-bom:5.10.2"))
+    testImplementation("org.junit.jupiter:junit-jupiter")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
 paperweight {
@@ -33,5 +38,9 @@ tasks {
     compileJava {
         options.encoding = "UTF-8"
         options.release.set(25)
+    }
+
+    test {
+        useJUnitPlatform()
     }
 }
