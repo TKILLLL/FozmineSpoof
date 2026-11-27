@@ -12,6 +12,7 @@ import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
@@ -25,13 +26,19 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import java.util.logging.Logger;
 
 /**
  * Service for fetching AI responses from various providers (OpenAI, Gemini, Custom).
  * Supports conversation memory history, model-aware reasoning parameters, token-headroom overrides
- * for structured multi-bot dialogues, upstream HTTP 429 backoff reporting, and redacted diagnostics.
+ * for structured multi-bot dialogues, non-blocking transient HTTP 502/503/504 &amp; timeout retries,
+ * upstream HTTP 429 backoff reporting, and redacted diagnostics.
  */
 public class AiProviderService {
 
@@ -40,6 +47,9 @@ public class AiProviderService {
     private static final String DEFAULT_GEMINI_MODELS_BASE = "https://generativelanguage.googleapis.com/v1beta/models/";
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(10);
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(20);
+    private static final int MAX_TRANSIENT_HTTP_RETRIES = 2;
+    private static final int MAX_TIMEOUT_RETRIES = 1;
+    private static final long DEFAULT_BASE_RETRY_DELAY_MS = 1_200L;
     private static final int REASONING_MIN_TOKEN_HEADROOM = 512;
     private static final int GEMINI_25_PRO_MIN_THINKING_BUDGET = 128;
     private static final int GEMINI_25_PRO_EXTRA_HEADROOM = 256;
@@ -48,11 +58,15 @@ public class AiProviderService {
     private static final AtomicInteger THREAD_COUNTER = new AtomicInteger(1);
 
     private final ExecutorService httpExecutor;
+    private final ScheduledExecutorService retryScheduler;
     private final HttpClient httpClient;
     private final Logger logger;
     private final String openAiEndpointUrl;
     private final String geminiModelsBaseUrl;
+    private final Duration requestTimeout;
+    private final long baseRetryDelayMs;
     private volatile AiTrafficController trafficController;
+    private volatile boolean closed = false;
 
     public record ChatMessage(String role, String content, long timestamp) {}
 
@@ -70,6 +84,12 @@ public class AiProviderService {
 
     AiProviderService(Logger logger, String openAiEndpointUrl, String geminiModelsBaseUrl,
                       AiTrafficController trafficController) {
+        this(logger, openAiEndpointUrl, geminiModelsBaseUrl, trafficController,
+                REQUEST_TIMEOUT, DEFAULT_BASE_RETRY_DELAY_MS);
+    }
+
+    AiProviderService(Logger logger, String openAiEndpointUrl, String geminiModelsBaseUrl,
+                      AiTrafficController trafficController, Duration requestTimeout, long baseRetryDelayMs) {
         this.logger = (logger != null) ? logger : Logger.getLogger(AiProviderService.class.getName());
         this.openAiEndpointUrl = (openAiEndpointUrl != null && !openAiEndpointUrl.isBlank())
                 ? openAiEndpointUrl.trim() : DEFAULT_OPENAI_ENDPOINT;
@@ -77,8 +97,16 @@ public class AiProviderService {
                 ? geminiModelsBaseUrl.trim() : DEFAULT_GEMINI_MODELS_BASE;
         this.geminiModelsBaseUrl = base.endsWith("/") ? base : base + "/";
         this.trafficController = trafficController;
+        this.requestTimeout = (requestTimeout != null && !requestTimeout.isNegative() && !requestTimeout.isZero())
+                ? requestTimeout : REQUEST_TIMEOUT;
+        this.baseRetryDelayMs = Math.max(0L, baseRetryDelayMs);
         this.httpExecutor = Executors.newCachedThreadPool(r -> {
             Thread thread = new Thread(r, "FozmineSpoof-AI-HTTP-" + THREAD_COUNTER.getAndIncrement());
+            thread.setDaemon(true);
+            return thread;
+        });
+        this.retryScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread thread = new Thread(r, "FozmineSpoof-AI-Retry-" + THREAD_COUNTER.getAndIncrement());
             thread.setDaemon(true);
             return thread;
         });
@@ -93,6 +121,8 @@ public class AiProviderService {
     }
 
     public void shutdown() {
+        this.closed = true;
+        retryScheduler.shutdownNow();
         httpExecutor.shutdownNow();
     }
 
@@ -156,27 +186,11 @@ public class AiProviderService {
                     .header("Content-Type", "application/json")
                     .header("Authorization", "Bearer " + apiKey)
                     .POST(HttpRequest.BodyPublishers.ofString(jsonPayload))
-                    .timeout(REQUEST_TIMEOUT)
+                    .timeout(requestTimeout)
                     .build();
 
-            return httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofString())
-                    .thenApply(response -> {
-                        if (response.statusCode() == 200) {
-                            notifyUpstreamSuccess();
-                            return parseOpenAIResponse(response.body(), "OpenAI", logger);
-                        }
-                        if (response.statusCode() == 429) {
-                            notifyUpstreamRateLimit(parseRetryAfterSeconds(response));
-                        }
-                        logger.warning("[AiProviderService] OpenAI HTTP " + response.statusCode()
-                                + ": " + summarizeErrorBody(response.body(), apiKey));
-                        return null;
-                    })
-                    .exceptionally(ex -> {
-                        logger.warning("[AiProviderService] OpenAI request failed: "
-                                + formatException(ex, apiKey));
-                        return null;
-                    });
+            return sendWithRetry(request, "OpenAI", "", apiKey,
+                    body -> parseOpenAIResponse(body, "OpenAI", logger));
         } catch (Exception e) {
             logger.warning("[AiProviderService] Failed to build OpenAI request: "
                     + formatException(e, apiKey));
@@ -337,27 +351,11 @@ public class AiProviderService {
                     .header("Content-Type", "application/json")
                     .header("x-goog-api-key", apiKey)
                     .POST(HttpRequest.BodyPublishers.ofString(jsonPayload))
-                    .timeout(REQUEST_TIMEOUT)
+                    .timeout(requestTimeout)
                     .build();
 
-            return httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofString())
-                    .thenApply(response -> {
-                        if (response.statusCode() == 200) {
-                            notifyUpstreamSuccess();
-                            return parseGeminiResponse(response.body(), logger);
-                        }
-                        if (response.statusCode() == 429) {
-                            notifyUpstreamRateLimit(parseRetryAfterSeconds(response));
-                        }
-                        logger.warning("[AiProviderService] Gemini HTTP " + response.statusCode()
-                                + " (model=" + normalizedModel + "): " + summarizeErrorBody(response.body(), apiKey));
-                        return null;
-                    })
-                    .exceptionally(ex -> {
-                        logger.warning("[AiProviderService] Gemini request failed (model=" + normalizedModel + "): "
-                                + formatException(ex, apiKey));
-                        return null;
-                    });
+            return sendWithRetry(request, "Gemini", " (model=" + normalizedModel + ")", apiKey,
+                    body -> parseGeminiResponse(body, logger));
         } catch (Exception e) {
             logger.warning("[AiProviderService] Failed to build Gemini request: "
                     + formatException(e, apiKey));
@@ -628,7 +626,7 @@ public class AiProviderService {
                     .uri(URI.create(url))
                     .header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(jsonPayload))
-                    .timeout(REQUEST_TIMEOUT);
+                    .timeout(requestTimeout);
 
             if (apiKey != null) {
                 reqBuilder.header("Authorization", "Bearer " + apiKey);
@@ -636,24 +634,8 @@ public class AiProviderService {
 
             HttpRequest request = reqBuilder.build();
 
-            return httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofString())
-                    .thenApply(response -> {
-                        if (response.statusCode() == 200) {
-                            notifyUpstreamSuccess();
-                            return parseOpenAIResponse(response.body(), "Custom endpoint", logger);
-                        }
-                        if (response.statusCode() == 429) {
-                            notifyUpstreamRateLimit(parseRetryAfterSeconds(response));
-                        }
-                        logger.warning("[AiProviderService] Custom endpoint HTTP " + response.statusCode()
-                                + ": " + summarizeErrorBody(response.body(), apiKey));
-                        return null;
-                    })
-                    .exceptionally(ex -> {
-                        logger.warning("[AiProviderService] Custom endpoint request failed: "
-                                + formatException(ex, apiKey));
-                        return null;
-                    });
+            return sendWithRetry(request, "Custom endpoint", "", apiKey,
+                    body -> parseOpenAIResponse(body, "Custom endpoint", logger));
         } catch (Exception e) {
             logger.warning("[AiProviderService] Failed to build Custom endpoint request: "
                     + formatException(e, apiKey));
@@ -682,6 +664,139 @@ public class AiProviderService {
         return normalized.endsWith("/chat/completions")
                 ? normalized
                 : normalized + "/chat/completions";
+    }
+
+    // --------------------- Async Non-Blocking Transient Retry ---------------------
+
+    private CompletableFuture<String> sendWithRetry(HttpRequest request, String providerLabel, String modelTag,
+                                                    String apiKey, Function<String, String> responseParser) {
+        CompletableFuture<String> result = new CompletableFuture<>();
+        executeAttempt(request, providerLabel, modelTag, apiKey, responseParser, 0, 0, result);
+        return result;
+    }
+
+    private void executeAttempt(HttpRequest request, String providerLabel, String modelTag,
+                                String apiKey, Function<String, String> responseParser,
+                                int httpRetriesUsed, int timeoutRetriesUsed, CompletableFuture<String> result) {
+        if (closed || result.isDone()) {
+            result.complete(null);
+            return;
+        }
+        int totalRetriesUsed = httpRetriesUsed + timeoutRetriesUsed;
+        try {
+            httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofString())
+                    .whenComplete((response, ex) -> {
+                        try {
+                            if (ex != null) {
+                                if (isHttpTimeoutException(ex)
+                                        && timeoutRetriesUsed < MAX_TIMEOUT_RETRIES
+                                        && totalRetriesUsed < MAX_TRANSIENT_HTTP_RETRIES
+                                        && !closed) {
+                                    long delayMs = computeRetryDelayMs(totalRetriesUsed + 1);
+                                    DebugLogger.log(logger,
+                                            "AiProviderService: %s request timed out%s (timeout attempt %d/%d); retrying in %dms: %s",
+                                            providerLabel, modelTag, timeoutRetriesUsed + 1, MAX_TIMEOUT_RETRIES + 1,
+                                            delayMs, formatException(ex, apiKey));
+                                    scheduleRetry(delayMs, () -> executeAttempt(
+                                            request, providerLabel, modelTag, apiKey, responseParser,
+                                            httpRetriesUsed, timeoutRetriesUsed + 1, result), result);
+                                    return;
+                                }
+                                String attemptsSuffix = totalRetriesUsed > 0
+                                        ? " after " + (totalRetriesUsed + 1) + " attempts" : "";
+                                logger.warning("[AiProviderService] " + providerLabel + " request failed" + modelTag
+                                        + attemptsSuffix + ": " + formatException(ex, apiKey));
+                                result.complete(null);
+                                return;
+                            }
+
+                            int status = response.statusCode();
+                            if (status == 200) {
+                                notifyUpstreamSuccess();
+                                result.complete(responseParser.apply(response.body()));
+                                return;
+                            }
+                            if (status == 429) {
+                                notifyUpstreamRateLimit(parseRetryAfterSeconds(response));
+                                logger.warning("[AiProviderService] " + providerLabel + " HTTP 429" + modelTag
+                                        + ": " + summarizeErrorBody(response.body(), apiKey));
+                                result.complete(null);
+                                return;
+                            }
+                            if (isRetryableTransientStatus(status)
+                                    && httpRetriesUsed < MAX_TRANSIENT_HTTP_RETRIES
+                                    && totalRetriesUsed < MAX_TRANSIENT_HTTP_RETRIES
+                                    && !closed) {
+                                long delayMs = computeRetryDelayMs(totalRetriesUsed + 1);
+                                DebugLogger.log(logger,
+                                        "AiProviderService: %s HTTP %d%s (attempt %d/%d); retrying in %dms: %s",
+                                        providerLabel, status, modelTag, httpRetriesUsed + 1, MAX_TRANSIENT_HTTP_RETRIES + 1,
+                                        delayMs, summarizeErrorBody(response.body(), apiKey));
+                                scheduleRetry(delayMs, () -> executeAttempt(
+                                        request, providerLabel, modelTag, apiKey, responseParser,
+                                        httpRetriesUsed + 1, timeoutRetriesUsed, result), result);
+                                return;
+                            }
+
+                            String attemptsSuffix = totalRetriesUsed > 0
+                                    ? " after " + (totalRetriesUsed + 1) + " attempts" : "";
+                            logger.warning("[AiProviderService] " + providerLabel + " HTTP " + status + modelTag
+                                    + attemptsSuffix + ": " + summarizeErrorBody(response.body(), apiKey));
+                            result.complete(null);
+                        } catch (Throwable unexpected) {
+                            logger.warning("[AiProviderService] " + providerLabel + " response handling failed" + modelTag
+                                    + ": " + formatException(unexpected, apiKey));
+                            result.complete(null);
+                        }
+                    });
+        } catch (Throwable dispatchFailure) {
+            if (!closed) {
+                logger.warning("[AiProviderService] " + providerLabel + " request dispatch failed" + modelTag
+                        + ": " + formatException(dispatchFailure, apiKey));
+            }
+            result.complete(null);
+        }
+    }
+
+    private void scheduleRetry(long delayMs, Runnable nextAttempt, CompletableFuture<String> result) {
+        if (closed || retryScheduler.isShutdown() || result.isDone()) {
+            result.complete(null);
+            return;
+        }
+        try {
+            if (delayMs <= 0L) {
+                httpExecutor.execute(nextAttempt);
+            } else {
+                retryScheduler.schedule(nextAttempt, delayMs, TimeUnit.MILLISECONDS);
+            }
+        } catch (RejectedExecutionException rejected) {
+            result.complete(null);
+        }
+    }
+
+    long computeRetryDelayMs(int retryAttemptNumber) {
+        if (baseRetryDelayMs <= 0L) {
+            return 0L;
+        }
+        int shift = Math.max(0, Math.min(4, retryAttemptNumber - 1));
+        long nominal = baseRetryDelayMs << shift;
+        double jitterFactor = 0.85 + (ThreadLocalRandom.current().nextDouble() * 0.30);
+        return Math.max(1L, Math.round(nominal * jitterFactor));
+    }
+
+    static boolean isRetryableTransientStatus(int statusCode) {
+        return statusCode == 502 || statusCode == 503 || statusCode == 504;
+    }
+
+    static boolean isHttpTimeoutException(Throwable ex) {
+        Throwable cur = ex;
+        for (int depth = 0; cur != null && depth < 16; depth++) {
+            if (cur instanceof HttpTimeoutException) {
+                return true;
+            }
+            cur = cur.getCause();
+        }
+        return false;
     }
 
     // --------------------- Traffic Controller Hooks & Retry-After ---------------------

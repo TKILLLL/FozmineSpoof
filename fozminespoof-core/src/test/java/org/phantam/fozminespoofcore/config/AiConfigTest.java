@@ -59,7 +59,7 @@ class AiConfigTest {
     }
 
     @Test
-    @DisplayName("Bundled chats/ai-chat-bot.yml loads modern Gemini default, 256 max-tokens, AI Chat v2 traffic/general-chat/ai-to-ai defaults, and safe sensitive words")
+    @DisplayName("Bundled chats/ai-chat-bot.yml loads modern Gemini default, 256 max-tokens, 200 max-input-length, silent timeout default, AI Chat v2 defaults, and safe sensitive words")
     void testBundledResourceDefaults() {
         AiConfig aiConfig = new AiConfig(plugin, configManager);
 
@@ -67,9 +67,10 @@ class AiConfigTest {
         assertFalse(aiConfig.hasConfiguredApiKey(), "Placeholder API key must not count as configured");
         assertEquals("gpt-4o-mini", aiConfig.getGptConfig().modelName());
         assertEquals(256, aiConfig.getGptConfig().maxTokens());
-        assertEquals("gemini-2.5-flash", aiConfig.getGeminiConfig().modelName());
+        assertEquals("gemini-3.1-flash-lite", aiConfig.getGeminiConfig().modelName());
         assertEquals(256, aiConfig.getGeminiConfig().maxTokens());
         assertEquals(256, aiConfig.getCustomConfig().maxTokens());
+        assertEquals(200, aiConfig.getMaxInputLength());
         assertEquals("System", aiConfig.getTimeZone());
         assertEquals("00:00-24:00", aiConfig.getActiveHours());
         assertEquals(0.85, aiConfig.getPlayerToAiChance(), 1e-6);
@@ -107,7 +108,7 @@ class AiConfigTest {
         assertEquals(300, aiConfig.getHelpCacheTtlSeconds());
 
         assertEquals("FozmineBot", aiConfig.getAiHelpBotName());
-        assertEquals("sorry bro i have to go now", aiConfig.getTimeoutMessage());
+        assertEquals("", aiConfig.getTimeoutMessage());
         assertFalse(aiConfig.getSystemRule().isBlank());
         assertFalse(aiConfig.getAiHelpServerPrompt().isBlank());
         assertFalse(aiConfig.getBlockSensitiveWords().contains("assistant"),
@@ -143,6 +144,9 @@ class AiConfigTest {
         assertEquals(0.95, aiConfig.getDirectMentionResponseChance(), 1e-6);
         assertTrue(aiConfig.isGeneralChatEnabled());
         assertTrue(aiConfig.isAiToAiContextAware());
+        assertEquals("gemini-3.1-flash-lite", aiConfig.getGeminiConfig().modelName());
+        assertEquals(200, aiConfig.getMaxInputLength());
+        assertEquals("", aiConfig.getTimeoutMessage());
 
         // 2. Legacy file with max-requests-per-minute: 0 disables per-player throttling; large max-responses carries over
         Files.writeString(aiConfigFile, """
@@ -355,7 +359,7 @@ class AiConfigTest {
                   api-key: "%s"
                   providers:
                     gemini:
-                      model-name: "gemini-2.5-flash"
+                      model-name: "gemini-3.1-flash-lite"
                 """.formatted(fakeSecret));
 
         rootConfig.set("chat-system.enable", true);
@@ -400,11 +404,57 @@ class AiConfigTest {
         List<String> warnings = aiConfig.collectDiagnostics();
 
         assertTrue(warnings.stream().anyMatch(w -> w.contains("YOUR_API_KEY_HERE")), "Must warn on placeholder API key");
-        assertTrue(warnings.stream().anyMatch(w -> w.contains("gemini-1.5-flash") && w.contains("gemini-2.5-flash")),
-                "Must warn on retired Gemini 1.5 model");
+        assertTrue(warnings.stream().anyMatch(w -> w.contains("gemini-1.5-flash")
+                        && w.contains("gemini-3.1-flash-lite") && w.contains("gemini-3.8-flash")),
+                "Must warn on retired Gemini 1.5 model with current model recommendations");
         assertTrue(warnings.stream().anyMatch(w -> w.contains("@FozmineBot")), "Must warn on invalid helper bot name");
         assertTrue(warnings.stream().anyMatch(w -> w.contains("Mars/Olympus")), "Must warn on invalid time-zone");
         assertTrue(warnings.stream().anyMatch(w -> w.contains("not-a-range")), "Must warn on invalid active-hours");
+
+        // 1b. Retired Gemini 2.0 model -> HTTP 404 retired warning
+        Files.writeString(aiConfigFile, """
+                ai-settings:
+                  model: "GEMINI"
+                  api-key: "valid-test-token"
+                  providers:
+                    gemini:
+                      model-name: "gemini-2.0-flash"
+                  interaction-modes:
+                    ai-help:
+                      enabled: false
+                """);
+        aiConfig.reload();
+        List<String> gemini20Warnings = aiConfig.collectDiagnostics();
+        assertTrue(gemini20Warnings.stream().anyMatch(w -> w.contains("gemini-2.0-flash")
+                        && w.contains("retired/deprecated")
+                        && w.contains("gemini-3.1-flash-lite")
+                        && w.contains("gemini-3.8-flash")),
+                "Must warn on retired Gemini 2.0 model");
+
+        // 1c. Legacy new-key Gemini 2.5 Flash model -> informational warning for newer API keys
+        Files.writeString(aiConfigFile, """
+                ai-settings:
+                  model: "GEMINI"
+                  api-key: "valid-test-token"
+                  providers:
+                    gemini:
+                      model-name: "gemini-2.5-flash"
+                  interaction-modes:
+                    ai-help:
+                      enabled: false
+                """);
+        aiConfig.reload();
+        List<String> gemini25Warnings = aiConfig.collectDiagnostics();
+        assertTrue(gemini25Warnings.stream().anyMatch(w -> w.contains("gemini-2.5-flash")
+                        && w.contains("newer Gemini API keys")
+                        && w.contains("gemini-3.1-flash-lite")
+                        && w.contains("gemini-3.8-flash")),
+                "Must emit informational warning for gemini-2.5-flash");
+        assertTrue(AiConfig.isRetiredGeminiModel("gemini-1.0-pro"));
+        assertTrue(AiConfig.isRetiredGeminiModel("models/gemini-2.0-flash-lite"));
+        assertTrue(AiConfig.isLegacyNewKeyGeminiModel("models/gemini-2.5-flash"));
+        assertFalse(AiConfig.isLegacyNewKeyGeminiModel("gemini-3.1-flash-lite"));
+        assertFalse(AiConfig.isRetiredGeminiModel("gemini-3.8-flash"));
 
         // 2. Unrecognized chat-system.mode
         rootConfig.set("chat-system.mode", "gemini");
@@ -432,14 +482,14 @@ class AiConfigTest {
         assertTrue(customWarnings.stream().anyMatch(w -> w.contains("custom-local.api-url")));
         assertTrue(customWarnings.stream().anyMatch(w -> w.contains("custom-local.model-name")));
 
-        // 4. Clean valid config -> 0 warnings
+        // 4. Clean valid config -> 0 warnings (both gemini-3.1-flash-lite and gemini-3.8-flash)
         Files.writeString(aiConfigFile, """
                 ai-settings:
                   model: "GEMINI"
                   api-key: "valid-test-token"
                   providers:
                     gemini:
-                      model-name: "gemini-2.5-flash"
+                      model-name: "gemini-3.1-flash-lite"
                   conditions:
                     time-zone: "System"
                     active-hours: "00:00-24:00"
@@ -449,7 +499,21 @@ class AiConfigTest {
                       bot-name: "FozmineBot"
                 """);
         aiConfig.reload();
-        assertTrue(aiConfig.collectDiagnostics().isEmpty(), "Valid AI configuration should produce zero warnings");
+        assertTrue(aiConfig.collectDiagnostics().isEmpty(), "Valid gemini-3.1-flash-lite config should produce zero warnings");
+
+        Files.writeString(aiConfigFile, """
+                ai-settings:
+                  model: "GEMINI"
+                  api-key: "valid-test-token"
+                  providers:
+                    gemini:
+                      model-name: "gemini-3.8-flash"
+                  interaction-modes:
+                    ai-help:
+                      enabled: false
+                """);
+        aiConfig.reload();
+        assertTrue(aiConfig.collectDiagnostics().isEmpty(), "Valid gemini-3.8-flash config should produce zero warnings");
 
         // 5. Provider aliases aligned with AiProviderService (GOOGLE, LMSTUDIO, VLLM, LOCAL)
         Files.writeString(aiConfigFile, """

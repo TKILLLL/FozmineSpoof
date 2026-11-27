@@ -71,6 +71,8 @@ class AiChatListenerTest {
         assertTrue(AiChatListener.isGeneralBroadcastMessage("ae đi mine chung k"));
         assertTrue(AiChatListener.isGeneralBroadcastMessage("ai biết cách mua rank k"));
         assertTrue(AiChatListener.isGeneralBroadcastMessage("có ai bán diamond không"));
+        assertTrue(AiChatListener.isGeneralBroadcastMessage("co ai ban len k"));
+        assertTrue(AiChatListener.isGeneralBroadcastMessage("ai co len k"));
         assertTrue(AiChatListener.isGeneralBroadcastMessage("anyone want to trade?"));
 
         assertFalse(AiChatListener.isGeneralBroadcastMessage("uh ok bro chờ xíu"));

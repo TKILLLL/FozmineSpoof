@@ -12,6 +12,7 @@ import org.phantam.fozminespoofcore.utils.StringUtils;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -52,14 +53,41 @@ public class ServerContextTracker {
     private static final Pattern SPANISH_SPECIFIC_PATTERN = Pattern.compile("[ñÑ¿¡]");
     private static final Pattern GERMAN_SPECIFIC_PATTERN = Pattern.compile("[ßäöüÄÖÜ]");
 
+    // Unambiguously Vietnamese unaccented words (never collide with normal English Minecraft chat).
     private static final Set<String> VIETNAMESE_UNACCENTED_KEYWORDS = Set.of(
-            "sao", "khong", "hok", "lam", "dau", "cho", "hoi", "huong",
-            "giup", "minh", "tui", "trai", "quy", "mua", "tien", "xu",
-            "lenh", "nao", "nhe", "nha", "nhi", "xin", "chao", "khoang",
+            "sao", "khong", "khum", "hok", "lam", "dau", "cho", "hoi", "huong",
+            "giup", "minh", "tui", "toi", "trai", "quy", "mua", "tien", "xu",
+            "lenh", "nao", "nhe", "nha", "nhi", "ne", "xin", "chao", "khoang",
             "cuop", "kham", "pha", "duoc", "nhieu", "vay", "chu", "nguoi",
             "choi", "cua", "kia", "luon", "chua", "biet", "khac", "khg", "ko",
-            "moi", "hom"
+            "moi", "hom", "vcl", "vl", "vkl", "ae", "mng", "thoi", "thay",
+            "nhung", "cung", "nua", "bua", "chac", "toan", "ranh", "ngon",
+            "phai", "kiem", "cuu", "muon", "xai", "chuc"
     );
+
+    // Multi-word unaccented Vietnamese gaming/chat bigrams & phrases (matched on word boundaries).
+    private static final List<String> VIETNAMESE_UNACCENTED_PHRASES = List.of(
+            "co ai", "ai co", "ai mua", "ai ban", "ai biet", "ai di", "ai trade", "ai cho", "ai giup", "ai ranh",
+            "o dau", "o day", "o kia", "la ai", "la gi", "la sao", "the nao", "nhu nao", "lam sao",
+            "ong oi", "bro oi", "ban oi", "anh oi", "em oi", "cho tui", "cho toi", "cho minh", "cho hoi", "xin hoi",
+            "ban len", "mua len", "ban do", "mua do", "co ban", "co mua", "co len", "co dc", "co ko", "co k", "co khong",
+            "dc ko", "dc k", "dc khong", "duoc k", "duoc ko", "duoc khong", "ko co", "k co", "khong co",
+            "ko biet", "k biet", "ko thay", "k thay", "ranh k", "ranh ko", "ranh khong",
+            "cai gi", "cai nao", "lam gi", "co gi", "di dau", "di mine", "di farm", "di nether",
+            "qua day", "ben nay", "ben kia", "het roi", "xong roi", "ve nha", "len shop", "vao shop",
+            "cach lam", "cach mua", "huong dan", "bao nhieu", "moi nguoi", "anh em", "cac ban", "ca nha",
+            "kho chiu", "to tieng", "tham gia", "choi chung", "mine chung", "farm chung"
+    );
+
+    // Contextual unaccented Vietnamese words that may appear in other languages (e.g., "ban", "dc", "dang"):
+    // trigger Vietnamese only when >= 2 distinct words match OR alongside a trailing Vietnamese particle ("k", "z", "v").
+    private static final Set<String> VIETNAMESE_CONTEXTUAL_WORDS = Set.of(
+            "co", "ai", "ban", "len", "dc", "di", "oi", "gi", "vao", "nay",
+            "dang", "ong", "anh", "cai", "het", "xong", "roi", "qua",
+            "nho", "nhanh", "cham", "chan", "deu"
+    );
+
+    private static final Set<String> TRAILING_VIETNAMESE_PARTICLES = Set.of("k", "z", "v");
 
     private static final Set<String> SPANISH_KEYWORDS = Set.of(
             "hola", "gracias", "porfa", "xfa", "jajaja", "como", "donde",
@@ -72,11 +100,13 @@ public class ServerContextTracker {
     );
 
     private static final Set<String> ENGLISH_KEYWORDS = Set.of(
-            "the", "hello", "hey", "hi", "anyone", "everyone", "how", "what",
-            "where", "who", "why", "help", "please", "thanks", "thank", "today",
-            "mining", "diamond", "diamonds", "server", "spawn", "shop", "need",
-            "want", "guys", "good", "nice", "wait", "here", "there", "you",
-            "are", "doing", "can", "have", "this", "that", "buy", "rank"
+            "the", "hello", "anyone", "anybody", "everyone", "everybody",
+            "how", "what", "where", "who", "why", "when", "which",
+            "help", "please", "thanks", "thank", "today", "tomorrow",
+            "need", "want", "guys", "wait", "here", "there", "you", "your",
+            "are", "doing", "can", "could", "would", "should", "have",
+            "this", "that", "these", "those", "buy", "buying", "sell", "selling",
+            "going", "from", "with", "about", "just", "really", "think", "know"
     );
 
     public record ChatEntry(String sender, boolean isBot, String message, long timestampMs) {}
@@ -455,10 +485,18 @@ public class ServerContextTracker {
             return "de";
         }
 
-        // 2. Unambiguous unaccented keywords
+        // 2. Unambiguous unaccented phrases, keywords, and contextual Vietnamese cues
         String cleaned = StringUtils.cleanMessage(text);
         if (!cleaned.isEmpty()) {
+            String padded = " " + cleaned + " ";
+            for (String phrase : VIETNAMESE_UNACCENTED_PHRASES) {
+                if (padded.contains(" " + phrase + " ")) {
+                    return "vi";
+                }
+            }
+
             String[] words = cleaned.split("\\s+");
+            Set<String> matchedContextualVi = null;
             for (String word : words) {
                 String lower = word.toLowerCase(Locale.ROOT);
                 if (VIETNAMESE_UNACCENTED_KEYWORDS.contains(lower)) {
@@ -469,6 +507,21 @@ public class ServerContextTracker {
                 }
                 if (GERMAN_KEYWORDS.contains(lower)) {
                     return "de";
+                }
+                if (VIETNAMESE_CONTEXTUAL_WORDS.contains(lower)) {
+                    if (matchedContextualVi == null) {
+                        matchedContextualVi = new HashSet<>();
+                    }
+                    matchedContextualVi.add(lower);
+                }
+            }
+
+            if (matchedContextualVi != null) {
+                if (matchedContextualVi.size() >= 2) {
+                    return "vi";
+                }
+                if (words.length >= 2 && TRAILING_VIETNAMESE_PARTICLES.contains(words[words.length - 1].toLowerCase(Locale.ROOT))) {
+                    return "vi";
                 }
             }
 

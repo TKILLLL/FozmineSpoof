@@ -11,8 +11,17 @@ import org.phantam.fozminespoofcore.world.VoidWorldFactory;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class ReloadCommand implements SubCommand {
+
+    private static final Pattern LEADING_COLOR_CODES_PATTERN = Pattern.compile(
+            "^(?:(?i)\\u00A7x(?:\\u00A7[0-9a-f]){6}|(?i)\\u00A7[0-9a-fk-or])+"
+    );
+    private static final Pattern ANY_COLOR_CODE_PATTERN = Pattern.compile(
+            "(?i)\\u00A7x(?:\\u00A7[0-9a-f]){6}|(?i)\\u00A7[0-9a-fk-or]"
+    );
 
     private final FozmineSpoofCore plugin;
 
@@ -129,7 +138,7 @@ public class ReloadCommand implements SubCommand {
             // 7. Synchronize ProxySyncTask state with updated config
             plugin.syncProxyTaskState();
 
-            sender.sendMessage(config.getMessages().getMessage("system.reload-success"));
+            sender.sendMessage(normalizePrefixedMessage(config.getMessages().getMessage("system.reload-success"), prefix));
             reportChatStatusAndDiagnostics(sender, prefix, config.getChatConfig(), plugin.getAiConfig());
             DebugLogger.log(plugin.getLogger(), "ReloadCommand: reload completed successfully");
 
@@ -164,6 +173,31 @@ public class ReloadCommand implements SubCommand {
                 }
             }
         }
+    }
+
+    /**
+     * Collapses a spurious leading space immediately after opening color codes when the prefix
+     * already ends with whitespace (e.g. legacy messages.yml with "▸ &r" + "&#10B981 Configuration...").
+     */
+    public static String normalizePrefixedMessage(String message, String prefix) {
+        if (message == null || prefix == null || prefix.isEmpty() || !message.startsWith(prefix)) {
+            return message;
+        }
+        String visiblePrefix = ANY_COLOR_CODE_PATTERN.matcher(prefix).replaceAll("");
+        if (visiblePrefix.isEmpty() || !Character.isWhitespace(visiblePrefix.charAt(visiblePrefix.length() - 1))) {
+            return message;
+        }
+        String remainder = message.substring(prefix.length());
+        Matcher matcher = LEADING_COLOR_CODES_PATTERN.matcher(remainder);
+        int colorEnd = matcher.find() ? matcher.end() : 0;
+        int spaceEnd = colorEnd;
+        while (spaceEnd < remainder.length() && Character.isWhitespace(remainder.charAt(spaceEnd))) {
+            spaceEnd++;
+        }
+        if (spaceEnd == colorEnd) {
+            return message;
+        }
+        return prefix + remainder.substring(0, colorEnd) + remainder.substring(spaceEnd);
     }
 
     @Override

@@ -1,13 +1,16 @@
 package org.phantam.fozminespoofcore.commands;
 
 import org.bukkit.Bukkit;
+import org.bukkit.ChatColor;
 import org.bukkit.World;
 import org.bukkit.command.ConsoleCommandSender;
 import org.bukkit.entity.Player;
+import org.bukkit.plugin.java.JavaPlugin;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.mockito.InOrder;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -25,7 +28,11 @@ import org.phantam.fozminespoofcore.listener.ChatTabCompleteListener;
 import org.phantam.fozminespoofcore.manager.AiHelperBotManager;
 import org.phantam.fozminespoofcore.manager.BotLifecycleManager;
 import org.phantam.fozminespoofcore.manager.FakePlayerManager;
+import org.phantam.fozminespoofcore.utils.ColorUtils;
 
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -178,7 +185,7 @@ class ReloadCommandTest {
     void testConsoleSenderDoesNotGetDuplicateWarningEcho() {
         when(chatConfig.isAiMode()).thenReturn(true);
         when(aiConfig.getModelProvider()).thenReturn("GEMINI");
-        when(aiConfig.getActiveModelName()).thenReturn("gemini-2.5-flash");
+        when(aiConfig.getActiveModelName()).thenReturn("gemini-3.1-flash-lite");
         when(aiConfig.isAiHelpEnabled()).thenReturn(true);
         when(aiConfig.getAiHelpBotName()).thenReturn("FozmineBot");
         when(aiConfig.collectDiagnostics()).thenReturn(List.of("Missing API key warning"));
@@ -197,6 +204,54 @@ class ReloadCommandTest {
                 && r.getMessage().contains("Missing API key warning")));
         assertFalse(sentMessages.stream().anyMatch(m -> m.contains("Missing API key warning")),
                 "ConsoleCommandSender should not receive duplicate sendMessage echo of logger WARNING");
-        assertTrue(sentMessages.stream().anyMatch(m -> m.contains("GEMINI") && m.contains("gemini-2.5-flash")));
+        assertTrue(sentMessages.stream().anyMatch(m -> m.contains("GEMINI") && m.contains("gemini-3.1-flash-lite")));
+    }
+
+    @Test
+    @DisplayName("ReloadCommand and bundled messages.yml emit single space after FozmineSpoof prefix even on legacy messages.yml")
+    void testReloadSuccessHasSingleSpaceAfterPrefix(@TempDir Path tempDir) throws Exception {
+        // 1. Legacy hex-colored messages.yml with trailing space in prefix AND leading space in reload-success
+        String legacyPrefix = ColorUtils.colorize("&#3B82F6&lFozmineSpoof &#00F2FE▸ &r");
+        String legacyReload = legacyPrefix + ColorUtils.colorize("&#10B981 Configuration reloaded and fake player system synchronized successfully.");
+        String normalized = ReloadCommand.normalizePrefixedMessage(legacyReload, legacyPrefix);
+        assertEquals("FozmineSpoof ▸ Configuration reloaded and fake player system synchronized successfully.",
+                ChatColor.stripColor(normalized));
+
+        // 2. End-to-end ReloadCommand execution collapses double space from legacy MessageManager output
+        when(messageManager.getOnlyMessage("system.prefix")).thenReturn(legacyPrefix);
+        when(messageManager.getMessage("system.reload-success")).thenReturn(legacyReload);
+        ConsoleCommandSender console = mock(ConsoleCommandSender.class);
+        when(console.getName()).thenReturn("CONSOLE");
+        List<String> sentMessages = new ArrayList<>();
+        doAnswer(inv -> {
+            sentMessages.add(inv.getArgument(0));
+            return null;
+        }).when(console).sendMessage(anyString());
+
+        new ReloadCommand(plugin).execute(console, new String[]{"reload"});
+        assertTrue(sentMessages.stream()
+                        .map(ChatColor::stripColor)
+                        .anyMatch(s -> "FozmineSpoof ▸ Configuration reloaded and fake player system synchronized successfully.".equals(s)),
+                "Reload confirmation must have exactly one space after prefix");
+        assertTrue(sentMessages.stream()
+                        .map(ChatColor::stripColor)
+                        .noneMatch(s -> s.contains("▸  ")),
+                "Reload output must never contain double space after prefix arrow");
+
+        // 3. Bundled messages.yml resource loads cleanly with zero double spaces
+        Path messagesFile = tempDir.resolve("messages.yml");
+        try (InputStream in = getClass().getClassLoader().getResourceAsStream("messages.yml")) {
+            assertNotNull(in, "Bundled messages.yml resource must exist on test classpath");
+            Files.copy(in, messagesFile);
+        }
+        Logger msgLogger = Logger.getLogger("ReloadCommandMsgTest-" + UUID.randomUUID());
+        msgLogger.setUseParentHandlers(false);
+        JavaPlugin msgPlugin = mock(JavaPlugin.class);
+        when(msgPlugin.getDataFolder()).thenReturn(tempDir.toFile());
+        when(msgPlugin.getLogger()).thenReturn(msgLogger);
+
+        MessageManager realMessages = new MessageManager(msgPlugin);
+        String rendered = ChatColor.stripColor(realMessages.getMessage("system.reload-success"));
+        assertEquals("FozmineSpoof ▸ Configuration reloaded and fake player system synchronized successfully.", rendered);
     }
 }

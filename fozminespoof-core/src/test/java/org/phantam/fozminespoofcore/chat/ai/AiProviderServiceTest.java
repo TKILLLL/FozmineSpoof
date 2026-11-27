@@ -10,9 +10,13 @@ import org.phantam.fozminespoofcore.config.AiConfig;
 
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Handler;
 import java.util.logging.Level;
@@ -449,6 +453,210 @@ class AiProviderServiceTest {
         } finally {
             service.shutdown();
             server.stop(0);
+        }
+    }
+
+    // ---- Transient HTTP 502/503/504 & Timeout Retry Wire Tests ----
+
+    @Test
+    @DisplayName("Wire test: HTTP 503 retries automatically and succeeds on 3rd attempt with zero WARNING logs")
+    void testTransient503RetriesAndSucceeds() throws Exception {
+        AtomicInteger callCount = new AtomicInteger(0);
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/models/", exchange -> {
+            int attempt = callCount.incrementAndGet();
+            exchange.getRequestBody().readAllBytes();
+            if (attempt <= 2) {
+                byte[] err = "{\"error\":{\"status\":\"UNAVAILABLE\",\"message\":\"high demand\"}}"
+                        .getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(503, err.length);
+                exchange.getResponseBody().write(err);
+            } else {
+                byte[] ok = "{\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"recovered ok\"}]}}]}"
+                        .getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, ok.length);
+                exchange.getResponseBody().write(ok);
+            }
+            exchange.close();
+        });
+        server.start();
+        int port = server.getAddress().getPort();
+
+        List<String> warnings = new ArrayList<>();
+        Logger logger = capturingLogger("retry-503-ok", warnings);
+        AiTrafficController trafficController = mock(AiTrafficController.class);
+        AiProviderService service = new AiProviderService(
+                logger,
+                "http://127.0.0.1:" + port + "/openai",
+                "http://127.0.0.1:" + port + "/models/",
+                trafficController,
+                Duration.ofSeconds(5),
+                20L
+        );
+        try {
+            AiConfig config = mock(AiConfig.class);
+            when(config.getModelProvider()).thenReturn("GEMINI");
+            when(config.getApiKey()).thenReturn("AIzaRetryTestKey");
+            when(config.getGeminiConfig()).thenReturn(new AiConfig.ProviderConfig("gemini-2.5-flash", 128, 0.45, 0.0, 0.0));
+
+            String reply = service.fetchAiResponseAsync(config, "sys", List.of(), "hi")
+                    .get(5, TimeUnit.SECONDS);
+
+            assertEquals("recovered ok", reply);
+            assertEquals(3, callCount.get(), "Expected initial attempt + 2 retries");
+            assertTrue(warnings.isEmpty(), "Intermediate 503 retries must not log WARNING, got: " + warnings);
+            verify(trafficController, times(1)).recordUpstreamSuccess();
+        } finally {
+            service.shutdown();
+            server.stop(0);
+        }
+    }
+
+    @Test
+    @DisplayName("Wire test: HTTP 503 exhausted returns null with single WARNING; HTTP 404 does NOT retry")
+    void testTransient503ExhaustedAnd404NoRetry() throws Exception {
+        AtomicInteger callCount = new AtomicInteger(0);
+        AtomicInteger statusToReturn = new AtomicInteger(503);
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/models/", exchange -> {
+            callCount.incrementAndGet();
+            exchange.getRequestBody().readAllBytes();
+            int code = statusToReturn.get();
+            byte[] err = ("{\"error\":{\"status\":\"ERR_" + code + "\",\"message\":\"upstream error\"}}")
+                    .getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(code, err.length);
+            exchange.getResponseBody().write(err);
+            exchange.close();
+        });
+        server.start();
+        int port = server.getAddress().getPort();
+
+        List<String> warnings = new ArrayList<>();
+        Logger logger = capturingLogger("retry-exhausted", warnings);
+        AiTrafficController trafficController = mock(AiTrafficController.class);
+        AiProviderService service = new AiProviderService(
+                logger,
+                "http://127.0.0.1:" + port + "/openai",
+                "http://127.0.0.1:" + port + "/models/",
+                trafficController,
+                Duration.ofSeconds(5),
+                20L
+        );
+        try {
+            AiConfig config = mock(AiConfig.class);
+            when(config.getModelProvider()).thenReturn("GEMINI");
+            when(config.getApiKey()).thenReturn("AIzaRetryTestKey");
+            when(config.getGeminiConfig()).thenReturn(new AiConfig.ProviderConfig("gemini-2.5-flash", 128, 0.45, 0.0, 0.0));
+
+            // 1. Exhausted 503 -> 3 attempts total, returns null, logs exactly 1 WARNING
+            String reply503 = service.fetchAiResponseAsync(config, "sys", List.of(), "hi")
+                    .get(5, TimeUnit.SECONDS);
+            assertNull(reply503);
+            assertEquals(3, callCount.get(), "Expected 1 initial + 2 retries for 503");
+            assertEquals(1, warnings.size(), "Expected exactly 1 WARNING after retries exhausted, got: " + warnings);
+            assertTrue(warnings.get(0).contains("HTTP 503") && warnings.get(0).contains("3 attempts"));
+            verify(trafficController, never()).recordUpstreamSuccess();
+
+            // 2. Non-retryable 404 -> strictly 1 attempt, NO retry
+            callCount.set(0);
+            warnings.clear();
+            statusToReturn.set(404);
+            String reply404 = service.fetchAiResponseAsync(config, "sys", List.of(), "hi")
+                    .get(5, TimeUnit.SECONDS);
+            assertNull(reply404);
+            assertEquals(1, callCount.get(), "HTTP 404 must NOT retry");
+            assertEquals(1, warnings.size());
+            assertTrue(warnings.get(0).contains("HTTP 404"));
+        } finally {
+            service.shutdown();
+            server.stop(0);
+        }
+    }
+
+    @Test
+    @DisplayName("Wire test: HttpTimeoutException retries once asynchronously and succeeds on 2nd attempt")
+    void testHttpTimeoutRetriesOnceAndSucceeds() throws Exception {
+        AtomicInteger callCount = new AtomicInteger(0);
+        ExecutorService serverExec = Executors.newCachedThreadPool();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setExecutor(serverExec);
+        server.createContext("/models/", exchange -> {
+            int attempt = callCount.incrementAndGet();
+            exchange.getRequestBody().readAllBytes();
+            if (attempt == 1) {
+                try {
+                    Thread.sleep(500L);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            byte[] ok = "{\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"after timeout\"}]}}]}"
+                    .getBytes(StandardCharsets.UTF_8);
+            try {
+                exchange.sendResponseHeaders(200, ok.length);
+                exchange.getResponseBody().write(ok);
+            } catch (Exception ignored) {
+                // Client may have already closed timed-out connection on attempt 1
+            } finally {
+                exchange.close();
+            }
+        });
+        server.start();
+        int port = server.getAddress().getPort();
+
+        List<String> warnings = new ArrayList<>();
+        Logger logger = capturingLogger("retry-timeout", warnings);
+        AiProviderService service = new AiProviderService(
+                logger,
+                "http://127.0.0.1:" + port + "/openai",
+                "http://127.0.0.1:" + port + "/models/",
+                null,
+                Duration.ofMillis(150),
+                20L
+        );
+        try {
+            AiConfig config = mock(AiConfig.class);
+            when(config.getModelProvider()).thenReturn("GEMINI");
+            when(config.getApiKey()).thenReturn("AIzaTimeoutKey");
+            when(config.getGeminiConfig()).thenReturn(new AiConfig.ProviderConfig("gemini-2.5-flash", 128, 0.45, 0.0, 0.0));
+
+            String reply = service.fetchAiResponseAsync(config, "sys", List.of(), "hi")
+                    .get(5, TimeUnit.SECONDS);
+
+            assertEquals("after timeout", reply);
+            assertEquals(2, callCount.get());
+            assertTrue(warnings.isEmpty(), "Recovered timeout retry should not log WARNING, got: " + warnings);
+        } finally {
+            service.shutdown();
+            server.stop(0);
+            serverExec.shutdownNow();
+        }
+    }
+
+    @Test
+    @DisplayName("isRetryableTransientStatus & computeRetryDelayMs: retries only 502/503/504 with jittered ~1.2s/2.4s backoff")
+    void testRetryStatusClassificationAndJitterBounds() {
+        assertTrue(AiProviderService.isRetryableTransientStatus(502));
+        assertTrue(AiProviderService.isRetryableTransientStatus(503));
+        assertTrue(AiProviderService.isRetryableTransientStatus(504));
+        assertFalse(AiProviderService.isRetryableTransientStatus(200));
+        assertFalse(AiProviderService.isRetryableTransientStatus(400));
+        assertFalse(AiProviderService.isRetryableTransientStatus(401));
+        assertFalse(AiProviderService.isRetryableTransientStatus(403));
+        assertFalse(AiProviderService.isRetryableTransientStatus(404));
+        assertFalse(AiProviderService.isRetryableTransientStatus(429));
+        assertFalse(AiProviderService.isRetryableTransientStatus(500));
+
+        AiProviderService service = new AiProviderService(Logger.getLogger("jitter-test"));
+        try {
+            for (int i = 0; i < 20; i++) {
+                long d1 = service.computeRetryDelayMs(1);
+                long d2 = service.computeRetryDelayMs(2);
+                assertTrue(d1 >= 1020L && d1 <= 1380L, "Attempt 1 delay out of ~1.2s jitter range: " + d1);
+                assertTrue(d2 >= 2040L && d2 <= 2760L, "Attempt 2 delay out of ~2.4s jitter range: " + d2);
+            }
+        } finally {
+            service.shutdown();
         }
     }
 

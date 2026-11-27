@@ -23,7 +23,7 @@ public class AiConfig {
 
     static final String PLACEHOLDER_API_KEY = "YOUR_API_KEY_HERE";
     static final String DEFAULT_GPT_MODEL = "gpt-4o-mini";
-    static final String DEFAULT_GEMINI_MODEL = "gemini-2.5-flash";
+    static final String DEFAULT_GEMINI_MODEL = "gemini-3.1-flash-lite";
     static final String DEFAULT_CUSTOM_URL = "http://localhost:1234/v1";
     static final String DEFAULT_CUSTOM_MODEL = "your-local-model";
     static final int DEFAULT_MAX_TOKENS = 256;
@@ -96,7 +96,7 @@ public class AiConfig {
     private volatile boolean overrideBySpeakingStyle = true;
     private volatile boolean disableSanitizationForHelp = true;
     private volatile String nonAsciiHandling = "auto-detect";
-    private volatile String timeoutMessage = "sorry bro i have to go now";
+    private volatile String timeoutMessage = "";
 
     // Chat Format & PM
     private volatile String chatFormatMethod = "normal";
@@ -162,7 +162,7 @@ public class AiConfig {
 
     // Security
     private volatile boolean abortApiOnViolation = true;
-    private volatile int maxInputLength = 80;
+    private volatile int maxInputLength = 200;
     private volatile int rateLimitMaxPerMin = 2;
     private volatile int playerBurstCapacity = 6;
     private volatile int playerRefillPerMinute = 12;
@@ -235,7 +235,8 @@ public class AiConfig {
             overrideBySpeakingStyle = config.getBoolean("ai-settings.output-sanitization.override-by-speaking-style", true);
             disableSanitizationForHelp = config.getBoolean("ai-settings.output-sanitization.disable-sanitization-for-help", true);
             nonAsciiHandling = trimOrDefault(config.getString("ai-settings.output-sanitization.non-ascii-handling", "auto-detect"), "auto-detect");
-            timeoutMessage = config.getString("ai-settings.output-sanitization.timeout-message", "sorry bro i have to go now");
+            String rawTimeoutMessage = config.getString("ai-settings.output-sanitization.timeout-message", "");
+            timeoutMessage = rawTimeoutMessage != null ? rawTimeoutMessage : "";
 
             // Chat Format & PM Settings
             chatFormatMethod = trimOrDefault(config.getString("ai-settings.chat-format.method", "normal"), "normal");
@@ -353,7 +354,7 @@ public class AiConfig {
 
             // Security
             abortApiOnViolation = config.getBoolean("ai-settings.security-safeguards.abort-api-on-violation", true);
-            maxInputLength = config.getInt("ai-settings.security-safeguards.max-input-length", 80);
+            maxInputLength = config.getInt("ai-settings.security-safeguards.max-input-length", 200);
             rateLimitMaxPerMin = config.getInt("ai-settings.security-safeguards.rate-limiting.max-requests-per-minute", 2);
             playerBurstCapacity = Math.max(1, config.getInt("ai-settings.security-safeguards.rate-limiting.burst-capacity", 6));
             if (config.contains("ai-settings.security-safeguards.rate-limiting.refill-per-minute")) {
@@ -440,11 +441,15 @@ public class AiConfig {
             String geminiModel = geminiConfig != null ? geminiConfig.modelName() : "";
             if (geminiModel == null || geminiModel.isBlank()) {
                 warnings.add("ai-settings.providers.gemini.model-name is blank in chats/ai-chat-bot.yml. Recommended: \""
-                        + DEFAULT_GEMINI_MODEL + "\".");
+                        + DEFAULT_GEMINI_MODEL + "\" or \"gemini-3.8-flash\".");
             } else if (isRetiredGeminiModel(geminiModel)) {
                 warnings.add("Configured Gemini model '" + geminiModel
                         + "' is retired/deprecated and will return HTTP 404. Update ai-settings.providers.gemini.model-name to \""
-                        + DEFAULT_GEMINI_MODEL + "\" or \"gemini-2.5-flash-lite\".");
+                        + DEFAULT_GEMINI_MODEL + "\" or \"gemini-3.8-flash\".");
+            } else if (isLegacyNewKeyGeminiModel(geminiModel)) {
+                warnings.add("Configured Gemini model '" + geminiModel
+                        + "' is no longer available to newer Gemini API keys (returns HTTP 404). Update ai-settings.providers.gemini.model-name to \""
+                        + DEFAULT_GEMINI_MODEL + "\" or \"gemini-3.8-flash\".");
             }
         } else if (isOpenAiProvider(provider)) {
             String gptModel = gptConfig != null ? gptConfig.modelName() : "";
@@ -633,8 +638,20 @@ public class AiConfig {
         }
         return normalized.startsWith("gemini-1.5-")
                 || normalized.startsWith("gemini-1.0-")
+                || normalized.startsWith("gemini-2.0-")
                 || normalized.equals("gemini-pro")
                 || normalized.equals("gemini-pro-vision");
+    }
+
+    static boolean isLegacyNewKeyGeminiModel(String rawModel) {
+        if (rawModel == null || rawModel.isBlank()) {
+            return false;
+        }
+        String normalized = rawModel.trim().toLowerCase(Locale.ROOT);
+        if (normalized.startsWith("models/")) {
+            normalized = normalized.substring("models/".length());
+        }
+        return normalized.equals("gemini-2.5-flash");
     }
 
     static boolean isValidBotName(String name) {

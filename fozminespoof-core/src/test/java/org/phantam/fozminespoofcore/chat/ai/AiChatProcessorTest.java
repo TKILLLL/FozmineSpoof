@@ -1,24 +1,41 @@
 package org.phantam.fozminespoofcore.chat.ai;
 
+import org.bukkit.Bukkit;
+import org.bukkit.Server;
+import org.bukkit.entity.Player;
+import org.bukkit.permissions.PermissionAttachment;
+import org.bukkit.plugin.PluginManager;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.mockito.ArgumentCaptor;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 import org.phantam.fozminespoofcore.FozmineSpoofCore;
 import org.phantam.fozminespoofcore.config.AiConfig;
 import org.phantam.fozminespoofcore.manager.FakePlayerManager;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -607,6 +624,352 @@ class AiChatProcessorTest {
     @DisplayName("findBlockedTerm (regex): does not trigger on non-matching pattern")
     void testFindBlockedTermRegexNonMatch() {
         assertNull(AiChatProcessor.findBlockedTerm("hello world", List.of("xyz\\d+"), true));
+    }
+
+    // ---- AI v2.1 Polish Tests ----
+
+    @Test
+    @DisplayName("detectLanguage & resolveLanguage: detects unaccented Vietnamese, inherits context language in auto mode, keeps English as en")
+    void testVietnameseDetectionAndContextLanguageInheritance() {
+        AiConfig config = mockDefaultAiConfig();
+        FozmineSpoofCore plugin = mock(FozmineSpoofCore.class);
+        when(plugin.getLogger()).thenReturn(Logger.getLogger("AiChatProcessorTest-lang"));
+        ServerContextTracker tracker = new ServerContextTracker(plugin, System::currentTimeMillis);
+        AiChatProcessor processor = new AiChatProcessor(
+                plugin, config, mock(AiPersonalityManager.class), mock(AiProviderService.class),
+                null, tracker, null, false);
+        try {
+            // Unaccented Vietnamese gaming phrases
+            assertEquals("vi", processor.detectLanguage("co ai ban len k"));
+            assertEquals("vi", processor.detectLanguage("owner la ai z"));
+            assertEquals("vi", processor.detectLanguage("ee og ranh k"));
+            assertEquals("vi", processor.detectLanguage("bro oi cho toi hoi"));
+            assertEquals("vi", processor.detectLanguage("khum biet dc k"));
+
+            // English sentences must NOT false-positive as Vietnamese
+            assertEquals("en", processor.detectLanguage("please ban this hacker"));
+            assertEquals("en", processor.detectLanguage("he got a ban from the admin"));
+            assertEquals("en", processor.detectLanguage("can anyone help me find a village"));
+            assertEquals("en", processor.detectLanguage("going to farm now"));
+
+            // Before any Vietnamese context, neutral messages fall back to defaultLanguage ("en")
+            assertEquals("en", processor.resolveLanguage("haha"));
+
+            // Once real player chat establishes Vietnamese context, neutral follow-ups inherit "vi"
+            tracker.recordChat("T_KILL", false, "co ai ban len k");
+            assertEquals("vi", processor.resolveLanguage("haha"));
+            assertEquals("vi", processor.resolveLanguage("ok"));
+            // Explicit English still resolves to "en"
+            assertEquals("en", processor.resolveLanguage("hello how do i claim land?"));
+
+            // Fixed mode always returns defaultLanguage
+            when(config.getLangMode()).thenReturn("fixed");
+            assertEquals("en", processor.resolveLanguage("co ai ban len k"));
+        } finally {
+            processor.shutdown();
+        }
+    }
+
+    @Test
+    @DisplayName("General chat & direct player-to-ai prompts separate background context, inject compact KB, and include style-adaptation directive")
+    void testPromptsContextSeparationCompactKbAndStyleDirective() {
+        AiConfig config = mockDefaultAiConfig();
+        when(config.getSystemRule()).thenReturn("You are {listener} replying to {sender}. Style: {speaking_style}");
+        when(config.getFormattedServerKnowledgeBase()).thenReturn("- owner: PhanTam\n- store: https://store.fozmine.net");
+
+        FozmineSpoofCore plugin = mock(FozmineSpoofCore.class);
+        when(plugin.getLogger()).thenReturn(Logger.getLogger("AiChatProcessorTest-prompts"));
+        AiPersonalityManager pm = mock(AiPersonalityManager.class);
+        when(pm.getProfile(anyString())).thenReturn(new AiPersonalityManager.BotProfile("chill miner", "uses deadass and ALL CAPS", "mining"));
+
+        ServerContextTracker tracker = new ServerContextTracker(plugin, System::currentTimeMillis);
+        tracker.recordChat("OldPlayer", false, "someone was hacking earlier");
+        tracker.recordChat("T_KILL", false, "co ai ban len k");
+
+        AiChatProcessor processor = new AiChatProcessor(
+                plugin, config, pm, mock(AiProviderService.class), null, tracker, null, false);
+        try {
+            // 1. Direct player-to-ai prompt injects compact [SERVER FACTS] & style-adaptation directive
+            String directPrompt = processor.buildPlayerToAiSystemPrompt("killua", "T_KILL", "vi", "Use casual VN slang", false);
+            assertTrue(directPrompt.contains("[SERVER FACTS"), "Expected compact KB in direct player-to-ai prompt");
+            assertTrue(directPrompt.contains("PhanTam"), "Expected KB owner fact in direct player-to-ai prompt");
+            assertTrue(directPrompt.contains("https://store.fozmine.net"), "Expected KB store fact in direct player-to-ai prompt");
+            assertTrue(directPrompt.contains(AiChatProcessor.NATURAL_STYLE_DIRECTIVE), "Expected style-adaptation directive");
+
+            // 2. General chat prompt separates background context from current message & includes style directive
+            String generalSys = processor.buildGeneralChatSystemPrompt("T_KILL", List.of("Neith_", "Breezily"), "vi", "Use VN slang", 2, 5);
+            String generalUser = AiChatProcessor.buildGeneralChatUserPrompt("T_KILL", "co ai ban len k");
+            assertTrue(generalSys.contains("[BACKGROUND CHAT CONTEXT — DO NOT answer old topics]"));
+            assertTrue(generalSys.contains("[CURRENT PLAYER MESSAGE TO REPLY TO NOW]"));
+            assertTrue(generalSys.contains(AiChatProcessor.NATURAL_STYLE_DIRECTIVE));
+            assertTrue(generalUser.contains("[CURRENT PLAYER MESSAGE TO REPLY TO NOW]"));
+            assertTrue(generalUser.contains("T_KILL: co ai ban len k"));
+        } finally {
+            processor.shutdown();
+        }
+    }
+
+    @Test
+    @DisplayName("AI-to-AI: 16-topic rotation never repeats within last 6 picks, director prompt forbids topic recycling, and bots rotate fairly")
+    void testAiToAiTopicNonRepetitionAndBotRotation() {
+        AiConfig config = mockDefaultAiConfig();
+        FozmineSpoofCore plugin = mock(FozmineSpoofCore.class);
+        when(plugin.getLogger()).thenReturn(Logger.getLogger("AiChatProcessorTest-a2a"));
+        AiPersonalityManager pm = mock(AiPersonalityManager.class);
+        when(pm.getProfile(anyString())).thenReturn(new AiPersonalityManager.BotProfile("friendly", "casual", "mining"));
+
+        AiChatProcessor processor = new AiChatProcessor(
+                plugin, config, pm, mock(AiProviderService.class), false);
+        try {
+            assertEquals(16, AiChatProcessor.AI_TO_AI_TOPICS.size());
+
+            // 30 consecutive topic picks must never repeat within any window of 6 consecutive picks
+            List<String> picked = new ArrayList<>();
+            for (int i = 0; i < 30; i++) {
+                String topic = processor.selectNextAiToAiTopic();
+                assertNotNull(topic);
+                int windowStart = Math.max(0, picked.size() - AiChatProcessor.RECENT_AI_TO_AI_TOPICS_MEMORY);
+                List<String> recentWindow = picked.subList(windowStart, picked.size());
+                assertFalse(recentWindow.contains(topic),
+                        "Topic repeated within last 6 picks at index " + i + ": " + topic);
+                picked.add(topic);
+            }
+
+            // Director prompt includes suggested fresh topic, anti-repetition directive, and style directive
+            String directorPrompt = processor.buildAiToAiDirectorPrompt(
+                    List.of("BotA", "BotB"), 4, "vi", "Use VN slang", "World: world", picked.get(0), 3, 6);
+            assertTrue(directorPrompt.contains("[SUGGESTED FRESH TOPIC]"));
+            assertTrue(directorPrompt.contains(picked.get(0)));
+            assertTrue(directorPrompt.contains("Start a FRESH conversation about this topic"));
+            assertTrue(directorPrompt.contains("do NOT repeat recent chat topics"));
+            assertTrue(directorPrompt.contains(AiChatProcessor.NATURAL_STYLE_DIRECTIVE));
+
+            // Bot rotation prefers online bots that did NOT speak recently before repeating any speaker
+            List<String> allBots = List.of("BotA", "BotB", "BotC", "BotD", "BotE", "BotF");
+            processor.recordAiToAiSpeakers(List.of("BotA", "BotB"));
+            List<String> round2 = processor.orderBotsByAiToAiRotation(allBots);
+            Set<String> round2FirstFour = new HashSet<>(round2.subList(0, 4));
+            assertEquals(Set.of("BotC", "BotD", "BotE", "BotF"), round2FirstFour,
+                    "Expected fresh bots before recently spoken BotA/BotB, got: " + round2);
+
+            processor.recordAiToAiSpeakers(List.of("BotC", "BotD"));
+            List<String> round3 = processor.orderBotsByAiToAiRotation(allBots);
+            assertEquals(Set.of("BotE", "BotF"), new HashSet<>(round3.subList(0, 2)),
+                    "Expected untouched BotE/BotF first, got: " + round3);
+
+            processor.recordAiToAiSpeakers(List.of("BotE", "BotF"));
+            List<String> round4 = processor.orderBotsByAiToAiRotation(allBots);
+            assertEquals(List.of("BotA", "BotB"), round4.subList(0, 2),
+                    "After all bots have spoken, least-recently-spoken BotA/BotB should go first, got: " + round4);
+        } finally {
+            processor.shutdown();
+        }
+    }
+
+    @Test
+    @DisplayName("sendTimeoutMessage: blank/null timeoutMessage skips broadcast silently")
+    void testBlankTimeoutMessageSkipsBroadcast() {
+        AiConfig config = mockDefaultAiConfig();
+        FozmineSpoofCore plugin = mock(FozmineSpoofCore.class);
+        when(plugin.isEnabled()).thenReturn(true);
+        when(plugin.getLogger()).thenReturn(Logger.getLogger("AiChatProcessorTest-timeout"));
+        FakePlayerManager fpm = mock(FakePlayerManager.class);
+        when(plugin.getFakePlayerManager()).thenReturn(fpm);
+
+        AiChatProcessor processor = new AiChatProcessor(
+                plugin, config, mock(AiPersonalityManager.class), mock(AiProviderService.class), false);
+        try {
+            Player sender = mock(Player.class);
+            when(sender.getName()).thenReturn("T_KILL");
+
+            when(config.getTimeoutMessage()).thenReturn("");
+            processor.sendTimeoutMessage(sender, "killua", false, false);
+
+            when(config.getTimeoutMessage()).thenReturn("   ");
+            processor.sendTimeoutMessage(sender, "killua", true, false);
+
+            when(config.getTimeoutMessage()).thenReturn(null);
+            processor.sendTimeoutMessage(sender, "killua", false, false);
+
+            verify(fpm, never()).getOnlineBotEntity(anyString());
+            verify(sender, never()).sendMessage(anyString());
+        } finally {
+            processor.shutdown();
+        }
+    }
+
+    @Test
+    @DisplayName("max-input-length: ai-help allows >=300 chars and gracefully truncates long ai-help/PM prompts instead of dropping")
+    void testLongAiHelpAndPmPromptsTruncatedInsteadOfDropped() {
+        AiConfig config = mockDefaultAiConfig();
+        when(config.isEnabled()).thenReturn(true);
+        when(config.isInActiveHours()).thenReturn(true);
+        when(config.getMaxInputLength()).thenReturn(80);
+        when(config.getAiHelpTagPrefix()).thenReturn("@");
+        when(config.isAbortApiOnViolation()).thenReturn(false);
+        when(config.getMessageCoalesceMs()).thenReturn(0L);
+        when(config.isAnswerInSameWorld()).thenReturn(false);
+        when(config.getMaxHearingDistance()).thenReturn(-1);
+        when(config.getAiHelpResponseChance()).thenReturn(1.0);
+        when(config.getDirectMentionResponseChance()).thenReturn(1.0);
+        when(config.getMaxHistoryTurns()).thenReturn(6);
+        when(config.getConversationExpiryMs()).thenReturn(60_000L);
+        when(config.getLanguageHint(anyString())).thenReturn("Use casual gamer slang.");
+        when(config.getAiHelpServerPrompt()).thenReturn("Help {sender}");
+        when(config.getSystemRule()).thenReturn("You are {listener}");
+        when(config.getFormattedServerKnowledgeBase()).thenReturn("- owner: PhanTam");
+        when(config.getRateLimitMaxPerMin()).thenReturn(0);
+        when(config.getTimeoutMessage()).thenReturn("");
+
+        FozmineSpoofCore plugin = mock(FozmineSpoofCore.class);
+        when(plugin.isEnabled()).thenReturn(true);
+        when(plugin.getLogger()).thenReturn(Logger.getLogger("AiChatProcessorTest-maxlen"));
+        FakePlayerManager fpm = mock(FakePlayerManager.class);
+        when(plugin.getFakePlayerManager()).thenReturn(fpm);
+
+        Player sender = mock(Player.class);
+        when(sender.getUniqueId()).thenReturn(UUID.randomUUID());
+        when(sender.getName()).thenReturn("T_KILL");
+        when(sender.isOnline()).thenReturn(true);
+
+        Player helpBot = mock(Player.class);
+        when(helpBot.getName()).thenReturn("FozmineBot");
+        when(helpBot.isOnline()).thenReturn(true);
+        when(fpm.isBotOnline("FozmineBot")).thenReturn(true);
+        when(fpm.getOnlineBotEntity("FozmineBot")).thenReturn(helpBot);
+
+        Player normalBot = mock(Player.class);
+        when(normalBot.getName()).thenReturn("Breezily");
+        when(normalBot.isOnline()).thenReturn(true);
+        when(fpm.isBotOnline("Breezily")).thenReturn(true);
+        when(fpm.getOnlineBotEntity("Breezily")).thenReturn(normalBot);
+
+        AiPersonalityManager pm = mock(AiPersonalityManager.class);
+        when(pm.getProfile(anyString())).thenReturn(new AiPersonalityManager.BotProfile("chill", "casual", "mining"));
+
+        AiProviderService provider = mock(AiProviderService.class);
+        when(provider.fetchAiResponseAsync(any(), any(), any(), anyString()))
+                .thenReturn(CompletableFuture.completedFuture(null));
+
+        AiChatProcessor processor = new AiChatProcessor(plugin, config, pm, provider, false);
+        try {
+            // 1. 159-char ai-help PM passes through untruncated (limit raised to max(80, 300) = 300)
+            String report159 = "day la bao cao tu user khi msg voi bot lai sd custom message mac du de normal, k in ra theo dinh cua mojang, bukkit hay anh huong boi plugin khac nhu essential";
+            assertEquals(159, report159.length());
+            processor.processPlayerToAiChatAsync(sender, helpBot, report159, true, true);
+
+            // 2. 360-char ai-help query is truncated gracefully to 300 chars instead of dropped
+            String longHelp360 = "@FozmineBot " + "h".repeat(360);
+            processor.processPlayerToAiChatAsync(sender, helpBot, longHelp360, true, false);
+
+            // 3. 120-char normal PM is truncated gracefully to 80 chars instead of dropped
+            String longPm120 = "p".repeat(120);
+            processor.processPlayerToAiChatAsync(sender, normalBot, longPm120, false, true);
+
+            // 4. 120-char normal public mention is still skipped
+            String longPublic120 = "Breezily " + "x".repeat(120);
+            processor.processPlayerToAiChatAsync(sender, normalBot, longPublic120, false, false);
+
+            ArgumentCaptor<String> promptCaptor = ArgumentCaptor.forClass(String.class);
+            verify(provider, times(3)).fetchAiResponseAsync(any(), any(), any(), promptCaptor.capture());
+            List<String> sentPrompts = promptCaptor.getAllValues();
+            assertEquals(159, sentPrompts.get(0).length());
+            assertEquals(report159, sentPrompts.get(0));
+            assertEquals(300, sentPrompts.get(1).length());
+            assertEquals(80, sentPrompts.get(2).length());
+        } finally {
+            processor.shutdown();
+        }
+    }
+
+    @Test
+    @DisplayName("dispatchBotReply (PM): grants transient PermissionAttachment, calls bot.performCommand, cleans up in finally, and falls back only on failure/custom")
+    void testNativePmDispatchPermissionAttachmentAndFallback() {
+        AiConfig config = mockDefaultAiConfig();
+        when(config.getChatFormatMethod()).thenReturn("normal");
+        when(config.getPmIncomingFormat()).thenReturn("&7[{bot} -> me] &f{message}");
+
+        FozmineSpoofCore plugin = mock(FozmineSpoofCore.class);
+        when(plugin.getLogger()).thenReturn(Logger.getLogger("AiChatProcessorTest-pm"));
+
+        Player sender = mock(Player.class);
+        when(sender.getName()).thenReturn("T_KILL");
+
+        Player bot = mock(Player.class);
+        when(bot.getName()).thenReturn("Breezily");
+        when(bot.isOp()).thenReturn(false);
+
+        AtomicBoolean hasEssentialsMsg = new AtomicBoolean(false);
+        AtomicBoolean hasEssentialsUrl = new AtomicBoolean(false);
+        when(bot.hasPermission("essentials.msg")).thenAnswer(inv -> hasEssentialsMsg.get());
+        when(bot.hasPermission("essentials.msg.url")).thenAnswer(inv -> hasEssentialsUrl.get());
+
+        PermissionAttachment attachment = mock(PermissionAttachment.class);
+        when(bot.addAttachment(plugin)).thenReturn(attachment);
+        doAnswer(inv -> {
+            String node = inv.getArgument(0);
+            boolean val = inv.getArgument(1);
+            if ("essentials.msg".equals(node)) hasEssentialsMsg.set(val);
+            if ("essentials.msg.url".equals(node)) hasEssentialsUrl.set(val);
+            return null;
+        }).when(attachment).setPermission(anyString(), anyBoolean());
+        doAnswer(inv -> {
+            hasEssentialsMsg.set(false);
+            hasEssentialsUrl.set(false);
+            return null;
+        }).when(bot).removeAttachment(attachment);
+
+        Server server = mock(Server.class);
+        PluginManager pluginManager = mock(PluginManager.class);
+        when(pluginManager.isPluginEnabled("Essentials")).thenReturn(true);
+
+        AiChatProcessor processor = new AiChatProcessor(
+                plugin, config, mock(AiPersonalityManager.class), mock(AiProviderService.class), false);
+        try (MockedStatic<Bukkit> bukkitMock = Mockito.mockStatic(Bukkit.class)) {
+            bukkitMock.when(Bukkit::getServer).thenReturn(server);
+            bukkitMock.when(Bukkit::getPluginManager).thenReturn(pluginManager);
+
+            // 1. Normal PM (method: normal): grants essentials.msg + vanilla msg nodes, dispatches via performCommand, cleans up in finally
+            when(bot.performCommand("msg T_KILL ok bro")).thenReturn(true);
+            processor.dispatchBotReply(sender, bot, "ok bro", true, false);
+
+            verify(bot, times(1)).addAttachment(plugin);
+            verify(attachment, times(1)).setPermission("essentials.msg", true);
+            verify(attachment, times(1)).setPermission("minecraft.command.msg", true);
+            verify(attachment, times(1)).setPermission("bukkit.command.tell", true);
+            verify(attachment, never()).setPermission(eq("essentials.msg.url"), anyBoolean());
+            verify(attachment, never()).setPermission(eq("essentials.msg.multiple"), anyBoolean());
+            verify(attachment, never()).setPermission(eq("essentials.msgtoggle.bypass"), anyBoolean());
+            verify(attachment, never()).setPermission(eq("essentials.chat.spy.exempt"), anyBoolean());
+            verify(bot, times(1)).performCommand("msg T_KILL ok bro");
+            verify(bot, times(1)).removeAttachment(attachment);
+            assertFalse(hasEssentialsMsg.get(), "Transient attachment must be removed after dispatch");
+            verify(sender, never()).sendMessage(anyString());
+
+            // 2. AI-Help PM (isHelpMode=true): also grants essentials.msg.url for KB links and removes in finally
+            when(bot.performCommand("msg T_KILL visit https://store.fozmine.net")).thenReturn(true);
+            processor.dispatchBotReply(sender, bot, "visit https://store.fozmine.net", true, true);
+            verify(attachment, times(1)).setPermission("essentials.msg.url", true);
+            verify(bot, times(1)).performCommand("msg T_KILL visit https://store.fozmine.net");
+            verify(bot, times(2)).removeAttachment(attachment);
+            assertFalse(hasEssentialsUrl.get(), "Transient url permission must be removed after dispatch");
+            verify(sender, never()).sendMessage(anyString());
+
+            // 3. Fallback to pmIncomingFormat when performCommand throws (and attachment STILL removed in finally)
+            when(bot.performCommand("msg T_KILL fallback test")).thenThrow(new RuntimeException("cmd error"));
+            processor.dispatchBotReply(sender, bot, "fallback test", true, false);
+            verify(bot, times(3)).removeAttachment(attachment);
+            assertFalse(hasEssentialsMsg.get());
+            verify(sender, times(1)).sendMessage(contains("fallback test"));
+
+            // 4. method: custom skips native performCommand completely
+            when(config.getChatFormatMethod()).thenReturn("custom");
+            processor.dispatchBotReply(sender, bot, "custom pm", true, false);
+            verify(bot, times(3)).addAttachment(plugin); // unchanged
+            verify(sender, times(1)).sendMessage(contains("custom pm"));
+        } finally {
+            processor.shutdown();
+        }
     }
 
     private static AiConfig mockDefaultAiConfig() {

@@ -6,6 +6,7 @@ import org.bukkit.scheduler.BukkitRunnable;
 import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofcore.FozmineSpoofCore;
 import org.phantam.fozminespoofcore.chat.BotSelector;
+import org.phantam.fozminespoofcore.chat.ai.ServerContextTracker;
 import org.phantam.fozminespoofcore.config.AiConfig;
 import org.phantam.fozminespoofcore.config.ChatConfig;
 import org.phantam.fozminespoofcore.utils.ColorUtils;
@@ -92,12 +93,23 @@ public class DeathAdvancementSimulator extends BukkitRunnable {
             String adv = ADVANCEMENTS.get(ThreadLocalRandom.current().nextInt(ADVANCEMENTS.size()));
             String message = ColorUtils.colorize("&e" + selectedBot.getName() + " has made the advancement &a[" + adv + "]");
             Bukkit.broadcastMessage(message);
+            recordServerEvent(selectedBot.getName() + " earned [" + adv + "]");
             DebugLogger.log(plugin.getLogger(), "Simulator: Broadcasted advancement for %s: %s", selectedBot.getName(), adv);
         } else {
             String template = DEATH_TEMPLATES.get(ThreadLocalRandom.current().nextInt(DEATH_TEMPLATES.size()));
-            String message = ColorUtils.colorize(template.replace("%player%", selectedBot.getName()));
+            String rawDeath = template.replace("%player%", selectedBot.getName());
+            String message = ColorUtils.colorize(rawDeath);
             Bukkit.broadcastMessage(message);
+            String plainDeath = rawDeath.startsWith("&f") ? rawDeath.substring(2) : rawDeath;
+            recordServerEvent(plainDeath);
             DebugLogger.log(plugin.getLogger(), "Simulator: Broadcasted simulated death for %s", selectedBot.getName());
+        }
+    }
+
+    private void recordServerEvent(String summary) {
+        ServerContextTracker tracker = plugin.getServerContextTracker();
+        if (tracker != null && summary != null && !summary.isBlank()) {
+            tracker.recordEvent(summary);
         }
     }
 }

@@ -9,6 +9,7 @@ import net.md_5.bungee.api.chat.TextComponent;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.entity.Player;
+import org.bukkit.permissions.PermissionAttachment;
 import org.bukkit.plugin.IllegalPluginAccessException;
 import org.bukkit.scheduler.BukkitTask;
 import org.phantam.fozminespoofapi.model.FakePlayerData;
@@ -24,7 +25,9 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -55,21 +58,40 @@ import java.util.regex.PatternSyntaxException;
 public class AiChatProcessor {
 
     private static final int MAX_CHAT_LENGTH = 256;
+    static final int AI_HELP_MIN_MAX_INPUT_LENGTH = 300;
     private static final long IN_FLIGHT_STALE_MS = 45_000L;
     private static final long AI_TO_AI_BUSY_STALE_MS = 120_000L;
     private static final int GENERAL_CHAT_MIN_OUTPUT_TOKENS = 320;
     private static final int AI_TO_AI_MIN_OUTPUT_TOKENS = 450;
     private static final int MAX_KB_CONTEXT_CHARS = 600;
+    static final int RECENT_AI_TO_AI_TOPICS_MEMORY = 6;
+    private static final int MAX_RECENT_AI_TO_AI_SPEAKERS = 16;
 
-    private static final Pattern VIETNAMESE_UNIQUE_DIACRITICS_PATTERN = Pattern.compile(
-            "[ăĂâÂêÊôÔơƠưƯđĐạẠảẢãÃấẤầẦẩẨẫẪậẬắẮằẰẳẲẵẴặẶẹẸẻẺẽẼếẾềỀểỂễỄệỆỉỈĩĨịỊọỌỏỎõÕốỐồỒổỔỗỖộỘớỚờỜởỞỡỠợỢụỤủỦũŨứỨừỪửỬữỮựỰỳỲỵỴỷỶỹỸ]"
+    static final String NATURAL_STYLE_DIRECTIVE =
+            "Adapt your speaking style naturally to the conversation's language — "
+            + "NEVER paste English catchphrases (like 'deadass', 'ngl', 'smh', 'oof') verbatim into non-English sentences, "
+            + "and avoid writing entire replies in ALL CAPS.";
+
+    // Diverse 16-topic rotation pool for ambient AI-to-AI conversations (last 6 topics excluded to prevent loops).
+    static final List<String> AI_TO_AI_TOPICS = List.of(
+            "deep cave diamond hunting at deepslate level (Y -58) and dodging lava",
+            "exploring a Nether fortress for blaze rods and wither skeleton skulls",
+            "building and decorating a survival base, storage room, or medieval house",
+            "enchanting gear at level 30 and rolling for Fortune III or Mending",
+            "surviving creepers, skeletons, or phantoms outside at night",
+            "farming crops, sugarcane, pumpkins, or automating a redstone farm",
+            "exploring an ancient city, lush cave, ruined portal, or trial chamber",
+            "comparing armor trims, elytra flying, or preparing for the Ender Dragon",
+            "fishing by the river for enchanted books, saddles, or name tags",
+            "brewing potions like fire resistance, night vision, or strength for a trip",
+            "building an iron golem farm or mob XP grinder",
+            "mining ancient debris for netherite with beds or TNT in the Nether",
+            "exploring ocean monuments, buried treasure maps, or sunken shipwrecks",
+            "taming wolves, horses, cats, or breeding bees and axolotls",
+            "setting up a player shop, auction deals, or comparing server economy prices",
+            "friendly PvP duel banter, parkour challenges, or showing off builds near spawn"
     );
-    private static final Pattern VIETNAMESE_SHARED_DIACRITICS_PATTERN = Pattern.compile(
-            "[àáèéìíòóùúýÀÁÈÉÌÍÒÓÙÚÝ]"
-    );
-    private static final Pattern CHINESE_CJK_PATTERN = Pattern.compile("[\\u4E00-\\u9FFF]");
-    private static final Pattern SPANISH_SPECIFIC_PATTERN = Pattern.compile("[ñÑ¿¡]");
-    private static final Pattern GERMAN_SPECIFIC_PATTERN = Pattern.compile("[ßäöüÄÖÜ]");
+
     private static final Pattern LEGACY_SECTION_CODE_PATTERN = Pattern.compile("(?i)\\u00A7[0-9a-fk-orx]");
     private static final Pattern CONTROL_CHARS_PATTERN = Pattern.compile("[\\p{Cntrl}]+");
     private static final Pattern MULTI_SPACE_PATTERN = Pattern.compile("\\s+");
@@ -80,25 +102,6 @@ public class AiChatProcessor {
     private static final Pattern MARKDOWN_FENCE_PATTERN = Pattern.compile("```[a-zA-Z0-9_-]*\\s*([\\s\\S]*?)```");
     private static final Pattern LEADING_LIST_MARKER_PATTERN = Pattern.compile("^\\s*(?:[-*•]|\\d+[.)])\\s*");
     private static final Pattern TRAILING_PUNCTUATION_PATTERN = Pattern.compile("[?!.,;:]+$");
-
-    // Unambiguously Vietnamese unaccented words (excludes common English words such as "the", "do", "lag", "farm", "cave", "admin").
-    private static final Set<String> VIETNAMESE_UNACCENTED_KEYWORDS = Set.of(
-            "sao", "khong", "hok", "lam", "dau", "cho", "hoi", "huong",
-            "giup", "minh", "tui", "trai", "quy", "mua", "tien", "xu",
-            "lenh", "nao", "nhe", "nha", "nhi", "xin", "chao", "khoang",
-            "cuop", "kham", "pha", "duoc", "nhieu", "vay", "chu", "nguoi",
-            "choi", "cua", "kia", "luon", "chua", "biet", "khac", "khg", "ko"
-    );
-
-    private static final Set<String> SPANISH_KEYWORDS = Set.of(
-            "hola", "gracias", "porfa", "xfa", "jajaja", "como", "donde",
-            "ayuda", "tienda", "reglas", "buenas", "amigo", "mina"
-    );
-
-    private static final Set<String> GERMAN_KEYWORDS = Set.of(
-            "hallo", "danke", "bitte", "digga", "hilfe", "regeln",
-            "warum", "moin", "servus", "guten"
-    );
 
     // Unaccented multi-word phrases indicating a question or open inquiry in Vietnamese or English.
     private static final List<String> QUESTION_PHRASES_UNACCENTED = List.of(
@@ -146,6 +149,9 @@ public class AiChatProcessor {
     private final Map<String, Long> inFlightRequests = new ConcurrentHashMap<>();
     // Prevents overlapping AI-to-AI conversations involving the same bot: botNameLower -> acquireEpochMs.
     private final Map<String, Long> busyAiToAiBots = new ConcurrentHashMap<>();
+    // Ring buffers keeping recent AI-to-AI topic indices and speaker names so dialogues stay fresh & rotated.
+    private final Deque<Integer> recentAiToAiTopicIndices = new ArrayDeque<>(RECENT_AI_TO_AI_TOPICS_MEMORY);
+    private final Deque<String> recentAiToAiSpeakers = new ArrayDeque<>();
 
     // General open-chat gentle pacing
     private final AtomicLong generalChatCooldownUntil = new AtomicLong(0L);
@@ -402,6 +408,12 @@ public class AiChatProcessor {
         messageCoalescer.clear();
         inFlightRequests.clear();
         busyAiToAiBots.clear();
+        synchronized (recentAiToAiTopicIndices) {
+            recentAiToAiTopicIndices.clear();
+        }
+        synchronized (recentAiToAiSpeakers) {
+            recentAiToAiSpeakers.clear();
+        }
         activeSessions.clear();
         rateLimits.clear();
         lastRateLimitWarnTime.clear();
@@ -483,10 +495,22 @@ public class AiChatProcessor {
 
         // 2. Clean bot mention BEFORE length & blacklist validation so "@FozmineBot " doesn't eat character budget.
         String cleanedSingle = cleanBotMention(rawMessage, bot.getName(), aiConfig.getAiHelpTagPrefix());
-        if (cleanedSingle.length() > aiConfig.getMaxInputLength()) {
-            DebugLogger.log(plugin.getLogger(), "AiChatProcessor: Skipped chat from %s to %s (prompt length %d > max-input-length %d).",
-                    sender.getName(), bot.getName(), cleanedSingle.length(), aiConfig.getMaxInputLength());
-            return;
+        int effectiveMaxInputLength = resolveEffectiveMaxInputLength(isHelpMode);
+        String effectiveRawMessage = rawMessage;
+        if (cleanedSingle.length() > effectiveMaxInputLength) {
+            if (isHelpMode || isPrivateMsg) {
+                DebugLogger.log(plugin.getLogger(),
+                        "AiChatProcessor: Truncated %s prompt from %s to %s (%d -> %d chars).",
+                        isHelpMode ? "ai-help" : "PM", sender.getName(), bot.getName(),
+                        cleanedSingle.length(), effectiveMaxInputLength);
+                cleanedSingle = truncateInputGracefully(cleanedSingle, effectiveMaxInputLength);
+                effectiveRawMessage = cleanedSingle;
+            } else {
+                DebugLogger.log(plugin.getLogger(),
+                        "AiChatProcessor: Skipped chat from %s to %s (prompt length %d > max-input-length %d).",
+                        sender.getName(), bot.getName(), cleanedSingle.length(), effectiveMaxInputLength);
+                return;
+            }
         }
 
         // 3. Blacklist verification (honors abort-api-on-violation)
@@ -502,12 +526,28 @@ public class AiChatProcessor {
         if (!isHelpMode && coalesceMs > 0L) {
             String coalesceKey = sender.getUniqueId() + (isPrivateMsg ? ":pm:" : ":direct:") + botName.toLowerCase(Locale.ROOT);
             String directBotForFollowup = isPrivateMsg ? null : botName;
-            messageCoalescer.submit(coalesceKey, sender.getUniqueId(), directBotForFollowup, rawMessage, coalesceMs,
+            messageCoalescer.submit(coalesceKey, sender.getUniqueId(), directBotForFollowup, effectiveRawMessage, coalesceMs,
                     combinedRaw -> continuePlayerChatAfterCoalesce(sender, botName, combinedRaw, false, isPrivateMsg));
             return;
         }
 
-        continuePlayerChatAfterCoalesce(sender, botName, rawMessage, isHelpMode, isPrivateMsg);
+        continuePlayerChatAfterCoalesce(sender, botName, effectiveRawMessage, isHelpMode, isPrivateMsg);
+    }
+
+    int resolveEffectiveMaxInputLength(boolean isHelpMode) {
+        int configured = Math.max(1, aiConfig.getMaxInputLength());
+        return isHelpMode ? Math.max(configured, AI_HELP_MIN_MAX_INPUT_LENGTH) : configured;
+    }
+
+    static String truncateInputGracefully(String text, int maxLength) {
+        if (text == null || maxLength <= 0) {
+            return "";
+        }
+        if (text.length() <= maxLength) {
+            return text;
+        }
+        String sliced = text.substring(0, maxLength).trim();
+        return sliced.isEmpty() ? text.substring(0, maxLength) : sliced;
     }
 
     private void continuePlayerChatAfterCoalesce(Player sender, String botName, String combinedRaw,
@@ -521,9 +561,12 @@ public class AiChatProcessor {
         }
 
         String cleanedUserPrompt = cleanBotMention(combinedRaw, liveBot.getName(), aiConfig.getAiHelpTagPrefix());
-        int maxCombinedLength = Math.min(MAX_CHAT_LENGTH, Math.max(aiConfig.getMaxInputLength(), aiConfig.getMaxInputLength() * 2));
+        int effectiveMax = resolveEffectiveMaxInputLength(isHelpMode);
+        int maxCombinedLength = isHelpMode
+                ? effectiveMax
+                : Math.min(MAX_CHAT_LENGTH, Math.max(effectiveMax, effectiveMax * 2));
         if (cleanedUserPrompt.length() > maxCombinedLength) {
-            cleanedUserPrompt = cleanedUserPrompt.substring(0, maxCombinedLength).trim();
+            cleanedUserPrompt = truncateInputGracefully(cleanedUserPrompt, maxCombinedLength);
         }
         if (cleanedUserPrompt.isBlank()) {
             return;
@@ -589,7 +632,7 @@ public class AiChatProcessor {
             session = createFreshSession(senderUuid, botNameLower, now);
         }
 
-        String detectedLang = detectLanguage(cleanedUserPrompt);
+        String detectedLang = resolveLanguage(cleanedUserPrompt);
         List<AiProviderService.ChatMessage> history = getCompressedHistory(session);
         AiTrafficController trafficController = getTrafficController();
 
@@ -632,37 +675,9 @@ public class AiChatProcessor {
                 activeSessions.keySet().removeIf(k -> k.endsWith(suffix) && !k.equals(sessionKey));
             }
 
-            // 9. Multi-language detection & dynamic prompt construction with live ServerContextTracker
+            // 9. Multi-language detection & dynamic prompt construction with live ServerContextTracker + compact KB
             String langHint = aiConfig.getLanguageHint(detectedLang);
-            var profile = personalityManager.getProfile(botName);
-            String liveContext = formatLiveServerContext();
-
-            String systemPrompt;
-            if (isHelpMode) {
-                String helpTemplate = aiConfig.getAiHelpServerPrompt() != null ? aiConfig.getAiHelpServerPrompt() : "";
-                systemPrompt = helpTemplate
-                        .replace("{listener}", botName)
-                        .replace("{sender}", sender.getName())
-                        .replace("{server.knowledge-base}", aiConfig.getFormattedServerKnowledgeBase())
-                        .replace("{language_hint}", langHint)
-                        .replace("{default_language}", detectedLang)
-                        .replace("{server_context}", liveContext);
-            } else {
-                String ruleTemplate = aiConfig.getSystemRule() != null ? aiConfig.getSystemRule() : "";
-                boolean hasContextPlaceholder = ruleTemplate.contains("{server_context}");
-                systemPrompt = ruleTemplate
-                        .replace("{listener}", botName)
-                        .replace("{sender}", sender.getName())
-                        .replace("{personality}", profile.personality())
-                        .replace("{speaking_style}", profile.speakingStyle())
-                        .replace("{description}", profile.currentSituation())
-                        .replace("{language_hint}", langHint)
-                        .replace("{default_language}", detectedLang)
-                        .replace("{server_context}", liveContext);
-                if (!hasContextPlaceholder && !liveContext.isBlank()) {
-                    systemPrompt = systemPrompt + "\n\n[LIVE SERVER CONTEXT]\n" + liveContext;
-                }
-            }
+            String systemPrompt = buildPlayerToAiSystemPrompt(botName, sender.getName(), detectedLang, langHint, isHelpMode);
 
             final ConversationSession currentSession = session;
             final String finalSystemPrompt = systemPrompt;
@@ -708,6 +723,56 @@ public class AiChatProcessor {
                 inFlightRequests.remove(sessionKey);
             }
         }
+    }
+
+    String buildPlayerToAiSystemPrompt(String botName, String senderName, String detectedLang,
+                                       String langHint, boolean isHelpMode) {
+        String safeBot = (botName != null) ? botName : "";
+        String safeSender = (senderName != null) ? senderName : "";
+        String safeDetectedLang = (detectedLang != null && !detectedLang.isBlank()) ? detectedLang : "en";
+        String safeLangHint = (langHint != null) ? langHint : "";
+        String liveContext = formatLiveServerContext();
+        if (isHelpMode) {
+            String helpTemplate = aiConfig.getAiHelpServerPrompt() != null ? aiConfig.getAiHelpServerPrompt() : "";
+            String fullKb = aiConfig.getFormattedServerKnowledgeBase();
+            return helpTemplate
+                    .replace("{listener}", safeBot)
+                    .replace("{sender}", safeSender)
+                    .replace("{server.knowledge-base}", fullKb != null ? fullKb : "")
+                    .replace("{language_hint}", safeLangHint)
+                    .replace("{default_language}", safeDetectedLang)
+                    .replace("{server_context}", liveContext);
+        }
+
+        var profile = personalityManager.getProfile(safeBot);
+        String personality = (profile != null && profile.personality() != null) ? profile.personality() : "";
+        String speakingStyle = (profile != null && profile.speakingStyle() != null) ? profile.speakingStyle() : "";
+        String situation = (profile != null && profile.currentSituation() != null) ? profile.currentSituation() : "";
+        String ruleTemplate = aiConfig.getSystemRule() != null ? aiConfig.getSystemRule() : "";
+        boolean hasContextPlaceholder = ruleTemplate.contains("{server_context}");
+        boolean hasKbPlaceholder = ruleTemplate.contains("{server.knowledge-base}");
+        String kb = getCompactKnowledgeBase();
+
+        String systemPrompt = ruleTemplate
+                .replace("{listener}", safeBot)
+                .replace("{sender}", safeSender)
+                .replace("{personality}", personality)
+                .replace("{speaking_style}", speakingStyle)
+                .replace("{description}", situation)
+                .replace("{language_hint}", safeLangHint)
+                .replace("{default_language}", safeDetectedLang)
+                .replace("{server_context}", liveContext)
+                .replace("{server.knowledge-base}", kb);
+
+        StringBuilder sb = new StringBuilder(systemPrompt);
+        if (!hasContextPlaceholder && !liveContext.isBlank()) {
+            sb.append("\n\n[LIVE SERVER CONTEXT]\n").append(liveContext);
+        }
+        if (!hasKbPlaceholder && !kb.isBlank()) {
+            sb.append("\n\n[SERVER FACTS (use naturally in casual gamer tone if asked about the server)]\n").append(kb);
+        }
+        sb.append("\n\n[STYLE ADAPTATION]\n- ").append(NATURAL_STYLE_DIRECTIVE);
+        return sb.toString();
     }
 
     private CompletableFuture<?> executePlayerChatProviderCall(
@@ -883,7 +948,7 @@ public class AiChatProcessor {
 
         boolean dispatched = false;
         try {
-            String detectedLang = detectLanguage(combinedMessage);
+            String detectedLang = resolveLanguage(combinedMessage);
             String langHint = aiConfig.getLanguageHint(detectedLang);
             Range staggerRange = aiConfig.getGeneralChatStaggerDelay();
             if (staggerRange == null) {
@@ -893,7 +958,7 @@ public class AiChatProcessor {
             int maxDelay = Math.max(minDelay, (int) Math.ceil(staggerRange.getMax()));
 
             String systemPrompt = buildGeneralChatSystemPrompt(sender.getName(), selectedBots, detectedLang, langHint, minDelay, maxDelay);
-            String userPrompt = sender.getName() + " said in public server chat:\n" + combinedMessage;
+            String userPrompt = buildGeneralChatUserPrompt(sender.getName(), combinedMessage);
 
             UUID senderUuid = sender.getUniqueId();
             final int finalMinDelay = minDelay;
@@ -1001,9 +1066,9 @@ public class AiChatProcessor {
         }
     }
 
-    private String buildGeneralChatSystemPrompt(String senderName, List<String> selectedBots,
-                                                String detectedLang, String langHint,
-                                                int minDelaySec, int maxDelaySec) {
+    String buildGeneralChatSystemPrompt(String senderName, List<String> selectedBots,
+                                        String detectedLang, String langHint,
+                                        int minDelaySec, int maxDelaySec) {
         StringBuilder sb = new StringBuilder();
         sb.append("[ROLE] You are directing ").append(selectedBots.size())
                 .append(" real human Minecraft players reacting casually in public server chat to ")
@@ -1021,7 +1086,7 @@ public class AiChatProcessor {
 
         String liveContext = formatLiveServerContext();
         if (!liveContext.isBlank()) {
-            sb.append("\n[LIVE SERVER CONTEXT]\n").append(liveContext).append('\n');
+            sb.append("\n[BACKGROUND CHAT CONTEXT — DO NOT answer old topics]\n").append(liveContext).append('\n');
         }
 
         String kb = getCompactKnowledgeBase();
@@ -1031,10 +1096,13 @@ public class AiChatProcessor {
         }
 
         sb.append("\n[LANGUAGE MANDATE]\n")
-                .append("- Reply in the EXACT SAME LANGUAGE as ").append(senderName)
-                .append(" (detected: ").append(detectedLang).append(").\n")
+                .append("- Reply ONLY to [CURRENT PLAYER MESSAGE TO REPLY TO NOW] in that exact message's language (detected: ")
+                .append(detectedLang).append(").\n")
                 .append("- Style hint: ").append(langHint).append('\n')
+                .append("- ").append(NATURAL_STYLE_DIRECTIVE).append('\n')
                 .append("\n[RULES]\n")
+                .append("- Focus strictly on [CURRENT PLAYER MESSAGE TO REPLY TO NOW] from ").append(senderName)
+                .append(" — do NOT reply to older messages or unrelated topics from [BACKGROUND CHAT CONTEXT — DO NOT answer old topics].\n")
                 .append("- 1 to ").append(selectedBots.size())
                 .append(" short authentic Minecraft chat lines (3-15 words each). Never admit being AI/bots.\n")
                 .append("- Use ONLY exact responder names listed above. Never start messages with '/' or color codes.\n")
@@ -1042,6 +1110,12 @@ public class AiChatProcessor {
                 .append("[{\"bot\":\"<name>\",\"message\":\"<reply>\",\"delay\":<int ")
                 .append(minDelaySec).append("-").append(maxDelaySec).append(">}]");
         return sb.toString();
+    }
+
+    static String buildGeneralChatUserPrompt(String senderName, String combinedMessage) {
+        return "[CURRENT PLAYER MESSAGE TO REPLY TO NOW]\n"
+                + senderName + ": " + combinedMessage
+                + "\n\nReply ONLY to [CURRENT PLAYER MESSAGE TO REPLY TO NOW] in that exact message's language.";
     }
 
     private boolean acquireGeneralChatInFlight(long now) {
@@ -1078,13 +1152,13 @@ public class AiChatProcessor {
             return;
         }
 
-        Collections.shuffle(eligible);
+        List<String> orderedEligible = orderBotsByAiToAiRotation(eligible);
         int groupCount = Math.max(1, aiConfig.getAiToAiConcurrentGroups());
         List<List<String>> groups = new ArrayList<>(groupCount);
         int cursor = 0;
 
         for (int g = 0; g < groupCount; g++) {
-            int remaining = eligible.size() - cursor;
+            int remaining = orderedEligible.size() - cursor;
             if (remaining < 2) {
                 break;
             }
@@ -1094,7 +1168,7 @@ public class AiChatProcessor {
             if (g + 1 < groupCount && remaining - count == 1 && count > 2) {
                 count = remaining - 2;
             }
-            List<String> group = new ArrayList<>(eligible.subList(cursor, cursor + count));
+            List<String> group = new ArrayList<>(orderedEligible.subList(cursor, cursor + count));
             cursor += count;
             if (acquireAiToAiGroup(group)) {
                 groups.add(group);
@@ -1164,10 +1238,11 @@ public class AiChatProcessor {
                     ? tracker.formatForPrompt(snapshot)
                     : "";
 
+            String topic = selectNextAiToAiTopic();
             String systemPrompt = buildAiToAiDirectorPrompt(
-                    groupBots, lineCount, targetLang, langHint, contextBlock, minDelay, maxDelay);
-            String userPrompt = "Generate a natural " + lineCount + "-line Minecraft multiplayer chat between: "
-                    + String.join(", ", groupBots);
+                    groupBots, lineCount, targetLang, langHint, contextBlock, topic, minDelay, maxDelay);
+            String userPrompt = "Start a fresh " + lineCount + "-line Minecraft multiplayer chat about ("
+                    + topic + ") between: " + String.join(", ", groupBots);
 
             final int finalMinDelay = minDelay;
             final int finalMaxDelay = maxDelay;
@@ -1213,6 +1288,7 @@ public class AiChatProcessor {
                 if (decision.result() == AiTrafficController.SubmitResult.ACCEPTED
                         || decision.result() == AiTrafficController.SubmitResult.QUEUED) {
                     dispatched = true;
+                    recordAiToAiSpeakers(groupBots);
                     DebugLogger.log(plugin.getLogger(),
                             "AiToAi: Scheduled group %s (%d lines, lang=%s, status=%s).",
                             groupBots, lineCount, targetLang, decision.result());
@@ -1221,6 +1297,7 @@ public class AiChatProcessor {
                             "AiToAi: Skipped group %s (traffic result=%s).", groupBots, decision.result());
                 }
             } else {
+                recordAiToAiSpeakers(groupBots);
                 asyncWork.get();
                 dispatched = true;
             }
@@ -1277,9 +1354,74 @@ public class AiChatProcessor {
         }
     }
 
-    private String buildAiToAiDirectorPrompt(List<String> participants, int lineCount,
-                                             String targetLang, String langHint, String contextBlock,
-                                             int minDelaySec, int maxDelaySec) {
+    String selectNextAiToAiTopic() {
+        synchronized (recentAiToAiTopicIndices) {
+            List<Integer> candidates = new ArrayList<>(AI_TO_AI_TOPICS.size());
+            for (int i = 0; i < AI_TO_AI_TOPICS.size(); i++) {
+                if (!recentAiToAiTopicIndices.contains(i)) {
+                    candidates.add(i);
+                }
+            }
+            int chosen = candidates.isEmpty()
+                    ? ThreadLocalRandom.current().nextInt(AI_TO_AI_TOPICS.size())
+                    : candidates.get(ThreadLocalRandom.current().nextInt(candidates.size()));
+            while (recentAiToAiTopicIndices.size() >= RECENT_AI_TO_AI_TOPICS_MEMORY) {
+                recentAiToAiTopicIndices.pollFirst();
+            }
+            recentAiToAiTopicIndices.addLast(chosen);
+            return AI_TO_AI_TOPICS.get(chosen);
+        }
+    }
+
+    List<String> orderBotsByAiToAiRotation(List<String> eligible) {
+        if (eligible == null || eligible.size() <= 1) {
+            return eligible != null ? new ArrayList<>(eligible) : Collections.emptyList();
+        }
+        Map<String, Integer> recentRank = new HashMap<>();
+        synchronized (recentAiToAiSpeakers) {
+            int rank = 0;
+            for (String lower : recentAiToAiSpeakers) {
+                recentRank.put(lower, rank++);
+            }
+        }
+        List<String> fresh = new ArrayList<>();
+        List<String> recentlyUsed = new ArrayList<>();
+        for (String bot : eligible) {
+            if (recentRank.containsKey(bot.toLowerCase(Locale.ROOT))) {
+                recentlyUsed.add(bot);
+            } else {
+                fresh.add(bot);
+            }
+        }
+        Collections.shuffle(fresh);
+        recentlyUsed.sort(Comparator.comparingInt(b -> recentRank.getOrDefault(b.toLowerCase(Locale.ROOT), Integer.MAX_VALUE)));
+
+        List<String> ordered = new ArrayList<>(eligible.size());
+        ordered.addAll(fresh);
+        ordered.addAll(recentlyUsed);
+        return ordered;
+    }
+
+    void recordAiToAiSpeakers(Collection<String> botNames) {
+        if (botNames == null || botNames.isEmpty()) {
+            return;
+        }
+        synchronized (recentAiToAiSpeakers) {
+            for (String name : botNames) {
+                if (name == null || name.isBlank()) continue;
+                String lower = name.toLowerCase(Locale.ROOT);
+                recentAiToAiSpeakers.remove(lower);
+                recentAiToAiSpeakers.addLast(lower);
+            }
+            while (recentAiToAiSpeakers.size() > MAX_RECENT_AI_TO_AI_SPEAKERS) {
+                recentAiToAiSpeakers.pollFirst();
+            }
+        }
+    }
+
+    String buildAiToAiDirectorPrompt(List<String> participants, int lineCount,
+                                     String targetLang, String langHint, String contextBlock,
+                                     String topic, int minDelaySec, int maxDelaySec) {
         StringBuilder sb = new StringBuilder();
         sb.append("[ROLE] You are directing an organic, casual Minecraft multiplayer chat between ")
                 .append(participants.size()).append(" real human players.\n");
@@ -1294,17 +1436,23 @@ public class AiChatProcessor {
                     .append('\n');
         }
 
+        if (topic != null && !topic.isBlank()) {
+            sb.append("\n[SUGGESTED FRESH TOPIC]\n- ").append(topic).append('\n');
+        }
+
         if (contextBlock != null && !contextBlock.isBlank()) {
-            sb.append("\n[LIVE SERVER CONTEXT]\n").append(contextBlock).append('\n');
+            sb.append("\n[AMBIENT SERVER CONTEXT — world/time/events only; do NOT recycle old bot chat topics]\n")
+                    .append(contextBlock).append('\n');
         }
 
         sb.append("\n[LANGUAGE DIRECTIVE]\n")
                 .append("- Language: ").append(targetLang).append('\n')
                 .append("- Slang hint: ").append(langHint).append('\n')
+                .append("- ").append(NATURAL_STYLE_DIRECTIVE).append('\n')
                 .append("\n[TASK & RULES]\n")
                 .append("- Write exactly ").append(lineCount)
                 .append(" short, natural back-and-forth public chat lines among ONLY the participants listed above.\n")
-                .append("- Topics: mining, diamonds, building, trading, farms, mobs, caves, nether, or reacting naturally to the live server context (night/rain/joins/recent chat).\n")
+                .append("- Start a FRESH conversation about this topic — do NOT repeat recent chat topics (like villager trading) unless directly reacting to a real player or brand-new advancement/death event!\n")
                 .append("- Each line should be 3-15 words, casual gamer typing, alternating speakers naturally.\n")
                 .append("- Never admit being AI/bots. Never start lines with '/' or Minecraft color codes.\n")
                 .append("- Output ONLY a raw JSON array with NO markdown or extra text: ")
@@ -1776,52 +1924,43 @@ public class AiChatProcessor {
     }
 
     /**
-     * Multi-language detection supporting Vietnamese (accented & unaccented), Chinese (CJK),
-     * Spanish, German, and configured fallback language.
+     * Multi-language detection supporting Vietnamese (accented &amp; unaccented), Chinese (CJK),
+     * Spanish, German, English, and configured fallback language.
      */
     String detectLanguage(String text) {
         String mode = aiConfig.getLangMode();
         if (!"auto".equalsIgnoreCase(mode) || text == null || text.isBlank()) {
             return aiConfig.getDefaultLanguage();
         }
+        String explicit = ServerContextTracker.inferLanguage(text);
+        return explicit.isEmpty() ? aiConfig.getDefaultLanguage() : explicit;
+    }
 
-        // 1. Language-exclusive script / diacritic checks (uniquely Vietnamese before shared Latin accents)
-        if (VIETNAMESE_UNIQUE_DIACRITICS_PATTERN.matcher(text).find()) {
-            return "vi";
+    /**
+     * Resolves reply language in {@code auto} mode:
+     * <ol>
+     *   <li>Uses an explicit language detected directly in {@code text} (including unaccented Vietnamese).</li>
+     *   <li>If {@code text} is language-neutral (e.g. "haha", "gg", "ok"), inherits
+     *       {@link ServerContextTracker.ServerContextSnapshot#inferredLanguage()} before falling back.</li>
+     *   <li>Otherwise falls back to {@link AiConfig#getDefaultLanguage()}.</li>
+     * </ol>
+     */
+    String resolveLanguage(String text) {
+        String mode = aiConfig.getLangMode();
+        if (!"auto".equalsIgnoreCase(mode)) {
+            return aiConfig.getDefaultLanguage();
         }
-        if (CHINESE_CJK_PATTERN.matcher(text).find()) {
-            return "zh";
-        }
-        if (SPANISH_SPECIFIC_PATTERN.matcher(text).find()) {
-            return "es";
-        }
-        if (GERMAN_SPECIFIC_PATTERN.matcher(text).find()) {
-            return "de";
-        }
-
-        // 2. Unambiguous unaccented keyword checks
-        String cleaned = StringUtils.cleanMessage(text);
-        if (!cleaned.isEmpty()) {
-            String[] words = cleaned.split("\\s+");
-            for (String word : words) {
-                String lower = word.toLowerCase(Locale.ROOT);
-                if (VIETNAMESE_UNACCENTED_KEYWORDS.contains(lower)) {
-                    return "vi";
-                }
-                if (SPANISH_KEYWORDS.contains(lower)) {
-                    return "es";
-                }
-                if (GERMAN_KEYWORDS.contains(lower)) {
-                    return "de";
-                }
+        if (text != null && !text.isBlank()) {
+            String explicit = ServerContextTracker.inferLanguage(text);
+            if (!explicit.isEmpty()) {
+                return explicit;
             }
         }
-
-        // 3. Shared acute/grave accent fallback (short accented Vietnamese phrases without unique letters)
-        if (VIETNAMESE_SHARED_DIACRITICS_PATTERN.matcher(text).find()) {
-            return "vi";
+        ServerContextTracker tracker = getContextTracker();
+        ServerContextTracker.ServerContextSnapshot snapshot = (tracker != null) ? tracker.getSnapshot() : null;
+        if (snapshot != null && snapshot.inferredLanguage() != null && !snapshot.inferredLanguage().isBlank()) {
+            return snapshot.inferredLanguage().trim().toLowerCase(Locale.ROOT);
         }
-
         return aiConfig.getDefaultLanguage();
     }
 
@@ -1922,23 +2061,24 @@ public class AiChatProcessor {
         return mapped;
     }
 
-    private void dispatchBotReply(Player sender, Player bot, String text, boolean isPrivateMsg, boolean isHelpMode) {
+    void dispatchBotReply(Player sender, Player bot, String text, boolean isPrivateMsg, boolean isHelpMode) {
         if (isPrivateMsg) {
-            if ("custom".equalsIgnoreCase(aiConfig.getChatFormatMethod())) {
+            if (isCustomChatFormat()) {
                 String formattedPm = formatColoredTemplate(aiConfig.getPmIncomingFormat(), bot.getName(), text);
                 sender.sendMessage(formattedPm);
-            } else if (canBotUseMsgCommand(bot)) {
-                String prefix = "/msg " + sender.getName() + " ";
-                String safePayload = sanitizeForPrivateBotCommand(text, Math.max(1, MAX_CHAT_LENGTH - prefix.length()));
-                if (safePayload != null && !safePayload.isEmpty()) {
-                    bot.chat(prefix + safePayload);
-                }
             } else {
-                DebugLogger.log(plugin.getLogger(),
-                        "AiChatProcessor: Bot %s lacks /msg permission; falling back to pmIncomingFormat for %s.",
-                        bot.getName(), sender.getName());
-                String formattedPm = formatColoredTemplate(aiConfig.getPmIncomingFormat(), bot.getName(), text);
-                sender.sendMessage(formattedPm);
+                String cmdPrefix = "msg " + sender.getName() + " ";
+                String safePayload = sanitizeForPrivateBotCommand(text, Math.max(1, MAX_CHAT_LENGTH - cmdPrefix.length() - 1));
+                if (safePayload != null && !safePayload.isEmpty()) {
+                    boolean sent = dispatchNativePrivateMessage(sender, bot, cmdPrefix + safePayload, isHelpMode);
+                    if (!sent) {
+                        DebugLogger.log(plugin.getLogger(),
+                                "AiChatProcessor: Native /msg dispatch failed for %s -> %s; falling back to pmIncomingFormat.",
+                                bot.getName(), sender.getName());
+                        String formattedPm = formatColoredTemplate(aiConfig.getPmIncomingFormat(), bot.getName(), text);
+                        sender.sendMessage(formattedPm);
+                    }
+                }
             }
             DebugLogger.log(plugin.getLogger(), "AiChatProcessor: Dispatched PM reply from %s to %s", bot.getName(), sender.getName());
             return;
@@ -1953,24 +2093,67 @@ public class AiChatProcessor {
         DebugLogger.log(plugin.getLogger(), "AiChatProcessor: Dispatched public chat response from %s", bot.getName());
     }
 
+    private boolean dispatchNativePrivateMessage(Player sender, Player bot, String commandLine, boolean isHelpMode) {
+        PermissionAttachment tempAtt = null;
+        try {
+            boolean needsUrl = isHelpMode && isEssentialsEnabled() && !bot.hasPermission("essentials.msg.url");
+            if (!canBotUseMsgCommand(bot) || needsUrl) {
+                tempAtt = bot.addAttachment(plugin);
+                if (tempAtt != null) {
+                    tempAtt.setPermission("essentials.msg", true);
+                    tempAtt.setPermission("minecraft.command.msg", true);
+                    tempAtt.setPermission("bukkit.command.tell", true);
+                    if (isHelpMode) {
+                        tempAtt.setPermission("essentials.msg.url", true);
+                    }
+                }
+            }
+            if (!canBotUseMsgCommand(bot)) {
+                return false;
+            }
+            return bot.performCommand(commandLine);
+        } catch (Exception ex) {
+            DebugLogger.log(plugin.getLogger(),
+                    "AiChatProcessor: Native /msg performCommand threw for %s -> %s: %s",
+                    bot.getName(), sender.getName(), ex.getMessage());
+            return false;
+        } finally {
+            if (tempAtt != null) {
+                try {
+                    bot.removeAttachment(tempAtt);
+                } catch (Exception ignored) {
+                    // Best-effort transient attachment cleanup
+                }
+            }
+        }
+    }
+
+    private boolean isEssentialsEnabled() {
+        return Bukkit.getServer() != null
+                && Bukkit.getPluginManager() != null
+                && Bukkit.getPluginManager().isPluginEnabled("Essentials");
+    }
+
     private boolean canBotUseMsgCommand(Player bot) {
         if (bot == null) return false;
         if (bot.isOp()) return true;
-        boolean essentialsLoaded = Bukkit.getServer() != null
-                && Bukkit.getPluginManager() != null
-                && Bukkit.getPluginManager().isPluginEnabled("Essentials");
-        if (essentialsLoaded) {
+        if (isEssentialsEnabled()) {
             return bot.hasPermission("essentials.msg");
         }
         return bot.hasPermission("minecraft.command.msg")
                 || bot.hasPermission("bukkit.command.tell");
     }
 
+    private boolean isCustomChatFormat() {
+        String method = aiConfig.getChatFormatMethod();
+        return method != null && "custom".equalsIgnoreCase(method.trim());
+    }
+
     /**
      * Unified public message dispatcher ensuring identical formatting and command-safe chat dispatch.
      */
     private void broadcastBotMessage(Player bot, String text) {
-        if ("custom".equalsIgnoreCase(aiConfig.getChatFormatMethod())) {
+        if (isCustomChatFormat()) {
             String formatted = formatColoredTemplate(aiConfig.getChatFormat(), bot.getName(), text);
             broadcastFormattedMessage(bot, formatted);
         } else if (plugin.getConfigManager() != null && plugin.getConfigManager().isMessageFormatEnable()) {
@@ -2262,17 +2445,26 @@ public class AiChatProcessor {
         return (singleLine == null || singleLine.isEmpty()) ? null : singleLine;
     }
 
-    private void sendTimeoutMessage(Player sender, String botName, boolean isPrivateMsg, boolean isHelpMode) {
+    void sendTimeoutMessage(Player sender, String botName, boolean isPrivateMsg, boolean isHelpMode) {
         if (isHelpMode) {
+            return;
+        }
+        String rawTimeoutMsg = aiConfig.getTimeoutMessage();
+        if (rawTimeoutMsg == null || rawTimeoutMsg.isBlank()) {
+            DebugLogger.log(plugin.getLogger(),
+                    "AiChatProcessor: Skipping timeout fallback message for %s -> %s (timeout-message is blank).",
+                    botName, sender != null ? sender.getName() : "unknown");
+            return;
+        }
+        String msg = sanitizeSingleLine(rawTimeoutMsg, MAX_CHAT_LENGTH);
+        if (msg == null || msg.isBlank()) {
             return;
         }
         runOnMainThread(() -> {
             Player liveBot = resolveLiveBot(botName);
-            if (!sender.isOnline() || liveBot == null) {
+            if (sender == null || !sender.isOnline() || liveBot == null) {
                 return;
             }
-            String msg = sanitizeSingleLine(aiConfig.getTimeoutMessage(), MAX_CHAT_LENGTH);
-            if (msg == null || msg.isBlank()) return;
             dispatchBotReply(sender, liveBot, msg, isPrivateMsg, false);
         });
     }

@@ -210,6 +210,42 @@ class ServerContextTrackerTest {
     }
 
     @Test
+    @DisplayName("inferLanguage: recognizes unaccented Vietnamese gaming phrases & trailing k/z/v without false-positiving on English")
+    void testExpandedUnaccentedVietnameseInference() {
+        assertEquals("vi", ServerContextTracker.inferLanguage("co ai ban len k"));
+        assertEquals("vi", ServerContextTracker.inferLanguage("ai co len k"));
+        assertEquals("vi", ServerContextTracker.inferLanguage("ai mua len k"));
+        assertEquals("vi", ServerContextTracker.inferLanguage("owner la ai z"));
+        assertEquals("vi", ServerContextTracker.inferLanguage("ee og ranh k"));
+        assertEquals("vi", ServerContextTracker.inferLanguage("tui hack dc k"));
+        assertEquals("vi", ServerContextTracker.inferLanguage("toi co ban len ne"));
+        assertEquals("vi", ServerContextTracker.inferLanguage("khum biet nua"));
+        assertEquals("vi", ServerContextTracker.inferLanguage("vcl"));
+        assertEquals("vi", ServerContextTracker.inferLanguage("bro oi cho toi hoi"));
+        assertEquals("vi", ServerContextTracker.inferLanguage("ong oi shop o dau v"));
+        assertEquals("vi", ServerContextTracker.inferLanguage("cai nay la gi"));
+        assertEquals("vi", ServerContextTracker.inferLanguage("the nao roi ae"));
+        assertEquals("vi", ServerContextTracker.inferLanguage("ban len k"));
+
+        // English sentences (including words like "ban", "dang", "dc") must NOT trigger Vietnamese
+        assertEquals("en", ServerContextTracker.inferLanguage("please ban this hacker"));
+        assertEquals("en", ServerContextTracker.inferLanguage("he got a ban from the admin"));
+        assertEquals("en", ServerContextTracker.inferLanguage("can anyone help me find diamonds"));
+        assertEquals("en", ServerContextTracker.inferLanguage("going to the farm now"));
+        assertEquals("en", ServerContextTracker.inferLanguage("dang bro that creeper blew up my house"));
+
+        // Language-neutral tokens return "" and preserve existing inferred language
+        assertEquals("", ServerContextTracker.inferLanguage("haha"));
+        assertEquals("", ServerContextTracker.inferLanguage("gg"));
+        assertEquals("", ServerContextTracker.inferLanguage("k"));
+
+        tracker.recordChat("T_KILL", false, "co ai ban len k");
+        assertEquals("vi", tracker.getSnapshot().inferredLanguage());
+        tracker.recordChat("T_KILL", false, "haha");
+        assertEquals("vi", tracker.getSnapshot().inferredLanguage());
+    }
+
+    @Test
     @DisplayName("formatForPrompt produces a compact summary <= 500 chars with world, time, weather, online count, events, and recent chat")
     void testCompactPromptFormatting() {
         for (int i = 1; i <= 10; i++) {

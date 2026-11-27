@@ -22,7 +22,7 @@ import java.util.regex.Pattern;
 public class PrivateMessageListener implements Listener {
 
     private static final Set<String> PM_COMMANDS = Set.of(
-            "msg", "tell", "w", "whisper", "pm", "m", "emsg", "etell", "ewhisper", "t"
+            "msg", "tell", "w", "whisper", "pm", "m", "emsg", "epm", "etell", "ewhisper", "t"
     );
 
     private static final Pattern PM_PLACEHOLDER_PATTERN = Pattern.compile(
@@ -100,18 +100,20 @@ public class PrivateMessageListener implements Listener {
         }
 
         String rawMessage = parsed.message();
+        String formatMethod = aiConfig.getChatFormatMethod() != null ? aiConfig.getChatFormatMethod().trim() : "normal";
+        boolean customFormat = "custom".equalsIgnoreCase(formatMethod);
 
-        if ("custom".equalsIgnoreCase(aiConfig.getChatFormatMethod())) {
+        if (customFormat) {
             event.setCancelled(true);
             String outgoingFormatted = formatOutgoingPm(aiConfig.getPmOutgoingFormat(), bot.getName(), rawMessage);
             sender.sendMessage(outgoingFormatted);
         } else if (!parsed.targetName().equalsIgnoreCase(bot.getName())) {
-            // Re-target "/msg @FozmineBot hi" to "/msg FozmineBot hi" so Essentials/vanilla recognizes the recipient.
+            // Re-target "/msg @FozmineBot hi" to "/msg FozmineBot hi" so Essentials/vanilla resolves the recipient natively.
             event.setMessage(rewriteCommandTarget(event.getMessage(), parsed.targetName(), bot.getName()));
         }
 
-        DebugLogger.log(plugin.getLogger(), "PrivateMessageListener: Intercepted PM from %s to %s (Help=%b): '%s'",
-                sender.getName(), bot.getName(), isHelpMode, rawMessage);
+        DebugLogger.log(plugin.getLogger(), "PrivateMessageListener: Intercepted PM from %s to %s (Help=%b, Format=%s): '%s'",
+                sender.getName(), bot.getName(), isHelpMode, customFormat ? "custom" : "normal", rawMessage);
 
         aiProcessor.processPlayerToAiChatAsync(sender, bot, rawMessage, isHelpMode, true);
     }
@@ -149,10 +151,18 @@ public class PrivateMessageListener implements Listener {
     }
 
     static String rewriteCommandTarget(String rawCommandLine, String originalTarget, String replacementTarget) {
-        if (rawCommandLine == null || originalTarget == null || replacementTarget == null) {
+        if (rawCommandLine == null || originalTarget == null || originalTarget.isEmpty() || replacementTarget == null) {
             return rawCommandLine;
         }
-        int idx = rawCommandLine.indexOf(originalTarget);
+        int pos = 0;
+        int len = rawCommandLine.length();
+        while (pos < len && Character.isWhitespace(rawCommandLine.charAt(pos))) {
+            pos++;
+        }
+        while (pos < len && !Character.isWhitespace(rawCommandLine.charAt(pos))) {
+            pos++;
+        }
+        int idx = rawCommandLine.indexOf(originalTarget, pos);
         if (idx == -1) return rawCommandLine;
         return rawCommandLine.substring(0, idx) + replacementTarget + rawCommandLine.substring(idx + originalTarget.length());
     }

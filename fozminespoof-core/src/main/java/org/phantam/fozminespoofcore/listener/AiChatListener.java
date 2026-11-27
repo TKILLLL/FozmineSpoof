@@ -35,7 +35,7 @@ public class AiChatListener implements Listener {
 
     // Broadcast/open-chat phrases addressed to the whole server rather than a single active-session bot.
     private static final List<String> GENERAL_BROADCAST_PHRASES = List.of(
-            "moi nguoi", "anh em", "cac ban", "ca nha", "ai biet", "co ai",
+            "moi nguoi", "anh em", "cac ban", "ca nha", "ai biet", "co ai", "ai co",
             "ai di", "ai ban", "ai mua", "ai trade", "ai giup", "cho hoi", "xin hoi"
     );
 

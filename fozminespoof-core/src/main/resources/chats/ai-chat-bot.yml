@@ -47,8 +47,8 @@ ai-settings:
 
     # Google Gemini Provider Profile
     gemini:
-      # Recommended Models: "gemini-2.5-flash" (Fast & balanced), "gemini-2.5-flash-lite" (Ultra-low latency)
-      model-name: "gemini-2.5-flash"
+      # Recommended Models: "gemini-3.1-flash-lite" (Fast & free-tier friendly), "gemini-3.8-flash" (Latest balanced)
+      model-name: "gemini-3.1-flash-lite"
       max-tokens: 256
       temperature: 0.45
 
@@ -90,8 +90,8 @@ ai-settings:
     disable-sanitization-for-help: true
     # Non-ASCII character handling: "auto-detect", "allow", or "strip"
     non-ascii-handling: "auto-detect"
-    # Fallback message sent when an API timeout or temporary connection failure occurs
-    timeout-message: "sorry bro i have to go now"
+    # Optional fallback message sent when an API timeout or temporary outage occurs (leave "" to stay silent naturally)
+    timeout-message: ""
 
   # ---------------------------------------------------------------------------------- #
   # 3. CHAT FORMATTING & PRIVATE MESSAGING TEMPLATES                                   #
@@ -289,7 +289,7 @@ ai-settings:
     # Abort API calls immediately if input violates security filters to save token costs
     abort-api-on-violation: true
     # Maximum allowed character count per incoming player message
-    max-input-length: 80
+    max-input-length: 200
 
     # Rate Limiting & Traffic Shaping Engine (smooth token buckets, global pacing, priority queue)
     rate-limiting:
