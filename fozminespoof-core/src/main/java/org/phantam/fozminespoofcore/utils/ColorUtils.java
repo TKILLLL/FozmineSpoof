@@ -12,10 +12,10 @@ import java.util.regex.Pattern;
 public final class ColorUtils {
 
     // Matches standard hex format: #RRGGBB or &#RRGGBB
-    private static final Pattern HEX_PATTERN = Pattern.compile("&#?([a-fA-F0-9]{6})");
+    private static final Pattern HEX_PATTERN = Pattern.compile("&?#([a-fA-F0-9]{6})");
 
-    // Matches Spigot legacy hex: &x&r&g&b&r&g&b (exactly 6 hex pairs after &x)
-    private static final Pattern SPIGOT_HEX_PATTERN = Pattern.compile("&x(&[a-fA-F0-9]){6}");
+    // Matches Spigot legacy hex: &x&r&g&b&r&g&b (case-insensitive, exactly 6 hex pairs after &x)
+    private static final Pattern SPIGOT_HEX_PATTERN = Pattern.compile("&x(&[a-fA-F0-9]){6}", Pattern.CASE_INSENSITIVE);
 
     private ColorUtils() {
         throw new UnsupportedOperationException("Utility class cannot be instantiated");
@@ -60,7 +60,7 @@ public final class ColorUtils {
 
         while (matcher.find()) {
             String hexCode = "#" + matcher.group(1);
-            matcher.appendReplacement(result, ChatColor.of(hexCode).toString());
+            matcher.appendReplacement(result, Matcher.quoteReplacement(ChatColor.of(hexCode).toString()));
         }
         matcher.appendTail(result);
         return result.toString();
@@ -77,11 +77,11 @@ public final class ColorUtils {
         StringBuilder result = new StringBuilder(text.length());
 
         while (matcher.find()) {
-            // Extract hex string from &x&f&f&5&5&5&5 -> remove '&' and 'x' -> "ff5555"
-            String rawHex = matcher.group().replace("&", "").replace("x", "");
-            String hexCode = "#" + rawHex;
+            // Extract hex string from &x&f&f&5&5&5&5 -> remove '&', 'x', 'X' -> "ff5555"
+            String rawHex = matcher.group().replace("&", "").replace("x", "").replace("X", "");
+            String hexCode = "#" + rawHex.toLowerCase(java.util.Locale.ROOT);
 
-            matcher.appendReplacement(result, ChatColor.of(hexCode).toString());
+            matcher.appendReplacement(result, Matcher.quoteReplacement(ChatColor.of(hexCode).toString()));
         }
         matcher.appendTail(result);
         return result.toString();

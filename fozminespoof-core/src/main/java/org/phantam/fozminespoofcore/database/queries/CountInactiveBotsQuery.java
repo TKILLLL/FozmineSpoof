@@ -18,7 +18,7 @@ public class CountInactiveBotsQuery implements Query<Integer> {
 
     @Override
     public Integer execute(Connection connection) throws SQLException {
-        String sql = "SELECT COUNT(*) FROM " + tableName + " WHERE is_active = ?;";
+        String sql = "SELECT COUNT(*) FROM `" + tableName + "` WHERE is_active = ?;";
         try (PreparedStatement ps = connection.prepareStatement(sql)) {
             ps.setBoolean(1, false);
             try (ResultSet rs = ps.executeQuery()) {

@@ -1,12 +1,18 @@
 plugins {
     java
-    id("io.papermc.paperweight.userdev") version "2.0.0-beta.21"
+    id("io.papermc.paperweight.userdev")
 }
 
 dependencies {
-    implementation(project(":fozminespoof-api"))
+    compileOnly(project(":fozminespoof-api"))
 
     paperweight.paperDevBundle("1.20.4-R0.1-SNAPSHOT")
+}
+
+java {
+    toolchain {
+        languageVersion.set(JavaLanguageVersion.of(17))
+    }
 }
 
 tasks {
@@ -16,6 +22,6 @@ tasks {
 
     compileJava {
         options.encoding = "UTF-8"
-        options.release.set(21)
+        options.release.set(17)
     }
 }

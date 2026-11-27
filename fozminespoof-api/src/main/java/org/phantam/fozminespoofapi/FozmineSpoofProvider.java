@@ -16,7 +16,7 @@ package org.phantam.fozminespoofapi;
  */
 public final class FozmineSpoofProvider {
 
-    private static FozminespoofApi instance;
+    private static volatile FozminespoofApi instance;
 
     private FozmineSpoofProvider() {
         throw new UnsupportedOperationException("Utility class cannot be instantiated");

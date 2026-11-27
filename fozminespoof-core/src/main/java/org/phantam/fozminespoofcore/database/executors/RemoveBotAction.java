@@ -18,8 +18,14 @@ public class RemoveBotAction implements IBotAction<String, Boolean> {
 
     @Override
     public Boolean execute(String name) {
-        despawnAction.execute(name);
-        database.deleteFakePlayer(name);
+        if (name == null || name.isBlank()) {
+            return false;
+        }
+        String canonicalName = despawnAction.resolveCanonicalName(name);
+        if (despawnAction.isBotOnline(canonicalName)) {
+            despawnAction.execute(canonicalName, false);
+        }
+        database.deleteFakePlayer(canonicalName);
         return true;
     }
 }

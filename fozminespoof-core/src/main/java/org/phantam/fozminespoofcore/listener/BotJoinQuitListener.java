@@ -9,6 +9,11 @@ import org.bukkit.event.player.PlayerQuitEvent;
 import org.phantam.fozminespoofcore.FozmineSpoofCore;
 import org.phantam.fozminespoofcore.config.ChatConfig;
 
+/**
+ * Handles join/quit lifecycle hooks for fake players and real players.
+ * Runs at HIGHEST priority to reliably suppress vanilla/plugin join and quit broadcasts when configured,
+ * and identifies bots via the NMS bridge (which is populated before PlayerList.placeNewPlayer fires PlayerJoinEvent).
+ */
 public class BotJoinQuitListener implements Listener {
 
     private final FozmineSpoofCore plugin;
@@ -17,68 +22,99 @@ public class BotJoinQuitListener implements Listener {
         this.plugin = plugin;
     }
 
-    @EventHandler(priority = EventPriority.LOWEST)
+    @EventHandler(priority = EventPriority.HIGHEST)
     public void onPlayerJoin(PlayerJoinEvent event) {
         Player player = event.getPlayer();
+        if (player == null) return;
         String name = player.getName();
 
         if (isBot(player)) {
+            boolean skinUpdating = plugin.getBridge() != null
+                    && plugin.getBridge().isSkinUpdating(player.getUniqueId());
             boolean enable = plugin.getConfigManager().isJoinLeaveMessageEnable();
             String format = plugin.getConfigManager().getJoinLeaveFormat();
 
-            if (!enable || "custom".equalsIgnoreCase(format)) {
+            if (skinUpdating || !enable || "custom".equalsIgnoreCase(format)) {
                 event.setJoinMessage(null);
             }
 
-            // Gán Tính cách riêng khi Bot Join ở chế độ AI
-            if ("ai".equalsIgnoreCase(plugin.getConfigManager().getChatConfig().getMode())) {
+            if (skinUpdating) {
+                return;
+            }
+
+            ChatConfig chatConfig = plugin.getConfigManager().getChatConfig();
+            if (chatConfig != null && chatConfig.isEnabled() && "ai".equalsIgnoreCase(chatConfig.getMode())) {
                 if (plugin.getAiPersonalityManager() != null) {
                     plugin.getAiPersonalityManager().assignProfile(name);
                 }
             }
 
-            if (plugin.getJoinChatProcessor() != null && isChatNormalMode()) {
+            if (plugin.getJoinChatProcessor() != null && isChatNormalMode(chatConfig)) {
                 plugin.getJoinChatProcessor().handleBotSessionJoin(player);
             }
         } else {
-            boolean isBotName = plugin.getFakePlayerManager().getAllDatabaseBots().stream()
-                    .anyMatch(b -> b != null && b.getName() != null && b.getName().equalsIgnoreCase(name));
+            boolean isBotName = plugin.getFakePlayerManager() != null
+                    && plugin.getFakePlayerManager().getBotData(name) != null;
 
             if (isBotName && plugin.getConfigManager().isRankWeightEnabled() && plugin.getRankWeightManager() != null) {
-                plugin.getRankWeightManager().resetRank(name);
+                plugin.getRankWeightManager().resetRank(player.getUniqueId(), player);
             }
 
-            if (plugin.getJoinChatProcessor() != null && isChatNormalMode()) {
+            if (plugin.getJoinChatProcessor() != null && isChatNormalMode(plugin.getConfigManager().getChatConfig())) {
                 plugin.getJoinChatProcessor().handleRealPlayerJoin(player);
             }
         }
     }
 
-    @EventHandler(priority = EventPriority.LOWEST)
+    @EventHandler(priority = EventPriority.HIGHEST)
     public void onBotQuit(PlayerQuitEvent event) {
         Player player = event.getPlayer();
+        if (player == null) return;
+
         if (isBot(player)) {
+            boolean skinUpdating = plugin.getBridge() != null
+                    && plugin.getBridge().isSkinUpdating(player.getUniqueId());
             boolean enable = plugin.getConfigManager().isJoinLeaveMessageEnable();
             String format = plugin.getConfigManager().getJoinLeaveFormat();
 
-            if (!enable || "custom".equalsIgnoreCase(format)) {
+            if (skinUpdating || !enable || "custom".equalsIgnoreCase(format)) {
                 event.setQuitMessage(null);
+            }
+
+            if (skinUpdating) {
+                return;
             }
 
             if (plugin.getAiPersonalityManager() != null) {
                 plugin.getAiPersonalityManager().removeProfile(player.getName());
             }
 
-            plugin.getFakePlayerManager().handleExternalQuit(player.getName());
+            if (plugin.getJoinChatProcessor() != null) {
+                plugin.getJoinChatProcessor().handleBotQuit(player);
+            }
+
+            // Internal despawns unregister from FakePlayerManager before firing PlayerQuitEvent,
+            // so isBotOnline(name) is true here ONLY for genuine external quits while the plugin is enabled.
+            if (plugin.isEnabled()
+                    && plugin.getFakePlayerManager() != null
+                    && plugin.getFakePlayerManager().isBotOnline(player.getName())) {
+                plugin.getFakePlayerManager().handleExternalQuit(player.getName());
+            }
+        } else {
+            if (plugin.getJoinChatProcessor() != null) {
+                plugin.getJoinChatProcessor().pruneExpiredCooldowns();
+            }
         }
     }
 
     private boolean isBot(Player player) {
-        return player.hasMetadata("NPC") || plugin.getFakePlayerManager().isBotOnline(player.getName());
+        if (player == null) return false;
+        boolean bridgeKnown = plugin.getBridge() != null && plugin.getBridge().isFakePlayer(player.getUniqueId());
+        boolean managerKnown = plugin.getFakePlayerManager() != null && plugin.getFakePlayerManager().isBotOnline(player.getName());
+        return bridgeKnown || managerKnown;
     }
 
-    private boolean isChatNormalMode() {
-        ChatConfig chatConfig = plugin.getConfigManager().getChatConfig();
+    private boolean isChatNormalMode(ChatConfig chatConfig) {
         return chatConfig != null && chatConfig.isEnabled() && !"ai".equalsIgnoreCase(chatConfig.getMode());
     }
 }

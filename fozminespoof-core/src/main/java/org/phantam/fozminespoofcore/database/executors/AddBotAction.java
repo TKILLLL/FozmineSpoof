@@ -25,6 +25,9 @@ public class AddBotAction implements org.phantam.fozminespoofapi.action.IBotActi
 
     @Override
     public Void execute(Request request) {
+        if (request == null || request.name() == null || request.name().isBlank()) {
+            return null;
+        }
         DebugLogger.log(plugin.getLogger(), "AddBotAction: adding bot '%s'", request.name());
 
         String worldName = plugin.getConfigManager().getBotWorldName();

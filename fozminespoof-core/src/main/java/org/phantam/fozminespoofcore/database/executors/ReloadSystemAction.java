@@ -1,6 +1,5 @@
 package org.phantam.fozminespoofcore.database.executors;
 
-import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 import org.phantam.fozminespoofapi.database.IFakePlayerDatabase;
 import org.phantam.fozminespoofapi.model.FakePlayerData;
@@ -8,12 +7,11 @@ import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofcore.FozmineSpoofCore;
 import org.phantam.fozminespoofcore.manager.FakePlayerRegistry;
 
-import java.util.Optional;
 import java.util.logging.Level;
 
 /**
- * Reloads bot data from the database and updates the registry without respawning.
- * Features Auto-Healing for missing database entries.
+ * Re-synchronises online bot registry state with the RAM cache and schedules ordered
+ * auto-healing writes for any missing database entries without blocking the main thread.
  */
 public class ReloadSystemAction implements org.phantam.fozminespoofapi.action.IBotAction<Void, Void> {
 
@@ -33,41 +31,42 @@ public class ReloadSystemAction implements org.phantam.fozminespoofapi.action.IB
         DebugLogger.log(plugin.getLogger(), "ReloadSystemAction: starting system reload");
 
         int refreshed = 0;
-        for (String botName : registry.getOnlineNames()) {
-            if (botName == null) continue;
+        for (FakePlayerData onlineData : registry.getOnlineData()) {
+            if (onlineData == null || onlineData.getName() == null) continue;
+            String canonicalName = onlineData.getName();
 
-            FakePlayerData cachedData = plugin.getFakePlayerManager().getAllDatabaseBots().stream()
-                    .filter(b -> b != null && b.getName() != null && b.getName().equalsIgnoreCase(botName))
-                    .findFirst()
-                    .orElse(null);
-
-            if (cachedData == null) {
-                Optional<FakePlayerData> opt = database.loadFakePlayer(botName);
-                if (opt.isPresent()) {
-                    cachedData = opt.get();
-                }
-            }
+            FakePlayerData cachedData = (plugin.getFakePlayerManager() != null)
+                    ? plugin.getFakePlayerManager().getBotData(canonicalName)
+                    : null;
 
             if (cachedData == null) {
-                cachedData = registry.getData(botName);
-                if (cachedData != null) {
-                    final FakePlayerData dataToSave = cachedData.withActive(true);
+                // Auto-heal missing DB record via the database's FIFO write executor so any
+                // subsequent loadAllPlayers() barrier observes the healed record.
+                FakePlayerData dataToSave = onlineData.withActive(true);
+                database.saveFakePlayer(dataToSave);
+                cachedData = dataToSave;
+                if (plugin.getFakePlayerManager() != null) {
                     plugin.getFakePlayerManager().updateCache(dataToSave);
-                    Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> database.saveFakePlayer(dataToSave));
-                    DebugLogger.log(plugin.getLogger(), "ReloadSystemAction: auto-healed missing DB record for %s", botName);
+                }
+                DebugLogger.log(plugin.getLogger(), "ReloadSystemAction: auto-healed missing DB record for %s", canonicalName);
+            } else if (!cachedData.isActive()) {
+                cachedData = cachedData.withActive(true);
+                database.saveFakePlayer(cachedData);
+                if (plugin.getFakePlayerManager() != null) {
+                    plugin.getFakePlayerManager().updateCache(cachedData);
                 }
             }
 
-            if (cachedData != null) {
-                Player entity = registry.getEntity(botName);
-                if (entity != null) {
-                    registry.register(cachedData, entity);
+            Player entity = registry.getEntity(canonicalName);
+            if (entity != null) {
+                registry.register(cachedData, entity);
+                if (plugin.getFakePlayerManager() != null) {
                     plugin.getFakePlayerManager().updateCache(cachedData);
-                    refreshed++;
                 }
+                refreshed++;
             } else {
                 plugin.getLogger().log(Level.WARNING,
-                        "[ReloadSystemAction] Bot '" + botName + "' could not be resolved during reload");
+                        "[ReloadSystemAction] Bot '" + canonicalName + "' has no live entity during reload");
             }
         }
 

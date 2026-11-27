@@ -1,10 +1,10 @@
 plugins {
     java
-    id("io.papermc.paperweight.userdev") version "2.0.0-beta.21"
+    id("io.papermc.paperweight.userdev")
 }
 
 dependencies {
-    implementation(project(":fozminespoof-api"))
+    compileOnly(project(":fozminespoof-api"))
 
     paperweight.paperDevBundle("1.19.4-R0.1-SNAPSHOT")
 }

@@ -1,6 +1,7 @@
 package org.phantam.fozminespoofcore.world;
 
 import org.bukkit.Bukkit;
+import org.bukkit.Location;
 import org.bukkit.World;
 import org.bukkit.WorldCreator;
 import org.bukkit.generator.ChunkGenerator;
@@ -49,6 +50,7 @@ public final class VoidWorldFactory {
 
             WorldCreator creator = new WorldCreator(worldName);
             creator.generator(new VoidChunkGenerator());
+            creator.generateStructures(false);
             World createdWorld = Bukkit.createWorld(creator);
 
             if (createdWorld != null) {
@@ -79,6 +81,11 @@ public final class VoidWorldFactory {
         public ChunkData generateChunkData(World world, Random random, int chunkX, int chunkZ, BiomeGrid biome) {
             // This method always returns an empty chunk (air blocks only)
             return createChunkData(world);
+        }
+
+        @Override
+        public Location getFixedSpawnLocation(World world, Random random) {
+            return new Location(world, 0.0, 64.0, 0.0);
         }
     }
 }

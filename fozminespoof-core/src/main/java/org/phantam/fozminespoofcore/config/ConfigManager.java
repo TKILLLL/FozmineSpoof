@@ -20,19 +20,20 @@ import java.util.logging.Level;
 public class ConfigManager {
 
     private static final String DEBUG = "debug";
-    private static final String PARSE_PAPI = "parse-papi";
     private static final String BOT_WORLD = "Plugin-settings.botworld";
     private static final String JOIN_LEAVE_ENABLE = "Fakeplayer-setting.join-leave-message-enable";
     private static final String JOIN_MESSAGE = "Fakeplayer-setting.join-message";
     private static final String LEAVE_MESSAGE = "Fakeplayer-setting.leave-message";
 
     private static final String FAKE_PLUGIN_SECTION = "Plugin-settings.fake-plugin-infomation";
+    private static final String FAKE_PLUGIN_SECTION_ALT = "Plugin-settings.fake-plugin-information";
 
     private static final String HIDE_IN_TAB = "Fakeplayer-setting.hide-in-tab";
     private static final String JOIN_ACTIONS_FAKE_ENABLED = "Fakeplayer-setting.join-actions.fakeplayer.enable";
     private static final String JOIN_ACTIONS_FAKE_COMMANDS = "Fakeplayer-setting.join-actions.fakeplayer.commands";
     private static final String JOIN_ACTIONS_CONSOLE_ENABLED = "Fakeplayer-setting.join-actions.console.enable";
     private static final String JOIN_ACTIONS_CONSOLE_COMMANDS = "Fakeplayer-setting.join-actions.console.commands";
+    private static final String JOIN_QUIT_INTERVAL = "Fakeplayer-setting.join-quit-interval";
     private static final String LIFETIME_INTERVAL = "Fakeplayer-setting.lifetime-interval";
     private static final String BASE_AMOUNT = "Fakeplayer-setting.base-amount";
     private static final String PERCENT_RATE = "Fakeplayer-setting.percent-rate";
@@ -44,54 +45,56 @@ public class ConfigManager {
 
     private static final String PROXY_ENABLE = "Database.bridging-setting.enable-proxy";
     private static final String BUNGEE_NAME = "Database.bridging-setting.bungee_name";
+    private static final String PROXY_UPDATE_INTERVAL = "Database.bridging-setting.update-interval";
     private static final String DB_ENABLE = "Database.enable";
     private static final String DB_NAME = "Database.name";
 
     private final JavaPlugin plugin;
     private final MessageManager messageManager;
-    private final Map<String, Integer> rankWeights = new LinkedHashMap<>();
+    private volatile Map<String, Integer> rankWeights = Map.of("default", 50);
 
-    private List<String> targetPlaceholders;
-    private String botWorldName;
-    private boolean joinLeaveMessageEnable;
-    private String joinMessage;
-    private String leaveMessage;
+    private volatile String botWorldName = "botworld";
+    private volatile boolean joinLeaveMessageEnable = true;
+    private volatile String joinMessage = "%fakeplayer_name% join the game";
+    private volatile String leaveMessage = "%fakeplayer_name% left the game";
 
-    private boolean fakePluginEnable;
-    private String fakePluginName;
-    private String fakePluginVersion;
-    private List<String> fakePluginAuthors;
-    private String fakePluginDescription;
-    private String fakePluginCommand;
+    private volatile boolean fakePluginEnable;
+    private volatile String fakePluginName = "FozmineSpawner";
+    private volatile String fakePluginVersion = "1.0.0";
+    private volatile List<String> fakePluginAuthors = List.of("phantam");
+    private volatile String fakePluginDescription = "";
+    private volatile String fakePluginCommand = "abc";
 
-    private boolean hideInTab;
-    private boolean debug;
-    private boolean rankWeightEnabled;
-    private boolean fakePlayerJoinCommandsEnabled;
-    private List<String> fakePlayerJoinCommands;
-    private boolean consoleJoinCommandsEnabled;
-    private List<String> consoleJoinCommands;
-    private String joinLeaveFormat;
+    private volatile boolean hideInTab;
+    private volatile boolean debug;
+    private volatile boolean rankWeightEnabled;
+    private volatile boolean fakePlayerJoinCommandsEnabled;
+    private volatile List<String> fakePlayerJoinCommands = List.of();
+    private volatile boolean consoleJoinCommandsEnabled;
+    private volatile List<String> consoleJoinCommands = List.of();
+    private volatile String joinLeaveFormat = "normal";
 
-    private String lifetimeInterval;
-    private int baseAmount;
-    private int percentRate;
+    private volatile String joinQuitInterval = "1-5";
+    private volatile String lifetimeInterval = "1800-3600";
+    private volatile int baseAmount = 10;
+    private volatile int percentRate = 10;
 
-    private boolean fluctuationEnabled;
-    private String fluctuationTimezone;
-    private List<String> fluctuationActiveHours;
-    private int fluctuationBaseAmount;
-    private int fluctuationPercentRate;
+    private volatile boolean fluctuationEnabled;
+    private volatile String fluctuationTimezone = "Asia/Ho_Chi_Minh";
+    private volatile List<String> fluctuationActiveHours = List.of();
+    private volatile int fluctuationBaseAmount = 10;
+    private volatile int fluctuationPercentRate = 50;
 
-    private ChatConfig chatConfig;
-    private String chatFormat;
-    private boolean messageFormatEnable;
-    private String messageChatFormat;
+    private volatile ChatConfig chatConfig;
+    private volatile String chatFormat = "<%fakeplayer_name%> %fakeplayer_message%";
+    private volatile boolean messageFormatEnable;
+    private volatile String messageChatFormat = "&7[&a%fakeplayer_name%&7]&f: %fakeplayer_message%";
 
-    private boolean proxyEnable;
-    private String bungeeName;
-    private boolean databaseEnabled;
-    private String rawDatabaseName;
+    private volatile boolean proxyEnable;
+    private volatile String bungeeName = "fozminespoof";
+    private volatile String proxyUpdateInterval = "2-3";
+    private volatile boolean databaseEnabled;
+    private volatile String rawDatabaseName = "fozminespoof";
 
     public ConfigManager(JavaPlugin plugin) {
         this.plugin = plugin;
@@ -112,20 +115,22 @@ public class ConfigManager {
                 DebugLogger.log(plugin.getLogger(), "ConfigManager: reloading configuration...");
             }
 
-            targetPlaceholders = config.getStringList(PARSE_PAPI);
             botWorldName = config.getString(BOT_WORLD, "botworld");
             joinLeaveMessageEnable = config.getBoolean(JOIN_LEAVE_ENABLE, true);
             joinMessage = config.getString(JOIN_MESSAGE, "%fakeplayer_name% join the game");
             leaveMessage = config.getString(LEAVE_MESSAGE, "%fakeplayer_name% left the game");
             hideInTab = config.getBoolean(HIDE_IN_TAB, false);
-            joinLeaveFormat = config.getString(JOIN_LEAVE_FORMAT, "custom");
+            joinLeaveFormat = config.getString(JOIN_LEAVE_FORMAT, "normal");
 
             ConfigurationSection fakeSection = config.getConfigurationSection(FAKE_PLUGIN_SECTION);
+            if (fakeSection == null) {
+                fakeSection = config.getConfigurationSection(FAKE_PLUGIN_SECTION_ALT);
+            }
             if (fakeSection != null) {
                 fakePluginEnable = fakeSection.getBoolean("enable", true);
                 fakePluginName = fakeSection.getString("name", "FozmineSpawner");
                 fakePluginVersion = fakeSection.getString("version", "1.0.0");
-                fakePluginAuthors = fakeSection.getStringList("authors");
+                fakePluginAuthors = List.copyOf(fakeSection.getStringList("authors"));
                 fakePluginDescription = fakeSection.getString("description", "");
                 fakePluginCommand = fakeSection.getString("command", "abc");
             } else {
@@ -138,7 +143,7 @@ public class ConfigManager {
             }
 
             rankWeightEnabled = config.getBoolean("Fakeplayer-setting.rank-weight.enable", false);
-            rankWeights.clear();
+            Map<String, Integer> newRankWeights = new LinkedHashMap<>();
             if (config.isConfigurationSection("Fakeplayer-setting.rank-weight")) {
                 ConfigurationSection section = config.getConfigurationSection("Fakeplayer-setting.rank-weight");
                 if (section != null) {
@@ -146,30 +151,32 @@ public class ConfigManager {
                         if (!key.equalsIgnoreCase("enable")) {
                             int weight = section.getInt(key, 0);
                             if (weight > 0) {
-                                rankWeights.put(key, weight);
+                                newRankWeights.put(key, weight);
                             }
                         }
                     }
                 }
             }
-            if (!rankWeights.containsKey("default")) {
-                rankWeights.put("default", 50);
+            if (!newRankWeights.containsKey("default")) {
+                newRankWeights.put("default", 50);
             }
+            rankWeights = Collections.unmodifiableMap(newRankWeights);
 
             fakePlayerJoinCommandsEnabled = config.getBoolean(JOIN_ACTIONS_FAKE_ENABLED, false);
-            fakePlayerJoinCommands = config.getStringList(JOIN_ACTIONS_FAKE_COMMANDS);
+            fakePlayerJoinCommands = List.copyOf(config.getStringList(JOIN_ACTIONS_FAKE_COMMANDS));
             consoleJoinCommandsEnabled = config.getBoolean(JOIN_ACTIONS_CONSOLE_ENABLED, false);
-            consoleJoinCommands = config.getStringList(JOIN_ACTIONS_CONSOLE_COMMANDS);
+            consoleJoinCommands = List.copyOf(config.getStringList(JOIN_ACTIONS_CONSOLE_COMMANDS));
 
+            joinQuitInterval = config.getString(JOIN_QUIT_INTERVAL, "1-5");
             lifetimeInterval = config.getString(LIFETIME_INTERVAL, "1800-3600");
-            baseAmount = config.getInt(BASE_AMOUNT, 10);
-            percentRate = config.getInt(PERCENT_RATE, 10);
+            baseAmount = Math.max(0, config.getInt(BASE_AMOUNT, 10));
+            percentRate = Math.max(0, config.getInt(PERCENT_RATE, 10));
 
             fluctuationEnabled = config.getBoolean("fluctuations.enable", false);
             fluctuationTimezone = config.getString("fluctuations.timezone", "Asia/Ho_Chi_Minh");
-            fluctuationActiveHours = config.getStringList("fluctuations.active-hours");
-            fluctuationBaseAmount = config.getInt("fluctuations.base-amount", 10);
-            fluctuationPercentRate = config.getInt("fluctuations.percent-rate", 50);
+            fluctuationActiveHours = List.copyOf(config.getStringList("fluctuations.active-hours"));
+            fluctuationBaseAmount = Math.max(0, config.getInt("fluctuations.base-amount", 10));
+            fluctuationPercentRate = Math.max(0, config.getInt("fluctuations.percent-rate", 50));
 
             messageFormatEnable = config.getBoolean(MSG_FORMAT_ENABLE, false);
             messageChatFormat = config.getString(MSG_CHAT_FORMAT, "&7[&a%fakeplayer_name%&7]&f: %fakeplayer_message%");
@@ -178,7 +185,8 @@ public class ConfigManager {
 
             proxyEnable = config.getBoolean(PROXY_ENABLE, false);
             bungeeName = config.getString(BUNGEE_NAME, "fozminespoof");
-            databaseEnabled = config.getBoolean(DB_ENABLE, true);
+            proxyUpdateInterval = config.getString(PROXY_UPDATE_INTERVAL, "2-3");
+            databaseEnabled = config.getBoolean(DB_ENABLE, false);
             rawDatabaseName = config.getString(DB_NAME, "fozminespoof");
 
             if (debug) {
@@ -195,16 +203,18 @@ public class ConfigManager {
     }
 
     public boolean isInFluctuationActiveHours() {
-        if (!fluctuationEnabled || fluctuationActiveHours == null || fluctuationActiveHours.isEmpty()) {
+        List<String> hours = this.fluctuationActiveHours;
+        if (!fluctuationEnabled || hours == null || hours.isEmpty()) {
             return false;
         }
-        try {
-            ZoneId zoneId = parseZoneId(fluctuationTimezone);
-            LocalTime now = LocalTime.now(zoneId);
+        ZoneId zoneId = parseZoneId(fluctuationTimezone);
+        LocalTime now = LocalTime.now(zoneId);
 
-            for (String rangeStr : fluctuationActiveHours) {
-                if (rangeStr == null || !rangeStr.contains("-")) continue;
+        for (String rangeStr : hours) {
+            if (rangeStr == null || !rangeStr.contains("-")) continue;
+            try {
                 String[] parts = rangeStr.split("-");
+                if (parts.length != 2) continue;
                 LocalTime start = LocalTime.parse(parts[0].trim());
                 LocalTime end = LocalTime.parse(parts[1].trim());
 
@@ -217,10 +227,10 @@ public class ConfigManager {
                         return true;
                     }
                 }
-            }
-        } catch (Exception e) {
-            if (debug) {
-                DebugLogger.log(plugin.getLogger(), "ConfigManager: error checking fluctuation hours: %s", e.getMessage());
+            } catch (Exception e) {
+                if (debug) {
+                    DebugLogger.log(plugin.getLogger(), "ConfigManager: error checking fluctuation hour '%s': %s", rangeStr, e.getMessage());
+                }
             }
         }
         return false;
@@ -229,6 +239,9 @@ public class ConfigManager {
     private ZoneId parseZoneId(String zoneStr) {
         if (zoneStr == null || zoneStr.isBlank()) return ZoneId.of("Asia/Ho_Chi_Minh");
         String normalized = zoneStr.trim();
+        if (normalized.equalsIgnoreCase("System")) {
+            return ZoneId.systemDefault();
+        }
         if (normalized.equalsIgnoreCase("Vietnam") || normalized.equalsIgnoreCase("VN")) {
             return ZoneId.of("Asia/Ho_Chi_Minh");
         }
@@ -241,6 +254,10 @@ public class ConfigManager {
                 return ZoneId.systemDefault();
             }
         }
+    }
+
+    public ZoneId getConfiguredZoneId() {
+        return parseZoneId(fluctuationTimezone);
     }
 
     public int getEffectiveBaseAmount() {
@@ -258,8 +275,7 @@ public class ConfigManager {
     }
 
     public long getJoinQuitIntervalTicks() {
-        String raw = plugin.getConfig().getString("Fakeplayer-setting.join-quit-interval", "1-5");
-        return Range.parse(raw, 1.0, 5.0).getRandomTicks();
+        return Range.parse(joinQuitInterval, 1.0, 5.0).getRandomTicks();
     }
 
     public long getLifetimeIntervalMillis() {
@@ -270,9 +286,8 @@ public class ConfigManager {
      * Returns the proxy synchronization update interval in seconds.
      */
     public int getProxyUpdateInterval() {
-        String value = plugin.getConfig().getString("Database.bridging-setting.update-interval", "2-3");
-        Range range = Range.parse(value, 2.0, 3.0);
-        return (int) Math.max(1.0, range.getMin());
+        Range range = Range.parse(proxyUpdateInterval, 2.0, 3.0);
+        return Math.max(1, range.getRandomIntInclusive());
     }
 
     public boolean isDebug() { return debug; }

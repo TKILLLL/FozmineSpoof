@@ -106,4 +106,11 @@ public interface IFakePlayerDatabase {
      * @param players the collection of fake player data to save
      */
     void saveFakePlayers(Collection<FakePlayerData> players);
+
+    /**
+     * Resets the active flag of all persisted fake player records to {@code false}.
+     * Called during startup before loading the initial cache to clear crash-orphaned states.
+     */
+    default void resetAllActiveFlags() {
+    }
 }

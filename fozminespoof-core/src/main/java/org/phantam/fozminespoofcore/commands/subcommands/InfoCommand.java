@@ -8,7 +8,8 @@ import org.phantam.fozminespoofcore.config.MessageManager;
 
 import java.util.Collections;
 import java.util.List;
-import java.util.Optional;
+import java.util.Locale;
+import java.util.Objects;
 import java.util.stream.Collectors;
 
 public class InfoCommand implements SubCommand {
@@ -51,38 +52,63 @@ public class InfoCommand implements SubCommand {
         String name = args[1];
         DebugLogger.log(plugin.getLogger(), "InfoCommand: querying bot %s by %s", name, sender.getName());
 
-        Optional<FakePlayerData> dataOpt = plugin.getFakePlayerManager().getAllDatabaseBots().stream()
-                .filter(bot -> bot.getName().equalsIgnoreCase(name))
-                .findFirst();
-
-        if (dataOpt.isEmpty()) {
-            sender.sendMessage(messages.getOnlyMessage("system.prefix") + "§cNo fake player found with name: " + name);
+        FakePlayerData data = plugin.getFakePlayerManager().getBotData(name);
+        if (data == null) {
+            sender.sendMessage(messages.getMessage("bot.not-found").replace("%fakeplayer_name%", name));
             DebugLogger.log(plugin.getLogger(), "InfoCommand: bot %s not found", name);
             return;
         }
 
-        FakePlayerData data = dataOpt.get();
         boolean online = plugin.getFakePlayerManager().isBotOnline(data.getName());
-        String status = online ? "§aONLINE" : "§cOFFLINE";
+        String statusKey = online ? "bot.status-online" : "bot.status-offline";
+        String status = messages.getOnlyMessage(statusKey);
+        if (status.startsWith("§cMissing")) {
+            status = online ? "§aONLINE" : "§cOFFLINE";
+        }
 
-        DebugLogger.log(plugin.getLogger(), "InfoCommand: displaying info for %s (online=%s)", name, online);
+        DebugLogger.log(plugin.getLogger(), "InfoCommand: displaying info for %s (online=%s)", data.getName(), online);
 
-        sender.sendMessage("§6=== FAKE PLAYER INFORMATION ===");
-        sender.sendMessage("§e• Name: §b" + data.getName());
-        sender.sendMessage("§e• UUID: §7" + data.getUuid());
-        sender.sendMessage("§e• Status: " + status);
-        sender.sendMessage("§e• World: §7" + data.getWorldName());
-        sender.sendMessage("§e• Location: §7" + String.format("%.2f, %.2f, %.2f", data.getX(), data.getY(), data.getZ()));
-        sender.sendMessage("§e• Rotation: §7Yaw=" + String.format("%.1f", data.getYaw()) + " Pitch=" + String.format("%.1f", data.getPitch()));
+        List<String> lines = messages.getMessageList("bot.info-format");
+        if (lines.size() == 1 && lines.get(0).startsWith("§cMissing")) {
+            sender.sendMessage("§6=== FAKE PLAYER INFORMATION ===");
+            sender.sendMessage("§e• Name: §b" + data.getName());
+            sender.sendMessage("§e• UUID: §7" + data.getUuid());
+            sender.sendMessage("§e• Status: " + status);
+            sender.sendMessage("§e• World: §7" + data.getWorldName());
+            sender.sendMessage("§e• Location: §7" + String.format(Locale.ROOT, "%.2f, %.2f, %.2f", data.getX(), data.getY(), data.getZ()));
+            sender.sendMessage("§e• Rotation: §7Yaw=" + String.format(Locale.ROOT, "%.1f", data.getYaw())
+                    + " Pitch=" + String.format(Locale.ROOT, "%.1f", data.getPitch()));
+            return;
+        }
+
+        String xStr = String.format(Locale.ROOT, "%.2f", data.getX());
+        String yStr = String.format(Locale.ROOT, "%.2f", data.getY());
+        String zStr = String.format(Locale.ROOT, "%.2f", data.getZ());
+        String yawStr = String.format(Locale.ROOT, "%.1f", data.getYaw());
+        String pitchStr = String.format(Locale.ROOT, "%.1f", data.getPitch());
+
+        for (String line : lines) {
+            sender.sendMessage(line
+                    .replace("%fakeplayer_name%", data.getName())
+                    .replace("%status_formatted%", status)
+                    .replace("%uuid%", String.valueOf(data.getUuid()))
+                    .replace("%world%", String.valueOf(data.getWorldName()))
+                    .replace("%x%", xStr)
+                    .replace("%y%", yStr)
+                    .replace("%z%", zStr)
+                    .replace("%yaw%", yawStr)
+                    .replace("%pitch%", pitchStr));
+        }
     }
 
     @Override
     public List<String> tabComplete(CommandSender sender, String[] args) {
         if (args.length == 2) {
-            String input = args[1].toLowerCase();
+            String input = args[1].toLowerCase(Locale.ROOT);
             return plugin.getFakePlayerManager().getAllDatabaseBots().stream()
                     .map(FakePlayerData::getName)
-                    .filter(name -> name.toLowerCase().startsWith(input))
+                    .filter(Objects::nonNull)
+                    .filter(name -> name.toLowerCase(Locale.ROOT).startsWith(input))
                     .collect(Collectors.toList());
         }
         return Collections.emptyList();

@@ -19,7 +19,10 @@ public class DeletePlayerQuery implements Query<Void> {
 
     @Override
     public Void execute(Connection connection) throws SQLException {
-        String sql = "DELETE FROM " + tableName + " WHERE name = ?;";
+        if (name == null || name.isBlank()) {
+            return null;
+        }
+        String sql = "DELETE FROM `" + tableName + "` WHERE LOWER(name) = LOWER(?);";
         try (PreparedStatement ps = connection.prepareStatement(sql)) {
             ps.setString(1, name);
             ps.executeUpdate();

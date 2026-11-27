@@ -10,7 +10,7 @@ import java.util.regex.Pattern;
 public final class StringUtils {
 
     private static final Pattern DIACRITICS_PATTERN = Pattern.compile("\\p{InCombiningDiacriticalMarks}+");
-    private static final Pattern PUNCTUATION_PATTERN = Pattern.compile("[^\\w\\s]");
+    private static final Pattern PUNCTUATION_PATTERN = Pattern.compile("[^\\p{L}\\p{N}\\s]");
     private static final Pattern WHITESPACE_PATTERN = Pattern.compile("\\s+");
 
     private StringUtils() {
@@ -41,7 +41,7 @@ public final class StringUtils {
         if (raw == null || raw.isBlank()) return "";
         String lower = raw.toLowerCase(Locale.ROOT);
         String unaccented = stripDiacritics(lower);
-        String noPunct = PUNCTUATION_PATTERN.matcher(unaccented).replaceAll("");
+        String noPunct = PUNCTUATION_PATTERN.matcher(unaccented).replaceAll(" ");
         return WHITESPACE_PATTERN.matcher(noPunct).replaceAll(" ").trim();
     }
 

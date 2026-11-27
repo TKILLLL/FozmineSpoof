@@ -1,18 +1,11 @@
-Here is a professional, commercial-grade **`README.md`** file written in English, tailored for your **FozmineSpoof**
-project.
-
----
-
 # 🤖 FozmineSpoof Core
 
-![Minecraft Version](https://img.shields.io/badge/Minecraft-1.19.4%20to%201.21.11-brightgreen?style=for-the-badge&logo=minecraft)
-![Java Version](https://img.shields.io/badge/Java-17%20%7C%2021-orange?style=for-the-badge&logo=java)
+![Minecraft Version](https://img.shields.io/badge/Minecraft-1.19.4%20to%2026.2-brightgreen?style=for-the-badge&logo=minecraft)
+![Java Version](https://img.shields.io/badge/Java-17%20%7C%2021%20%7C%2025-orange?style=for-the-badge&logo=java)
 ![Platform](https://img.shields.io/badge/Platform-Paper%20%7C%20Spigot%20%7C%20BungeeCord%20%7C%20Velocity-blue?style=for-the-badge)
 ![AI Powered](https://img.shields.io/badge/AI-GPT--4o%20%7C%20Gemini%20%7C%20Local%20LLM-purple?style=for-the-badge&logo=openai)
 
-**FozmineSpoof** is a commercial-grade, ultra-realistic FakePlayer (NPC / Bot Spoof) management solution for Minecraft
-Paper and Spigot servers. Engineered with custom version-isolated NMS Bridges, a zero-TPS-impact architecture, and a
-cutting-edge **Multilingual AI Chat Engine**, FozmineSpoof makes fake players indistinguishable from real human players.
+**FozmineSpoof** is a commercial-grade, ultra-realistic FakePlayer (NPC / Bot Spoof) management solution for Minecraft Paper and Spigot servers. Engineered with custom version-isolated NMS Bridges, a zero-TPS-impact architecture, and a cutting-edge **Multilingual AI Chat Engine**, FozmineSpoof makes fake players indistinguishable from real human players.
 
 ---
 
@@ -20,43 +13,30 @@ cutting-edge **Multilingual AI Chat Engine**, FozmineSpoof makes fake players in
 
 ### 🧠 Next-Gen Multilingual AI Chat Engine
 
-* **LLM Integration:** Direct asynchronous support for **OpenAI (GPT-4o-mini)**, **Google Gemini 1.5**, and **Custom
-  Local Models** (Ollama, LM Studio).
-* **200+ Minecraft Personalities:** Bots are assigned distinct player archetypes (e.g., *y11 strip miner*, *aesthetic
-  base designer*, *pvp tryhard*, *ancient debris seeker*).
-* **200+ Gamer Typing Styles:** Simulates human typing habits (all-caps, missing punctuation, slang, emojis, typos with
-  `*corrections`, net-speak).
-* **Auto Language Detection:** Detects the player's language (English, Vietnamese, Spanish, German, Chinese, etc.) and
-  responds in authentic local gamer slang.
-* **Anti-Jailbreak & Security:** Multi-layered input/output filters, prompt injection shielding, character length
-  limits, and rate-limiting.
-* **Interactive AI Help (`@FozmineBot`):** Dedicated assistant bot that answers vanilla Minecraft questions and custom
-  server commands.
+* **LLM Integration:** Direct asynchronous support for **OpenAI (GPT-4o-mini)**, **Google Gemini 1.5**, and **Custom Local Models** (Ollama, LM Studio).
+* **200+ Minecraft Personalities:** Bots are assigned distinct player archetypes (e.g., *y11 strip miner*, *aesthetic base designer*, *pvp tryhard*, *ancient debris seeker*).
+* **200+ Gamer Typing Styles:** Simulates human typing habits (all-caps, missing punctuation, slang, emojis, typos with `*corrections`, net-speak).
+* **Auto Language Detection:** Detects the player's language (English, Vietnamese, Spanish, German, Chinese, etc.) and responds in authentic local gamer slang.
+* **Anti-Jailbreak & Security:** Multi-layered input/output filters, prompt injection shielding, character length limits, and rate-limiting.
+* **Interactive AI Help (`@FozmineBot`):** Dedicated assistant bot that answers vanilla Minecraft questions and custom server commands.
 
 ### ⚡ Ultra-Low TPS Impact Architecture
 
-* **Custom NMS Entities:** Overrides heavy `ServerPlayer` tick loops (bypassing pathfinding, potion ticks, and hunger
-  processing).
-* **Isolated Void World (`botworld`):** Entities are maintained in an isolated void environment to keep server
-  performance at 20.0 TPS even with hundreds of active bots.
-* **Multi-Version Bridge Adapter:** Dynamic reflection-based loading for Paper/Spigot versions **1.19.4, 1.20.1, 1.20.2,
-  1.20.4, 1.20.6, 1.21.1, 1.21.4, and 1.21.11+**.
+* **Custom NMS Entities:** Overrides heavy `ServerPlayer` tick loops (bypassing pathfinding, potion ticks, and hunger processing).
+* **Isolated Void World (`botworld`):** Entities are maintained in an isolated void environment to keep server performance at 20.0 TPS even with hundreds of active bots.
+* **Multi-Version Bridge Adapter:** Dynamic reflection-based loading for Paper/Spigot versions **1.19.4, 1.20.1, 1.20.2, 1.20.4, 1.20.6, 1.21.1, 1.21.4, 1.21.11, 26.1.1, and 26.2**.
 
 ### 📊 Dynamic Scaling & Network Bridging
 
-* **Peak Hours / Fluctuations:** Automatically scales bot population based on time zones, peak hours, and real player
-  count ratios.
-* **High-Performance Database Engine:** Built-in **SQLite with WAL Mode** for zero disk-I/O locks, plus **MySQL HikariCP
-  connection pooling**.
+* **Peak Hours / Fluctuations:** Automatically scales bot population based on time zones, peak hours, and real player count ratios.
+* **High-Performance Database Engine:** Built-in **SQLite with WAL Mode** for zero disk-I/O locks, plus **MySQL HikariCP connection pooling**.
 * **Proxy Bridging:** Synchronizes active/inactive counts across BungeeCord, Waterfall, or Velocity networks.
 
 ### 🎭 Realism & Brand Masking
 
 * **TabList Customization:** Configurable TabList visibility and dynamic display names.
-* **Rank Weight Distribution:** Automatically assigns groups/ranks via **LuckPerms**, **GroupManager**, **Vault**, **PEX
-  **, or **UltraPermissions**.
-* **Brand Interceptor:** Intercepts `/plugins` and `/pl` commands to mask system plugins under custom aliases (e.g.,
-  `FozmineSpawner`).
+* **Rank Weight Distribution:** Automatically assigns groups/ranks via **LuckPerms**, **GroupManager**, **Vault**, **PEX**, or **UltraPermissions**.
+* **Brand Interceptor:** Intercepts `/plugins` and `/pl` commands to mask system plugins under custom aliases (e.g., `FozmineSpawner`).
 
 ---
 
@@ -64,22 +44,21 @@ cutting-edge **Multilingual AI Chat Engine**, FozmineSpoof makes fake players in
 
 | Component                 | Minimum Requirement                                                              |
 |:--------------------------|:---------------------------------------------------------------------------------|
-| **Java Version**          | Java 17 or higher (Java 21 recommended for 1.20.6+)                              |
+| **Java Version**          | Java 17, 21, or 25 (Java 25 required for 26.1.1+ paperweight toolchains)         |
 | **Server Software**       | Paper, Purpur, Spigot, or Folia                                                  |
-| **Supported MC Versions** | `1.19.4`, `1.20.1`, `1.20.2`, `1.20.4`, `1.20.6`, `1.21.1`, `1.21.4`, `1.21.11+` |
+| **Supported MC Versions** | `1.19.4`, `1.20.1`, `1.20.2`, `1.20.4`, `1.20.6`, `1.21.1`, `1.21.4`, `1.21.11`, `26.1.1`, `26.2` |
 | **Database (Optional)**   | SQLite (Built-in) or MySQL 5.7+ / MariaDB 10.3+                                  |
 
 ---
 
 ## 🚀 Quick Start & Installation
 
-1. Download the latest `fozminespoof-core.jar` from the release build.
-2. Drop `fozminespoof-core.jar` into your server's `plugins/` folder.
+1. Download the latest `fozminespoof-core-1.9.2.jar` from the release build.
+2. Drop `fozminespoof-core-1.9.2.jar` into your server's `plugins/` folder.
 3. Start the server to generate the configuration files inside `plugins/fozminespoof-core/`.
-4. Open `chats/ai-chat-bot.yml`:
-    * Set `enabled: true`.
-    * Choose your provider (`GPT`, `GEMINI`, or `CUSTOM`).
-    * Enter your API Key in `api-key`.
+4. Configure AI chat (optional):
+    * In `config.yml`, set `chat-system.enable: true` and `chat-system.mode: "ai"`.
+    * In `chats/ai-chat-bot.yml`, select your provider (`GPT`, `GEMINI`, or `CUSTOM`) and enter your API Key in `api-key`.
 5. Execute `/spoof reload` in-game or via console.
 
 ---
@@ -137,17 +116,18 @@ dependencies {
 ### Hooking into FozminespoofApi
 
 ```java
-import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.entity.Player;
+import org.phantam.fozminespoofapi.FozmineSpoofProvider;
 import org.phantam.fozminespoofapi.FozminespoofApi;
+import java.util.UUID;
 
 public class MyPluginHook {
 
     public void spawnBotExample(String botName, UUID uuid, Location location) {
-        FozminespoofApi api = (FozminespoofApi) Bukkit.getPluginManager().getPlugin("fozminespoof-core");
+        if (FozmineSpoofProvider.isRegistered()) {
+            FozminespoofApi api = FozmineSpoofProvider.get();
 
-        if (api != null) {
             // Spawn fake player entity
             Player fakePlayer = api.spawnPlayer(botName, uuid, location, false);
 
@@ -164,6 +144,14 @@ public class MyPluginHook {
 
 This project uses Gradle Multi-Module with `paperweight`.
 
+### Build Toolchains
+The project targets multiple Minecraft releases:
+* **JDK 17**: Core and legacy bridges (`v1_19_4` through `v1_20_4`)
+* **JDK 21**: Modern bridges (`v1_20_6` through `v1_21_11`)
+* **JDK 25**: Next-gen bridges (`v26_1_1` and `v26_2`)
+
+Gradle toolchain auto-detection will manage these JDKs automatically if installed.
+
 ```bash
 # Clone the repository
 git clone https://github.com/TKILLLL/FozmineSpoof.git
@@ -174,7 +162,7 @@ cd FozmineSpoof
 ```
 
 The compiled output jar will be located at:
-`fozminespoof-core/build/libs/fozminespoof-core.jar`
+`fozminespoof-core/build/libs/fozminespoof-core-1.9.2.jar`
 
 ---
 

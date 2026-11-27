@@ -19,27 +19,54 @@ public final class JoinActionExecutor {
                                List<String> consoleCommands,
                                boolean consoleEnabled,
                                Logger logger) {
+        if (player == null) {
+            return;
+        }
+
+        String playerName = player.getName();
+
         if (fakeEnabled && fakePlayerCommands != null && !fakePlayerCommands.isEmpty()) {
             for (String cmd : fakePlayerCommands) {
+                String normalized = normalizeCommand(cmd, playerName);
+                if (normalized == null) continue;
                 try {
-                    Bukkit.dispatchCommand(player, cmd);
-                    DebugLogger.logFine(logger, "JoinActionExecutor: executed fake command: " + cmd);
+                    Bukkit.dispatchCommand(player, normalized);
+                    DebugLogger.logFine(logger, "JoinActionExecutor: executed fake command: " + normalized);
                 } catch (Exception e) {
-                    logger.warning("JoinActionExecutor: failed to execute fake command '" + cmd + "': " + e.getMessage());
+                    if (logger != null) {
+                        logger.warning("JoinActionExecutor: failed to execute fake command '" + normalized + "': " + e.getMessage());
+                    }
                 }
             }
         }
 
         if (consoleEnabled && consoleCommands != null && !consoleCommands.isEmpty()) {
             for (String cmd : consoleCommands) {
+                String normalized = normalizeCommand(cmd, playerName);
+                if (normalized == null) continue;
                 try {
-                    String processed = cmd.replace("%fakeplayer_name%", player.getName());
-                    Bukkit.dispatchCommand(Bukkit.getConsoleSender(), processed);
-                    DebugLogger.logFine(logger, "JoinActionExecutor: executed console command: " + processed);
+                    Bukkit.dispatchCommand(Bukkit.getConsoleSender(), normalized);
+                    DebugLogger.logFine(logger, "JoinActionExecutor: executed console command: " + normalized);
                 } catch (Exception e) {
-                    logger.warning("JoinActionExecutor: failed to execute console command '" + cmd + "': " + e.getMessage());
+                    if (logger != null) {
+                        logger.warning("JoinActionExecutor: failed to execute console command '" + normalized + "': " + e.getMessage());
+                    }
                 }
             }
         }
+    }
+
+    private static String normalizeCommand(String raw, String playerName) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        while (trimmed.startsWith("/")) {
+            trimmed = trimmed.substring(1).trim();
+        }
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        return trimmed.replace("%fakeplayer_name%", playerName);
     }
 }

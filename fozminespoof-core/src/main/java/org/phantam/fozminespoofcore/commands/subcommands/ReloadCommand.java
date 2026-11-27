@@ -1,12 +1,9 @@
 package org.phantam.fozminespoofcore.commands.subcommands;
 
 import org.bukkit.command.CommandSender;
-import org.bukkit.entity.Player;
-import org.phantam.fozminespoofapi.model.FakePlayerData;
 import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofcore.FozmineSpoofCore;
 import org.phantam.fozminespoofcore.config.ConfigManager;
-import org.phantam.fozminespoofcore.utils.ColorUtils;
 import org.phantam.fozminespoofcore.world.VoidWorldFactory;
 
 import java.util.Collections;
@@ -45,75 +42,70 @@ public class ReloadCommand implements SubCommand {
         ConfigManager config = plugin.getConfigManager();
         DebugLogger.log(plugin.getLogger(), "ReloadCommand: executed by %s", sender.getName());
 
-        sender.sendMessage(config.getMessages().getMessage("system.prefix") + "§eReloading system configuration...");
+        sender.sendMessage(config.getMessages().getOnlyMessage("system.prefix") + "§eReloading system configuration...");
 
         try {
-            // 1. Reload file config.yml & messages.yml
+            // 1. Reload config.yml & messages.yml
             config.reloadAllConfigs();
             DebugLogger.log(plugin.getLogger(), "ReloadCommand: config reloaded");
 
-            // 2. Đảm bảo World void cho bot tồn tại
+            // 2. Ensure bot void world exists
             VoidWorldFactory.createVoidWorld(plugin, config.getBotWorldName());
 
-            // 3. Reload chats/random-messages.yml
+            // 3. Reload all chat & AI configs before restarting schedulers and lifecycle
             if (plugin.getMessageLoader() != null) {
                 plugin.getMessageLoader().loadMessages();
                 DebugLogger.log(plugin.getLogger(), "ReloadCommand: random messages reloaded");
             }
 
-            // 4. Reload chats/join-messages.yml (Đã bổ sung)
             if (plugin.getJoinMessageConfig() != null) {
                 plugin.getJoinMessageConfig().reload();
                 DebugLogger.log(plugin.getLogger(), "ReloadCommand: join messages reloaded");
             }
 
-            // 5. Reload chats/interactive-messages.yml
             if (plugin.getInteractiveMessageConfig() != null) {
                 plugin.getInteractiveMessageConfig().reload();
                 DebugLogger.log(plugin.getLogger(), "ReloadCommand: interactive messages reloaded");
             }
 
-            // 6. Restart Chat Scheduler với cấu hình mới
+            if (plugin.getAiConfig() != null) {
+                plugin.getAiConfig().reload();
+                DebugLogger.log(plugin.getLogger(), "ReloadCommand: AI config reloaded");
+            }
+
+            if (plugin.getAiPersonalityManager() != null) {
+                plugin.getAiPersonalityManager().reload();
+                DebugLogger.log(plugin.getLogger(), "ReloadCommand: AI personality manager reloaded");
+            }
+
+            // 4. Restart Chat Scheduler with updated config
             if (plugin.getChatScheduler() != null) {
                 plugin.getChatScheduler().stop();
                 plugin.getChatScheduler().start(config.getChatConfig());
                 DebugLogger.log(plugin.getLogger(), "ReloadCommand: chat scheduler restarted");
             }
 
-            // 7. Reload Fake Player System, RAM Cache & Auto-Heal DB
+            // 5. Reload Fake Player System & apply updated hide-in-tab packets via NMS bridge
             if (plugin.getFakePlayerManager() != null) {
                 plugin.getFakePlayerManager().reloadSystem();
-
-                // Cập nhật trạng thái TabList động (Hiển thị hoặc Ẩn theo hide-in-tab mới)
-                boolean hideTab = config.isHideInTab();
-                for (FakePlayerData botData : plugin.getFakePlayerManager().getOnlineBotsData()) {
-                    Player entity = plugin.getFakePlayerManager().getOnlineBotEntity(botData.getName());
-                    if (entity != null) {
-                        if (hideTab) {
-                            entity.setPlayerListName(null);
-                        } else {
-                            entity.setPlayerListName(ColorUtils.colorize(botData.getName()));
-                        }
-                    }
+                if (plugin.getBridge() != null) {
+                    plugin.getBridge().sendKeepAlivePackets(config.isHideInTab());
                 }
                 DebugLogger.log(plugin.getLogger(), "ReloadCommand: fake player system reloaded");
             }
 
-            // 8. Reload Lifecycle Manager & Tính lại thời gian sống cho Bot đang Online
+            // 6. Reload Lifecycle Manager & reconcile AI helper bot
             if (plugin.getBotLifecycleManager() != null) {
                 plugin.getBotLifecycleManager().reload();
                 DebugLogger.log(plugin.getLogger(), "ReloadCommand: lifecycle manager reloaded");
             }
 
-            if (plugin.getAiConfig() != null) {
-                plugin.getAiConfig().reload();
-            }
-            if (plugin.getAiPersonalityManager() != null) {
-                plugin.getAiPersonalityManager().reload();
-            }
             if (plugin.getAiHelperBotManager() != null) {
                 plugin.getAiHelperBotManager().updateHelperBot();
             }
+
+            // 7. Synchronize ProxySyncTask state with updated config
+            plugin.syncProxyTaskState();
 
             sender.sendMessage(config.getMessages().getMessage("system.reload-success"));
             DebugLogger.log(plugin.getLogger(), "ReloadCommand: reload completed successfully");

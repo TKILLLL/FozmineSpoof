@@ -42,6 +42,9 @@ Database:
     # to aggregate player counts and global tablists seamlessly across your network.
     enable-proxy: false
 
+    # Interval range (in Seconds) between proxy synchronization pulses.
+    update-interval: "2-3"
+
     # Unique cluster node identifier for this server instance inside the proxy matrix.
     bungee_name: "survival-server-01"
 
@@ -120,7 +123,7 @@ Fakeplayer-setting:
     # Commands executed BY THE FAKE PLAYER upon joining the server.
     # Essential for authentication plugins (AuthMe, nLogin, ORA) to pass login gates.
     fakeplayer:
-      enable: true
+      enable: false
       commands:
         - "login defaultpassword123"
         - "register defaultpassword123 defaultpassword123"

@@ -20,8 +20,8 @@ public class MessageManager {
 
     private final JavaPlugin plugin;
     private final File configFile;
-    private FileConfiguration config;
-    private String prefix = "";
+    private volatile FileConfiguration config;
+    private volatile String prefix = "";
 
     public MessageManager(JavaPlugin plugin) {
         this.plugin = plugin;

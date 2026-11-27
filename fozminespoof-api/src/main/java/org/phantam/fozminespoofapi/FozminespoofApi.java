@@ -42,6 +42,33 @@ public interface FozminespoofApi {
     void updatePlayerSkin(UUID uuid, String texture, String signature, boolean hideTab);
 
     /**
+     * Updates the skin texture of an existing fake player and returns the refreshed Bukkit Player handle.
+     * <p>
+     * Version bridges that replace the underlying entity when applying a skin must override this
+     * method and return the replacement {@link Player} so registries can refresh their entity reference.
+     *
+     * @param uuid      the UUID of the target fake player
+     * @param texture   the base64 encoded texture string from Mojang API
+     * @param signature the signature associated with the texture
+     * @param hideTab   if true, the fake player will not appear in the tab list
+     * @return the updated Bukkit Player entity, or {@code null} if missing or invalid
+     */
+    default Player updatePlayerSkinAndGet(UUID uuid, String texture, String signature, boolean hideTab) {
+        updatePlayerSkin(uuid, texture, signature, hideTab);
+        return null;
+    }
+
+    /**
+     * Checks whether a fake player is currently undergoing an in-progress skin replacement.
+     *
+     * @param uuid the UUID to check
+     * @return true if a skin update is currently replacing this fake player
+     */
+    default boolean isSkinUpdating(UUID uuid) {
+        return false;
+    }
+
+    /**
      * Returns the number of currently active (spawned) fake players.
      *
      * @return active fake player count
@@ -63,13 +90,23 @@ public interface FozminespoofApi {
      * @return true if the player is a fake player
      */
     default boolean isFakePlayer(Player player) {
-        return player != null && (player.hasMetadata("NPC") || isFakePlayer(player.getUniqueId()));
+        return player != null && isFakePlayer(player.getUniqueId());
     }
 
     /**
      * Forces a resend of all spawn and tablist packets for active fake players.
      */
     void sendKeepAlivePackets();
+
+    /**
+     * Forces a resend of all spawn and tablist packets for active fake players,
+     * respecting whether fake players should be hidden from the tab list.
+     *
+     * @param hideTab if true, fake players will remain hidden from the tab list
+     */
+    default void sendKeepAlivePackets(boolean hideTab) {
+        sendKeepAlivePackets();
+    }
 
     /**
      * Broadcasts a chat message as if it originated from the given player, using NMS packets.

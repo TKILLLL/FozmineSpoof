@@ -6,10 +6,13 @@ import org.bukkit.scheduler.BukkitRunnable;
 import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofcore.FozmineSpoofCore;
 import org.phantam.fozminespoofcore.chat.BotSelector;
+import org.phantam.fozminespoofcore.config.AiConfig;
+import org.phantam.fozminespoofcore.config.ChatConfig;
 import org.phantam.fozminespoofcore.utils.ColorUtils;
 
 import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.stream.Collectors;
 
 /**
  * Periodically broadcasts realistic Vanilla death messages and milestone advancements.
@@ -52,9 +55,33 @@ public class DeathAdvancementSimulator extends BukkitRunnable {
 
     @Override
     public void run() {
-        if (!plugin.isEnabled()) return;
+        if (!plugin.isEnabled() || plugin.getConfigManager() == null || plugin.getFakePlayerManager() == null) {
+            return;
+        }
 
-        List<Player> bots = botSelector.selectRandomBots(1);
+        ChatConfig chatConfig = plugin.getConfigManager().getChatConfig();
+        if (chatConfig == null || !chatConfig.isEnabled()) {
+            return;
+        }
+
+        int realPlayers = 0;
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            if (player != null && !plugin.getFakePlayerManager().isBotOnline(player.getName())) {
+                realPlayers++;
+            }
+        }
+        if (realPlayers < chatConfig.getMinRealPlayers()) {
+            return;
+        }
+
+        AiConfig aiConfig = plugin.getAiConfig();
+        String helpBotName = (aiConfig != null && aiConfig.isAiHelpEnabled() && aiConfig.getAiHelpBotName() != null)
+                ? aiConfig.getAiHelpBotName()
+                : "";
+
+        List<Player> bots = botSelector.selectRandomBots(5).stream()
+                .filter(b -> helpBotName.isEmpty() || !b.getName().equalsIgnoreCase(helpBotName))
+                .collect(Collectors.toList());
         if (bots.isEmpty()) return;
 
         Player selectedBot = bots.get(0);

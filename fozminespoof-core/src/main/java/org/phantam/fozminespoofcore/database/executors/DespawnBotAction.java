@@ -11,28 +11,18 @@ import org.phantam.fozminespoofcore.FozmineSpoofCore;
 import org.phantam.fozminespoofcore.chat.FakePlayerBroadcaster;
 import org.phantam.fozminespoofcore.manager.BotLifecycleManager;
 import org.phantam.fozminespoofcore.manager.FakePlayerRegistry;
+import org.phantam.fozminespoofcore.tasks.PingJitterTask;
 
-import java.util.Optional;
+import java.util.UUID;
 import java.util.logging.Level;
 
 /**
  * Action that despawns a fake player from the world and updates its active state.
  * <p>
- * This action handles:
- * <ul>
- *   <li>Updating the bot's active flag to {@code false} in the database</li>
- *   <li>Firing a {@link PlayerQuitEvent} for plugin compatibility</li>
- *   <li>Broadcasting custom leave messages (if configured)</li>
- *   <li>Resetting ranks (if rank management is enabled)</li>
- *   <li>Unregistering the bot from the online registry</li>
- *   <li>Removing the entity via the NMS bridge</li>
- * </ul>
+ * Unregisters the bot from {@link FakePlayerRegistry} BEFORE firing {@link PlayerQuitEvent}
+ * (while the NMS bridge still recognizes the UUID as a fake player) so listeners suppress
+ * vanilla quit messages without falsely triggering external-quit database writes.
  * </p>
- *
- * @author Phantam
- * @version 2.0.0
- * @see SpawnBotAction
- * @see FakePlayerRegistry
  */
 public class DespawnBotAction implements IBotAction<String, Boolean> {
 
@@ -52,32 +42,52 @@ public class DespawnBotAction implements IBotAction<String, Boolean> {
 
     @Override
     public Boolean execute(String name) {
-        DebugLogger.log(plugin.getLogger(), "DespawnBotAction: starting despawn for '%s'", name);
+        return execute(name, true);
+    }
 
-        Player botEntity = plugin.getFakePlayerManager().getOnlineBotEntity(name);
+    /**
+     * Despawns a fake player and optionally persists its {@code is_active = false} state.
+     *
+     * @param name            bot name (case-insensitive)
+     * @param persistInactive whether to persist {@code active = false} to the database
+     * @return {@code true} if the bot was resolved and despawned, {@code false} otherwise
+     */
+    public Boolean execute(String name, boolean persistInactive) {
+        if (name == null || name.isBlank()) {
+            return false;
+        }
+        DebugLogger.log(plugin.getLogger(), "DespawnBotAction: starting despawn for '%s' (persistInactive=%s)",
+                name, persistInactive);
 
         FakePlayerData data = registry.getData(name);
+        if (data == null && plugin.getFakePlayerManager() != null) {
+            data = plugin.getFakePlayerManager().getBotData(name);
+        }
         if (data == null) {
-            Optional<FakePlayerData> opt = database.loadFakePlayer(name);
-            if (opt.isEmpty()) {
-                plugin.getLogger().log(Level.WARNING,
-                        "[DespawnBotAction] Bot '" + name + "' not found in database");
-                return false;
-            }
-            data = opt.get();
+            plugin.getLogger().log(Level.WARNING,
+                    "[DespawnBotAction] Bot '" + name + "' not found in registry or cache");
+            return false;
         }
 
-        FakePlayerData updatedData = data.withActive(false);
-        database.saveFakePlayer(updatedData);
+        String canonicalName = data.getName();
+        UUID uuid = data.getUuid();
+        Player botEntity = registry.getEntity(canonicalName);
+
+        if (persistInactive) {
+            FakePlayerData updatedData = data.withActive(false);
+            database.saveFakePlayer(updatedData);
+        }
+
+        // Unregister BEFORE firing PlayerQuitEvent so handleExternalQuit is NOT invoked for
+        // intentional despawns, while bridge.isFakePlayer(uuid) remains true during the event.
+        registry.unregister(canonicalName);
 
         if (botEntity != null) {
             boolean enable = plugin.getConfigManager().isJoinLeaveMessageEnable();
             String format = plugin.getConfigManager().getJoinLeaveFormat();
 
             String quitMessage;
-            if (!enable) {
-                quitMessage = null;
-            } else if ("custom".equalsIgnoreCase(format)) {
+            if (!enable || "custom".equalsIgnoreCase(format)) {
                 quitMessage = null;
             } else {
                 quitMessage = botEntity.getName() + " left the game";
@@ -88,9 +98,8 @@ public class DespawnBotAction implements IBotAction<String, Boolean> {
 
             if (enable) {
                 if ("custom".equalsIgnoreCase(format)) {
-                    broadcaster.broadcastLeave(name);
-                }
-                else if ("normal".equalsIgnoreCase(format)) {
+                    broadcaster.broadcastLeave(canonicalName);
+                } else if ("normal".equalsIgnoreCase(format)) {
                     if (quitEvent.getQuitMessage() != null && !quitEvent.getQuitMessage().isEmpty()) {
                         Bukkit.broadcastMessage(quitEvent.getQuitMessage());
                     }
@@ -99,23 +108,43 @@ public class DespawnBotAction implements IBotAction<String, Boolean> {
         }
 
         if (plugin.getConfigManager().isRankWeightEnabled() && plugin.getRankWeightManager() != null) {
-            plugin.getRankWeightManager().resetRank(name);
+            plugin.getRankWeightManager().resetRank(uuid, botEntity);
+        }
+
+        if (plugin.getFakePlayerManager() != null) {
+            PingJitterTask pingJitterTask = plugin.getFakePlayerManager().getPingJitterTask();
+            if (pingJitterTask != null) {
+                pingJitterTask.removeBot(uuid);
+            }
         }
 
         if (lifecycle != null) {
-            lifecycle.onBotDespawn(name);
+            lifecycle.onBotDespawn(canonicalName);
         }
-
-        registry.unregister(name);
 
         if (plugin.getBridge() != null) {
-            plugin.getBridge().despawnPlayer(updatedData.getUuid());
+            plugin.getBridge().despawnPlayer(uuid);
         } else {
-            DebugLogger.log(plugin.getLogger(), "DespawnBotAction: bridge is null, cannot despawn player %s", name);
+            DebugLogger.log(plugin.getLogger(), "DespawnBotAction: bridge is null, cannot despawn player %s", canonicalName);
         }
 
-        DebugLogger.log(plugin.getLogger(), "DespawnBotAction: despawn completed for %s", name);
+        DebugLogger.log(plugin.getLogger(), "DespawnBotAction: despawn completed for %s", canonicalName);
         return true;
+    }
+
+    String resolveCanonicalName(String name) {
+        if (name == null || name.isBlank()) {
+            return name;
+        }
+        FakePlayerData data = registry.getData(name);
+        if (data == null && plugin.getFakePlayerManager() != null) {
+            data = plugin.getFakePlayerManager().getBotData(name);
+        }
+        return data != null ? data.getName() : name;
+    }
+
+    boolean isBotOnline(String name) {
+        return name != null && registry.isOnline(name);
     }
 
     public void setLifecycleManager(BotLifecycleManager lifecycle) {

@@ -1,6 +1,6 @@
 plugins {
     java
-    id("io.papermc.paperweight.userdev") version "2.0.0-beta.21"
+    id("io.papermc.paperweight.userdev")
 }
 
 dependencies {
@@ -17,6 +17,12 @@ java {
     toolchain {
         languageVersion.set(JavaLanguageVersion.of(25))
     }
+}
+
+configurations.consumable("mojangJar")
+
+artifacts {
+    add("mojangJar", tasks.jar)
 }
 
 tasks {

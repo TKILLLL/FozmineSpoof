@@ -5,21 +5,23 @@ import org.bukkit.entity.Player;
 import org.phantam.fozminespoofapi.model.FakePlayerData;
 import org.phantam.fozminespoofapi.utils.DebugLogger;
 
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.ArrayList;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Thread-safe registry for online fake players.
- * Maintains mappings from lowercase name to both the data object and the Bukkit Player entity.
+ * Maintains an atomic mapping from lowercase name to both the data object and Bukkit Player entity.
  */
 public class FakePlayerRegistry {
 
-    private final Map<String, FakePlayerData> dataCache = new ConcurrentHashMap<>();
-    private final Map<String, Player> entityCache = new ConcurrentHashMap<>();
+    private record Entry(FakePlayerData data, Player entity) {}
+
+    private final Map<String, Entry> onlineBots = new ConcurrentHashMap<>();
 
     /**
      * Registers a fake player as online.
@@ -30,15 +32,29 @@ public class FakePlayerRegistry {
     public void register(FakePlayerData data, Player entity) {
         Objects.requireNonNull(data, "data");
         String key = keyOf(data.getName());
-        dataCache.put(key, data);
-        if (entity != null) {
-            entityCache.put(key, entity);
-        } else {
-            // A re-registration without an entity means the old entity is no longer valid.
-            entityCache.remove(key);
+        onlineBots.put(key, new Entry(data, entity));
+        if (DebugLogger.isDebugEnabled()) {
+            DebugLogger.logFine(Bukkit.getLogger(), "FakePlayerRegistry: registered %s (uuid=%s)",
+                    data.getName(), data.getUuid());
         }
-        DebugLogger.logFine(Bukkit.getLogger(), "FakePlayerRegistry: registered %s (uuid=%s)",
-                data.getName(), data.getUuid());
+    }
+
+    /**
+     * Atomically updates the Bukkit Player entity reference for an already-registered online bot
+     * (e.g., after an NMS bridge skin update replaces the underlying ServerPlayer).
+     *
+     * @param name      the bot name
+     * @param newEntity the replacement Bukkit Player entity
+     */
+    public void updateEntity(String name, Player newEntity) {
+        if (name == null || newEntity == null) {
+            return;
+        }
+        String key = keyOf(name);
+        Entry updated = onlineBots.computeIfPresent(key, (k, existing) -> new Entry(existing.data(), newEntity));
+        if (updated != null && DebugLogger.isDebugEnabled()) {
+            DebugLogger.logFine(Bukkit.getLogger(), "FakePlayerRegistry: updated entity reference for %s", name);
+        }
     }
 
     /**
@@ -49,12 +65,13 @@ public class FakePlayerRegistry {
     public void unregister(String name) {
         if (name == null) return;
         String key = keyOf(name);
-        FakePlayerData removedData = dataCache.remove(key);
-        Player removedEntity = entityCache.remove(key);
-        if (removedData != null) {
-            DebugLogger.logFine(Bukkit.getLogger(), "FakePlayerRegistry: unregistered %s", name);
-        } else {
-            DebugLogger.logFine(Bukkit.getLogger(), "FakePlayerRegistry: unregister called for %s but not found", name);
+        Entry removed = onlineBots.remove(key);
+        if (DebugLogger.isDebugEnabled()) {
+            if (removed != null) {
+                DebugLogger.logFine(Bukkit.getLogger(), "FakePlayerRegistry: unregistered %s", name);
+            } else {
+                DebugLogger.logFine(Bukkit.getLogger(), "FakePlayerRegistry: unregister called for %s but not found", name);
+            }
         }
     }
 
@@ -62,11 +79,11 @@ public class FakePlayerRegistry {
      * Clears all registrations.
      */
     public void clearAll() {
-        int dataSize = dataCache.size();
-        int entitySize = entityCache.size();
-        dataCache.clear();
-        entityCache.clear();
-        DebugLogger.log(Bukkit.getLogger(), "FakePlayerRegistry: cleared all (%d data, %d entities)", dataSize, entitySize);
+        int size = onlineBots.size();
+        onlineBots.clear();
+        if (DebugLogger.isDebugEnabled()) {
+            DebugLogger.log(Bukkit.getLogger(), "FakePlayerRegistry: cleared all (%d entries)", size);
+        }
     }
 
     /**
@@ -77,9 +94,12 @@ public class FakePlayerRegistry {
      */
     public FakePlayerData getData(String name) {
         if (name == null) return null;
-        FakePlayerData data = dataCache.get(keyOf(name));
-        DebugLogger.logFine(Bukkit.getLogger(), "FakePlayerRegistry: getData %s -> %s",
-                name, data != null ? "found" : "null");
+        Entry entry = onlineBots.get(keyOf(name));
+        FakePlayerData data = (entry != null) ? entry.data() : null;
+        if (DebugLogger.isDebugEnabled()) {
+            DebugLogger.logFine(Bukkit.getLogger(), "FakePlayerRegistry: getData %s -> %s",
+                    name, data != null ? "found" : "null");
+        }
         return data;
     }
 
@@ -91,20 +111,30 @@ public class FakePlayerRegistry {
      */
     public Player getEntity(String name) {
         if (name == null) return null;
-        Player player = entityCache.get(keyOf(name));
-        DebugLogger.logFine(Bukkit.getLogger(), "FakePlayerRegistry: getEntity %s -> %s",
-                name, player != null ? "found" : "null");
+        Entry entry = onlineBots.get(keyOf(name));
+        Player player = (entry != null) ? entry.entity() : null;
+        if (DebugLogger.isDebugEnabled()) {
+            DebugLogger.logFine(Bukkit.getLogger(), "FakePlayerRegistry: getEntity %s -> %s",
+                    name, player != null ? "found" : "null");
+        }
         return player;
     }
 
     /**
-     * Returns a collection of all online player names.
+     * Returns a collection of all online player names in their canonical casing.
      *
-     * @return collection of names
+     * @return collection of canonical names
      */
     public Collection<String> getOnlineNames() {
-        Collection<String> names = new ArrayList<>(dataCache.keySet());
-        DebugLogger.logFine(Bukkit.getLogger(), "FakePlayerRegistry: getOnlineNames -> %d names", names.size());
+        List<String> names = new ArrayList<>(onlineBots.size());
+        for (Entry entry : onlineBots.values()) {
+            if (entry != null && entry.data() != null && entry.data().getName() != null) {
+                names.add(entry.data().getName());
+            }
+        }
+        if (DebugLogger.isDebugEnabled()) {
+            DebugLogger.logFine(Bukkit.getLogger(), "FakePlayerRegistry: getOnlineNames -> %d names", names.size());
+        }
         return names;
     }
 
@@ -114,8 +144,15 @@ public class FakePlayerRegistry {
      * @return collection of data
      */
     public Collection<FakePlayerData> getOnlineData() {
-        Collection<FakePlayerData> data = new ArrayList<>(dataCache.values());
-        DebugLogger.logFine(Bukkit.getLogger(), "FakePlayerRegistry: getOnlineData -> %d bots", data.size());
+        List<FakePlayerData> data = new ArrayList<>(onlineBots.size());
+        for (Entry entry : onlineBots.values()) {
+            if (entry != null && entry.data() != null) {
+                data.add(entry.data());
+            }
+        }
+        if (DebugLogger.isDebugEnabled()) {
+            DebugLogger.logFine(Bukkit.getLogger(), "FakePlayerRegistry: getOnlineData -> %d bots", data.size());
+        }
         return data;
     }
 
@@ -126,8 +163,10 @@ public class FakePlayerRegistry {
      * @return true if online
      */
     public boolean isOnline(String name) {
-        boolean online = name != null && dataCache.containsKey(keyOf(name));
-        DebugLogger.logFine(Bukkit.getLogger(), "FakePlayerRegistry: isOnline %s -> %s", name, online);
+        boolean online = name != null && onlineBots.containsKey(keyOf(name));
+        if (DebugLogger.isDebugEnabled()) {
+            DebugLogger.logFine(Bukkit.getLogger(), "FakePlayerRegistry: isOnline %s -> %s", name, online);
+        }
         return online;
     }
 

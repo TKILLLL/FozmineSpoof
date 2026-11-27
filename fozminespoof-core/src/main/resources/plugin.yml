@@ -13,12 +13,11 @@ commands:
       - fspoof
       - fakeplayers
       - fp
-      - spoof
       - fplayer
       - fakeplayer
       - fozminespoof
     permission: fozminespoof.admin
-    usage: /<command> [spawn|remove] <name>
+    usage: /<command> <add|spawn|despawn|remove|list|info|reload> [args]
 
 permissions:
   fozminespoof.admin:

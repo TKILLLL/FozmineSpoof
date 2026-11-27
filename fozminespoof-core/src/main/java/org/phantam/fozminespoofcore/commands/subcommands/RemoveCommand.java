@@ -8,6 +8,8 @@ import org.phantam.fozminespoofcore.config.MessageManager;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
+import java.util.Objects;
 import java.util.stream.Collectors;
 
 public class RemoveCommand implements SubCommand {
@@ -50,28 +52,32 @@ public class RemoveCommand implements SubCommand {
         String name = args[1];
         DebugLogger.log(plugin.getLogger(), "RemoveCommand: removing bot %s by %s", name, sender.getName());
 
-        boolean exists = plugin.getFakePlayerManager().getAllDatabaseBots().stream()
-                .anyMatch(bot -> bot.getName().equalsIgnoreCase(name));
-
-        if (!exists) {
-            sender.sendMessage(messages.getOnlyMessage("system.prefix") + "§cNo fake player found with name: " + name);
+        FakePlayerData data = plugin.getFakePlayerManager().getBotData(name);
+        if (data == null) {
+            sender.sendMessage(messages.getMessage("bot.not-found").replace("%fakeplayer_name%", name));
             DebugLogger.log(plugin.getLogger(), "RemoveCommand: bot %s not found", name);
             return;
         }
 
-        plugin.getFakePlayerManager().removeBot(name);
-        sender.sendMessage(messages.getOnlyMessage("system.prefix") +
-                "§aSuccessfully removed §e" + name + " §afrom the system and database.");
-        DebugLogger.log(plugin.getLogger(), "RemoveCommand: bot %s removed", name);
+        String canonicalName = data.getName();
+        boolean removed = plugin.getFakePlayerManager().removeBot(canonicalName);
+        if (removed) {
+            sender.sendMessage(messages.getMessage("bot.remove-success").replace("%fakeplayer_name%", canonicalName));
+            DebugLogger.log(plugin.getLogger(), "RemoveCommand: bot %s removed", canonicalName);
+        } else {
+            sender.sendMessage(messages.getOnlyMessage("system.prefix") + "§cFailed to remove " + canonicalName + ". Check console logs.");
+            DebugLogger.log(plugin.getLogger(), "RemoveCommand: bot %s removal failed", canonicalName);
+        }
     }
 
     @Override
     public List<String> tabComplete(CommandSender sender, String[] args) {
         if (args.length == 2) {
-            String input = args[1].toLowerCase();
+            String input = args[1].toLowerCase(Locale.ROOT);
             return plugin.getFakePlayerManager().getAllDatabaseBots().stream()
                     .map(FakePlayerData::getName)
-                    .filter(name -> name.toLowerCase().startsWith(input))
+                    .filter(Objects::nonNull)
+                    .filter(name -> name.toLowerCase(Locale.ROOT).startsWith(input))
                     .collect(Collectors.toList());
         }
         return Collections.emptyList();

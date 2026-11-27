@@ -1,11 +1,15 @@
 package org.phantam.fozminespoofcore.manager;
 
 import org.bukkit.Bukkit;
+import org.bukkit.Location;
+import org.bukkit.World;
 import org.bukkit.entity.Player;
 import org.bukkit.scheduler.BukkitRunnable;
+import org.bukkit.scheduler.BukkitTask;
 import org.phantam.fozminespoofapi.model.FakePlayerData;
 import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofcore.FozmineSpoofCore;
+import org.phantam.fozminespoofcore.config.AiConfig;
 import org.phantam.fozminespoofcore.config.ConfigManager;
 import org.phantam.fozminespoofcore.utils.BotNameProvider;
 
@@ -13,28 +17,29 @@ import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 /**
  * High-performance, adaptive Bot Lifecycle Manager.
- * Optimized for low-range/fast-paced configurations without oscillation or double-counting.
+ * Manages bot session lifetimes, staggered joins/quits, and target population scaling.
  */
 public class BotLifecycleManager {
+
+    private record BotSession(String canonicalName, long expireAt) {}
 
     private final FozmineSpoofCore plugin;
     private final FakePlayerManager manager;
     private final ConfigManager config;
 
-    private final Map<String, Long> botExpirationTimes = new ConcurrentHashMap<>();
-
+    private final Map<String, BotSession> botExpirationTimes = new ConcurrentHashMap<>();
     private final Map<String, Long> despawnCooldowns = new ConcurrentHashMap<>();
-
     private final Set<String> spawning = ConcurrentHashMap.newKeySet();
 
     private final Queue<String> despawnQueue = new ConcurrentLinkedQueue<>();
     private final Set<String> pendingDespawnSet = ConcurrentHashMap.newKeySet();
-
-    private int pendingDelayedSpawns = 0;
+    private final Set<BukkitTask> pendingSpawnTasks = ConcurrentHashMap.newKeySet();
+    private final AtomicInteger pendingDelayedSpawns = new AtomicInteger(0);
 
     private BukkitRunnable lifecycleCheckTask;
     private BukkitRunnable maintenanceCheckTask;
@@ -51,6 +56,7 @@ public class BotLifecycleManager {
     }
 
     public void reload() {
+        cancelPendingSpawnTasks();
         startLifecycleCheck();
         startMaintenanceCheck();
         startDespawnQueueProcessor();
@@ -58,49 +64,118 @@ public class BotLifecycleManager {
     }
 
     /**
-     * Gán chính xác thời gian sống (Session Lifetime) riêng biệt cho bot khi vừa spawn thành công.
+     * Cancels all recurring and delayed lifecycle tasks and clears transient tracking state.
+     */
+    public void shutdown() {
+        if (lifecycleCheckTask != null) {
+            lifecycleCheckTask.cancel();
+            lifecycleCheckTask = null;
+        }
+        if (maintenanceCheckTask != null) {
+            maintenanceCheckTask.cancel();
+            maintenanceCheckTask = null;
+        }
+        if (despawnQueueTask != null) {
+            despawnQueueTask.cancel();
+            despawnQueueTask = null;
+        }
+        cancelPendingSpawnTasks();
+        despawnQueue.clear();
+        pendingDespawnSet.clear();
+        spawning.clear();
+        botExpirationTimes.clear();
+        despawnCooldowns.clear();
+    }
+
+    private void cancelPendingSpawnTasks() {
+        for (BukkitTask task : new ArrayList<>(pendingSpawnTasks)) {
+            try {
+                task.cancel();
+            } catch (Exception ignored) {
+            }
+        }
+        pendingSpawnTasks.clear();
+        pendingDelayedSpawns.set(0);
+    }
+
+    /**
+     * Checks whether the given bot name belongs to the dedicated AI Helper Bot,
+     * which is managed exclusively by {@link AiHelperBotManager}.
+     */
+    private boolean isAiHelperBot(String name) {
+        if (name == null || name.isBlank()) {
+            return false;
+        }
+        AiHelperBotManager helperManager = plugin.getAiHelperBotManager();
+        if (helperManager != null) {
+            String activeHelper = helperManager.getHelperBotName();
+            if (activeHelper != null && !activeHelper.isBlank() && name.equalsIgnoreCase(activeHelper)) {
+                return true;
+            }
+        }
+        AiConfig aiConfig = plugin.getAiConfig();
+        if (aiConfig != null && aiConfig.isAiHelpEnabled()) {
+            String configuredHelper = aiConfig.getAiHelpBotName();
+            if (configuredHelper != null && !configuredHelper.isBlank() && name.equalsIgnoreCase(configuredHelper)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Assigns an individual session lifetime when a managed bot spawns.
      */
     public void onBotSpawn(String name) {
-        if (name == null) return;
-        String lowerName = name.toLowerCase();
-
-        long sessionLifetime = config.getLifetimeIntervalMillis();
-        botExpirationTimes.put(lowerName, System.currentTimeMillis() + sessionLifetime);
+        if (name == null || name.isBlank()) return;
+        String lowerName = name.toLowerCase(Locale.ROOT);
 
         spawning.remove(lowerName);
         despawnCooldowns.remove(lowerName);
+
+        if (isAiHelperBot(name)) {
+            botExpirationTimes.remove(lowerName);
+            return;
+        }
+
+        long sessionLifetime = config.getLifetimeIntervalMillis();
+        botExpirationTimes.put(lowerName, new BotSession(name, System.currentTimeMillis() + sessionLifetime));
 
         DebugLogger.log(plugin.getLogger(), "BotLifecycleManager: %s spawned (Session lifetime: %.1fs).",
                 name, sessionLifetime / 1000.0);
     }
 
     /**
-     * Xử lý khi bot despawn: gán cooldown thích ứng trước khi được phép tái xuất hiện.
+     * Handles bot despawn cleanup and assigns an adaptive rejoin cooldown.
      */
     public void onBotDespawn(String name) {
-        if (name == null) return;
-        String lowerName = name.toLowerCase();
+        if (name == null || name.isBlank()) return;
+        String lowerName = name.toLowerCase(Locale.ROOT);
 
         botExpirationTimes.remove(lowerName);
         spawning.remove(lowerName);
         pendingDespawnSet.remove(lowerName);
 
-        // Cooldown thích ứng theo range: tối đa bằng 1/2 lifetime hoặc tối thiểu 5s
+        if (isAiHelperBot(name)) {
+            return;
+        }
+
         long adaptiveCooldown = Math.max(5000L, config.getLifetimeIntervalMillis() / 2);
         despawnCooldowns.put(lowerName, System.currentTimeMillis() + adaptiveCooldown);
 
         if (plugin.isEnabled()) {
-            // Delay nhẹ trước khi cân bằng lại số lượng để tránh flapping/churn
             long delayTicks = Math.max(1L, config.getJoinQuitIntervalTicks());
             Bukkit.getScheduler().runTaskLater(plugin, this::maintainBotCount, delayTicks);
         }
     }
 
     public void initializeAndSpawn() {
-        manager.loadCacheFromDatabaseAsync(this::addAllBotsToDatabaseAsync);
+        manager.loadCacheFromDatabaseAsync(true, this::addAllBotsToDatabaseAsync);
     }
 
     private void addAllBotsToDatabaseAsync() {
+        if (!plugin.isEnabled()) return;
+
         Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
             try {
                 if (!plugin.isEnabled()) return;
@@ -108,7 +183,8 @@ public class BotLifecycleManager {
                 String worldName = config.getBotWorldName();
                 Set<String> existingNames = manager.getAllDatabaseBots().stream()
                         .map(FakePlayerData::getName)
-                        .map(String::toLowerCase)
+                        .filter(Objects::nonNull)
+                        .map(n -> n.toLowerCase(Locale.ROOT))
                         .collect(Collectors.toSet());
 
                 List<FakePlayerData> toAdd = new ArrayList<>();
@@ -116,7 +192,7 @@ public class BotLifecycleManager {
                 for (String name : BotNameProvider.getMinecraftNames()) {
                     if (!plugin.isEnabled()) return;
 
-                    if (!existingNames.contains(name.toLowerCase())) {
+                    if (!existingNames.contains(name.toLowerCase(Locale.ROOT))) {
                         UUID uuid = UUID.nameUUIDFromBytes(("OfflinePlayer:" + name).getBytes(StandardCharsets.UTF_8));
                         FakePlayerData data = new FakePlayerData.Builder()
                                 .name(name)
@@ -137,7 +213,13 @@ public class BotLifecycleManager {
                 }
 
                 if (plugin.isEnabled()) {
-                    Bukkit.getScheduler().runTask(plugin, this::spawnInitialBotsInternal);
+                    Bukkit.getScheduler().runTask(plugin, () -> {
+                        if (!plugin.isEnabled()) return;
+                        if (plugin.getAiHelperBotManager() != null) {
+                            plugin.getAiHelperBotManager().updateHelperBot();
+                        }
+                        spawnInitialBotsInternal();
+                    });
                 }
             } catch (Exception e) {
                 plugin.getLogger().severe("[BotLifecycleManager] Error pre-populating database: " + e.getMessage());
@@ -147,17 +229,35 @@ public class BotLifecycleManager {
     }
 
     private void spawnInitialBotsInternal() {
-        int initial = config.getBaseAmount();
+        if (!plugin.isEnabled()) return;
+        int initial = config.getEffectiveBaseAmount();
         if (initial <= 0) return;
 
         DebugLogger.log(plugin.getLogger(), "BotLifecycleManager: Queuing %d initial bots...", initial);
+        scheduleStaggeredSpawns(initial);
+    }
 
-        for (int i = 0; i < initial; i++) {
-            long delay = i * Math.max(1L, config.getJoinQuitIntervalTicks());
-            pendingDelayedSpawns++;
+    private void scheduleStaggeredSpawns(int count) {
+        if (!plugin.isEnabled() || count <= 0) return;
 
-            Bukkit.getScheduler().runTaskLater(plugin, () -> {
-                pendingDelayedSpawns = Math.max(0, pendingDelayedSpawns - 1);
+        int maxSlots = Math.max(0, Bukkit.getMaxPlayers() - Bukkit.getOnlinePlayers().size());
+        int toSchedule = Math.min(count, maxSlots);
+        if (toSchedule <= 0) return;
+
+        long accumDelay = 0L;
+        for (int i = 0; i < toSchedule; i++) {
+            long delay = accumDelay;
+            pendingDelayedSpawns.incrementAndGet();
+
+            final BukkitTask[] holder = new BukkitTask[1];
+            holder[0] = Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                if (holder[0] != null) {
+                    pendingSpawnTasks.remove(holder[0]);
+                }
+                pendingDelayedSpawns.updateAndGet(v -> Math.max(0, v - 1));
+
+                if (!plugin.isEnabled()) return;
+                if (Bukkit.getOnlinePlayers().size() >= Bukkit.getMaxPlayers()) return;
 
                 int realPlayers = getRealPlayersCount();
                 int target = config.getEffectiveBaseAmount() + (int) (realPlayers * config.getEffectivePercentRate() / 100.0);
@@ -167,13 +267,12 @@ public class BotLifecycleManager {
                     spawnOneBot();
                 }
             }, delay);
+            pendingSpawnTasks.add(holder[0]);
+
+            accumDelay += Math.max(1L, config.getJoinQuitIntervalTicks());
         }
     }
 
-    /**
-     * Tần số quét tự thích ứng (Adaptive Interval):
-     * Nếu lifetime dưới 60s, kiểm tra mỗi 1 giây (20 ticks). Ngược lại kiểm tra mỗi 3-5 giây.
-     */
     private void startLifecycleCheck() {
         if (lifecycleCheckTask != null) {
             lifecycleCheckTask.cancel();
@@ -184,6 +283,10 @@ public class BotLifecycleManager {
         lifecycleCheckTask = new BukkitRunnable() {
             @Override
             public void run() {
+                if (!plugin.isEnabled()) {
+                    cancel();
+                    return;
+                }
                 checkExpiredBots();
                 cleanCooldowns();
             }
@@ -195,13 +298,19 @@ public class BotLifecycleManager {
         if (botExpirationTimes.isEmpty()) return;
 
         long now = System.currentTimeMillis();
-        for (Map.Entry<String, Long> entry : new HashMap<>(botExpirationTimes).entrySet()) {
-            String lowerName = entry.getKey();
-            long expireAt = entry.getValue();
+        for (Map.Entry<String, BotSession> entry : new ArrayList<>(botExpirationTimes.entrySet())) {
+            BotSession session = entry.getValue();
+            if (session == null) continue;
 
-            if (now >= expireAt) {
-                DebugLogger.log(plugin.getLogger(), "BotLifecycleManager: bot '%s' reached session end, queuing despawn.", lowerName);
-                queueDespawn(lowerName);
+            if (isAiHelperBot(session.canonicalName())) {
+                botExpirationTimes.remove(entry.getKey());
+                continue;
+            }
+
+            if (now >= session.expireAt()) {
+                DebugLogger.log(plugin.getLogger(), "BotLifecycleManager: bot '%s' reached session end, queuing despawn.",
+                        session.canonicalName());
+                queueDespawn(session.canonicalName());
             }
         }
     }
@@ -222,6 +331,10 @@ public class BotLifecycleManager {
         maintenanceCheckTask = new BukkitRunnable() {
             @Override
             public void run() {
+                if (!plugin.isEnabled()) {
+                    cancel();
+                    return;
+                }
                 maintainBotCount();
             }
         };
@@ -238,12 +351,22 @@ public class BotLifecycleManager {
         return realPlayers;
     }
 
+    private int getOnlineManagedBotCount() {
+        int count = 0;
+        for (FakePlayerData bot : manager.getOnlineBotsData()) {
+            if (bot != null && bot.getName() != null && !isAiHelperBot(bot.getName())) {
+                count++;
+            }
+        }
+        return count;
+    }
+
     /**
-     * Tính toán số lượng bot thực tế chính xác (KHÔNG double-counting).
+     * Computes effective managed bot count without double-counting.
      */
     private int calculateEffectiveBotCount() {
-        int onlineCount = manager.getOnlineBotsData().size();
-        return onlineCount + spawning.size() + pendingDelayedSpawns - pendingDespawnSet.size();
+        int onlineCount = getOnlineManagedBotCount();
+        return onlineCount + spawning.size() + pendingDelayedSpawns.get() - pendingDespawnSet.size();
     }
 
     private void maintainBotCount() {
@@ -251,18 +374,20 @@ public class BotLifecycleManager {
 
         int realPlayers = getRealPlayersCount();
         int effectiveBotCount = calculateEffectiveBotCount();
-        int onlineCount = manager.getOnlineBotsData().size();
+        int onlineCount = getOnlineManagedBotCount();
 
         int target = config.getEffectiveBaseAmount() + (int) (realPlayers * config.getEffectivePercentRate() / 100.0);
 
         DebugLogger.logFine(plugin.getLogger(),
                 "BotLifecycleManager: maintainBotCount -> Effective=%d (Online=%d, Spawning=%d, PendingSpawn=%d, PendingDespawn=%d) | Target=%d",
-                effectiveBotCount, onlineCount, spawning.size(), pendingDelayedSpawns, pendingDespawnSet.size(), target);
+                effectiveBotCount, onlineCount, spawning.size(), pendingDelayedSpawns.get(), pendingDespawnSet.size(), target);
 
         if (effectiveBotCount < target) {
             int needed = target - effectiveBotCount;
-            for (int i = 0; i < needed; i++) {
+            if (needed == 1) {
                 spawnOneBot();
+            } else {
+                scheduleStaggeredSpawns(needed);
             }
         } else if (onlineCount > target && pendingDespawnSet.isEmpty()) {
             queueExcessBotsForDespawn(onlineCount - target);
@@ -276,7 +401,7 @@ public class BotLifecycleManager {
         int count = 0;
         for (FakePlayerData bot : onlineBots) {
             if (count >= excessCount) break;
-            if (bot != null && bot.getName() != null) {
+            if (bot != null && bot.getName() != null && !isAiHelperBot(bot.getName())) {
                 queueDespawn(bot.getName());
                 count++;
             }
@@ -284,11 +409,14 @@ public class BotLifecycleManager {
     }
 
     private void queueDespawn(String name) {
-        if (name == null) return;
-        String lowerName = name.toLowerCase();
+        if (name == null || name.isBlank() || isAiHelperBot(name)) return;
+        String lowerName = name.toLowerCase(Locale.ROOT);
+
+        FakePlayerData data = manager.getBotData(name);
+        String canonicalName = (data != null && data.getName() != null) ? data.getName() : name;
 
         if (pendingDespawnSet.add(lowerName)) {
-            despawnQueue.add(lowerName);
+            despawnQueue.add(canonicalName);
         }
     }
 
@@ -302,12 +430,22 @@ public class BotLifecycleManager {
         despawnQueueTask = new BukkitRunnable() {
             @Override
             public void run() {
+                if (!plugin.isEnabled()) {
+                    cancel();
+                    return;
+                }
                 if (despawnQueue.isEmpty()) return;
 
-                String name = despawnQueue.poll();
-                if (name != null) {
-                    DebugLogger.log(plugin.getLogger(), "BotLifecycleManager: executing sequential quit for bot '%s'", name);
-                    manager.despawnBot(name);
+                String canonicalName = despawnQueue.poll();
+                if (canonicalName != null) {
+                    String lowerKey = canonicalName.toLowerCase(Locale.ROOT);
+                    DebugLogger.log(plugin.getLogger(), "BotLifecycleManager: executing sequential quit for bot '%s'", canonicalName);
+                    boolean despawned = manager.despawnBot(canonicalName);
+                    if (!despawned) {
+                        // Ensure pending sets never leak if the bot was already removed/despawned
+                        pendingDespawnSet.remove(lowerKey);
+                        botExpirationTimes.remove(lowerKey);
+                    }
                 }
             }
         };
@@ -315,41 +453,49 @@ public class BotLifecycleManager {
     }
 
     /**
-     * Spawn 1 bot với thuật toán ưu tiên xoay vòng (Round-robin / Adaptive fallback)
-     * Tránh tuyệt đối việc tự sinh bot rác dạng Bot1, Bot2 khi range thấp.
+     * Spawns a single managed bot using adaptive cooldown fallback while respecting server capacity.
      */
     public void spawnOneBot() {
         if (!plugin.isEnabled()) return;
+        if (Bukkit.getOnlinePlayers().size() >= Bukkit.getMaxPlayers()) {
+            DebugLogger.logFine(plugin.getLogger(), "BotLifecycleManager: server is at max capacity, skipping spawn.");
+            return;
+        }
 
         Collection<FakePlayerData> allBots = manager.getAllDatabaseBots();
         long now = System.currentTimeMillis();
 
-        List<FakePlayerData> availableInactiveBots = allBots.stream()
-                .filter(d -> !d.isActive())
-                .filter(d -> !spawning.contains(d.getName().toLowerCase()))
-                .filter(d -> !pendingDespawnSet.contains(d.getName().toLowerCase()))
+        List<FakePlayerData> availableOfflineBots = allBots.stream()
+                .filter(d -> d != null && d.getName() != null)
+                .filter(d -> !isAiHelperBot(d.getName()))
+                .filter(d -> !manager.isBotOnline(d.getName()))
+                .filter(d -> !spawning.contains(d.getName().toLowerCase(Locale.ROOT)))
+                .filter(d -> !pendingDespawnSet.contains(d.getName().toLowerCase(Locale.ROOT)))
                 .filter(d -> {
-                    Long coolUntil = despawnCooldowns.get(d.getName().toLowerCase());
+                    Long coolUntil = despawnCooldowns.get(d.getName().toLowerCase(Locale.ROOT));
                     return coolUntil == null || now >= coolUntil;
                 })
                 .collect(Collectors.toList());
 
-        if (availableInactiveBots.isEmpty()) {
-            availableInactiveBots = allBots.stream()
-                    .filter(d -> !d.isActive())
-                    .filter(d -> !spawning.contains(d.getName().toLowerCase()))
-                    .filter(d -> !pendingDespawnSet.contains(d.getName().toLowerCase()))
+        if (availableOfflineBots.isEmpty()) {
+            availableOfflineBots = allBots.stream()
+                    .filter(d -> d != null && d.getName() != null)
+                    .filter(d -> !isAiHelperBot(d.getName()))
+                    .filter(d -> !manager.isBotOnline(d.getName()))
+                    .filter(d -> !spawning.contains(d.getName().toLowerCase(Locale.ROOT)))
+                    .filter(d -> !pendingDespawnSet.contains(d.getName().toLowerCase(Locale.ROOT)))
                     .collect(Collectors.toList());
         }
 
-        if (!availableInactiveBots.isEmpty()) {
-            Collections.shuffle(availableInactiveBots);
-            final String name = availableInactiveBots.get(0).getName();
+        if (!availableOfflineBots.isEmpty()) {
+            Collections.shuffle(availableOfflineBots);
+            final String name = availableOfflineBots.get(0).getName();
+            final String lowerKey = name.toLowerCase(Locale.ROOT);
 
-            if (spawning.add(name.toLowerCase())) {
+            if (spawning.add(lowerKey)) {
                 manager.spawnBotAsync(name, success -> {
-                    if (!success) {
-                        spawning.remove(name.toLowerCase());
+                    if (!Boolean.TRUE.equals(success)) {
+                        spawning.remove(lowerKey);
                         DebugLogger.log(plugin.getLogger(), "BotLifecycleManager: failed to spawn inactive bot '%s'", name);
                     }
                 });
@@ -359,35 +505,41 @@ public class BotLifecycleManager {
 
         Set<String> usedNamesLower = new HashSet<>();
         for (FakePlayerData d : allBots) {
-            usedNamesLower.add(d.getName().toLowerCase());
+            if (d != null && d.getName() != null) {
+                usedNamesLower.add(d.getName().toLowerCase(Locale.ROOT));
+            }
         }
         usedNamesLower.addAll(spawning);
 
         final String newName = BotNameProvider.getNextAvailableName(usedNamesLower);
+        final String newLowerKey = newName.toLowerCase(Locale.ROOT);
 
-        if (spawning.add(newName.toLowerCase())) {
-            org.bukkit.Location loc = getSpawnLocation();
+        if (spawning.add(newLowerKey)) {
+            Location loc = getSpawnLocation();
             if (loc != null) {
-                manager.addBot(newName, loc);
+                if (!manager.addBot(newName, loc)) {
+                    spawning.remove(newLowerKey);
+                    return;
+                }
                 manager.spawnBotAsync(newName, success -> {
-                    if (!success) {
-                        spawning.remove(newName.toLowerCase());
+                    if (!Boolean.TRUE.equals(success)) {
+                        spawning.remove(newLowerKey);
                         DebugLogger.log(plugin.getLogger(), "BotLifecycleManager: failed to spawn new bot '%s'", newName);
                     }
                 });
             } else {
-                spawning.remove(newName.toLowerCase());
+                spawning.remove(newLowerKey);
                 plugin.getLogger().warning("[BotLifecycleManager] No spawn location available.");
             }
         }
     }
 
-    private org.bukkit.Location getSpawnLocation() {
+    private Location getSpawnLocation() {
         String worldName = config.getBotWorldName();
-        org.bukkit.World world = Bukkit.getWorld(worldName);
+        World world = Bukkit.getWorld(worldName);
         if (world == null && !Bukkit.getWorlds().isEmpty()) {
             world = Bukkit.getWorlds().get(0);
         }
-        return world != null ? new org.bukkit.Location(world, 0, 64, 0) : null;
+        return world != null ? new Location(world, 0, 64, 0) : null;
     }
 }

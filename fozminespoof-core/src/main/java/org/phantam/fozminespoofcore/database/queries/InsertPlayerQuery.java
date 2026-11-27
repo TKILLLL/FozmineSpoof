@@ -21,7 +21,10 @@ public class InsertPlayerQuery implements Query<Void> {
 
     @Override
     public Void execute(Connection connection) throws SQLException {
-        String sql = "INSERT INTO " + tableName +
+        if (data == null) {
+            return null;
+        }
+        String sql = "INSERT INTO `" + tableName + "`" +
                 " (name, uuid, world, x, y, z, yaw, pitch, is_active) " +
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) " +
                 "ON DUPLICATE KEY UPDATE world=VALUES(world), x=VALUES(x), y=VALUES(y), z=VALUES(z), " +

@@ -6,6 +6,7 @@ import org.phantam.fozminespoofapi.model.FakePlayerData;
 import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofcore.manager.FakePlayerManager;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -23,10 +24,14 @@ public class BotSelector {
 
     public BotSelector(FakePlayerManager playerManager, Logger logger) {
         this.playerManager = playerManager;
-        this.logger = (logger != null) ? logger : java.util.logging.Logger.getLogger("Minecraft");
+        this.logger = (logger != null) ? logger : Logger.getLogger("Minecraft");
     }
 
     public List<Player> selectRandomBots(int maxBotsToSelect) {
+        if (maxBotsToSelect <= 0) {
+            return Collections.emptyList();
+        }
+
         DebugLogger.log(logger, "BotSelector: selecting up to %d bots", maxBotsToSelect);
 
         Collection<FakePlayerData> onlineData = playerManager.getOnlineBotsData();
@@ -35,14 +40,19 @@ public class BotSelector {
             return Collections.emptyList();
         }
 
+        boolean primaryThread = Bukkit.isPrimaryThread();
+
         List<Player> availableBots = onlineData.stream()
+                .filter(data -> data != null && data.getName() != null)
                 .map(data -> {
                     Player bot = playerManager.getOnlineBotEntity(data.getName());
-                    if (bot == null || !bot.isOnline()) {
-                        bot = Bukkit.getPlayer(data.getUuid());
-                    }
-                    if (bot == null || !bot.isOnline()) {
-                        bot = Bukkit.getPlayerExact(data.getName());
+                    if (primaryThread && (bot == null || !bot.isOnline())) {
+                        if (data.getUuid() != null) {
+                            bot = Bukkit.getPlayer(data.getUuid());
+                        }
+                        if (bot == null || !bot.isOnline()) {
+                            bot = Bukkit.getPlayerExact(data.getName());
+                        }
                     }
                     return bot;
                 })
@@ -54,13 +64,13 @@ public class BotSelector {
                 availableBots.size(), onlineData.size());
 
         if (availableBots.isEmpty()) {
-            logger.warning("[BotSelector] No valid bot entities found.");
+            DebugLogger.log(logger, "BotSelector: no valid bot entities found.");
             return Collections.emptyList();
         }
 
         Collections.shuffle(availableBots);
         int limit = Math.min(maxBotsToSelect, availableBots.size());
-        List<Player> selected = availableBots.subList(0, limit);
+        List<Player> selected = new ArrayList<>(availableBots.subList(0, limit));
 
         DebugLogger.log(logger, "BotSelector: selected %d bots: %s",
                 selected.size(),

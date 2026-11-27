@@ -5,7 +5,6 @@ import org.bukkit.Location;
 import org.bukkit.World;
 import org.bukkit.entity.Player;
 import org.bukkit.event.player.AsyncPlayerPreLoginEvent;
-import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerLoginEvent;
 import org.phantam.fozminespoofapi.database.IFakePlayerDatabase;
 import org.phantam.fozminespoofapi.model.FakePlayerData;
@@ -47,53 +46,79 @@ public class SpawnBotAction implements org.phantam.fozminespoofapi.action.IBotAc
     }
 
     public void executeAsync(String name, Consumer<Boolean> callback) {
+        if (name == null || name.isBlank() || !plugin.isEnabled()) {
+            safeAccept(callback, false);
+            return;
+        }
+
+        FakePlayerData cachedData = (plugin.getFakePlayerManager() != null)
+                ? plugin.getFakePlayerManager().getBotData(name)
+                : null;
+
         Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
-            Optional<FakePlayerData> opt = database.loadFakePlayer(name);
-            if (opt.isEmpty()) {
-                Bukkit.getScheduler().runTask(plugin, () -> callback.accept(false));
+            if (!plugin.isEnabled()) {
                 return;
             }
 
-            FakePlayerData data = opt.get();
-            InetAddress address = InetAddress.getLoopbackAddress();
-            UUID uuid = data.getUuid();
+            FakePlayerData data = cachedData;
+            if (data == null) {
+                Optional<FakePlayerData> opt = database.loadFakePlayer(name);
+                if (opt.isEmpty()) {
+                    runOnMainIfEnabled(() -> safeAccept(callback, false));
+                    return;
+                }
+                data = opt.get();
+            }
+
+            final FakePlayerData resolvedData = data;
+            final String canonicalName = resolvedData.getName();
+            final InetAddress address = InetAddress.getLoopbackAddress();
+            final UUID uuid = resolvedData.getUuid();
 
             // Fire async pre-login event to allow validation from security plugins
             AsyncPlayerPreLoginEvent preLoginEvent = new AsyncPlayerPreLoginEvent(
-                    data.getName(), address, uuid
+                    canonicalName, address, uuid
             );
             Bukkit.getPluginManager().callEvent(preLoginEvent);
 
             if (preLoginEvent.getLoginResult() != AsyncPlayerPreLoginEvent.Result.ALLOWED) {
-                Bukkit.getScheduler().runTask(plugin, () -> callback.accept(false));
+                runOnMainIfEnabled(() -> safeAccept(callback, false));
                 return;
             }
 
             // Transition to main server thread for entity creation and world placement
-            Bukkit.getScheduler().runTask(plugin, () -> {
+            runOnMainIfEnabled(() -> {
+                if (!plugin.isEnabled()) {
+                    safeAccept(callback, false);
+                    return;
+                }
+
+                // Guard against concurrent duplicate spawns on main thread
+                if (registry.isOnline(canonicalName)) {
+                    safeAccept(callback, false);
+                    return;
+                }
+
                 Location forcedLocation = getForceBotWorldLocation();
-                if (forcedLocation == null) {
+                if (forcedLocation == null || forcedLocation.getWorld() == null) {
                     plugin.getLogger().warning("[SpawnBotAction] Could not resolve botworld spawn location!");
-                    callback.accept(false);
+                    safeAccept(callback, false);
                     return;
                 }
 
                 FakePlayerData updatedData = new FakePlayerData.Builder()
-                        .name(data.getName())
-                        .uuid(data.getUuid())
+                        .name(canonicalName)
+                        .uuid(uuid)
                         .world(forcedLocation.getWorld().getName())
                         .location(forcedLocation.getX(), forcedLocation.getY(), forcedLocation.getZ(),
                                 forcedLocation.getYaw(), forcedLocation.getPitch())
                         .active(true)
                         .build();
 
-                // Persist active state asynchronously
-                Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> database.saveFakePlayer(updatedData));
-
-                // Spawn NMS player entity
+                // Spawn NMS player entity BEFORE persisting active=true to avoid ghost DB rows on failure
                 Player entity = spawnNpcInBotWorld(updatedData, forcedLocation);
                 if (entity == null) {
-                    callback.accept(false);
+                    safeAccept(callback, false);
                     return;
                 }
 
@@ -108,17 +133,23 @@ public class SpawnBotAction implements org.phantam.fozminespoofapi.action.IBotAc
                 PlayerLoginEvent loginEvent = new PlayerLoginEvent(entity, "", address);
                 Bukkit.getPluginManager().callEvent(loginEvent);
                 if (loginEvent.getResult() != PlayerLoginEvent.Result.ALLOWED) {
+                    registry.unregister(canonicalName);
                     if (plugin.getBridge() != null) {
-                        plugin.getBridge().despawnPlayer(updatedData.getUuid());
+                        plugin.getBridge().despawnPlayer(uuid);
                     }
-                    registry.unregister(name);
-                    callback.accept(false);
+                    safeAccept(callback, false);
                     return;
+                }
+
+                // Persist active state only after spawn & login checks succeed
+                database.saveFakePlayer(updatedData);
+                if (plugin.getFakePlayerManager() != null) {
+                    plugin.getFakePlayerManager().updateCache(updatedData);
                 }
 
                 // Notify lifecycle manager on successful spawn
                 if (lifecycle != null) {
-                    lifecycle.onBotSpawn(entity.getName());
+                    lifecycle.onBotSpawn(canonicalName);
                 }
 
                 // Apply rank assignment if enabled
@@ -130,7 +161,7 @@ public class SpawnBotAction implements org.phantam.fozminespoofapi.action.IBotAc
                 // Broadcast join message if configured
                 if (plugin.getConfigManager().isJoinLeaveMessageEnable()
                         && "custom".equalsIgnoreCase(plugin.getConfigManager().getJoinLeaveFormat())) {
-                    broadcaster.broadcastJoin(entity.getName());
+                    broadcaster.broadcastJoin(canonicalName);
                 }
 
                 // Execute post-login commands
@@ -150,18 +181,41 @@ public class SpawnBotAction implements org.phantam.fozminespoofapi.action.IBotAc
 
                 // Apply skin textures asynchronously if SkinManager is available
                 if (plugin.getSkinManager() != null) {
-                    plugin.getSkinManager().getSkinAsync(data.getName()).thenAccept(skinOpt -> {
-                        skinOpt.ifPresent(skin -> Bukkit.getScheduler().runTask(plugin, () -> {
-                            if (plugin.getFakePlayerManager().isBotOnline(data.getName())) {
-                                plugin.getBridge().updatePlayerSkin(data.getUuid(), skin.value(), skin.signature(), plugin.getConfigManager().isHideInTab());
+                    plugin.getSkinManager().getSkinAsync(canonicalName).thenAccept(skinOpt -> {
+                        skinOpt.ifPresent(skin -> runOnMainIfEnabled(() -> {
+                            if (plugin.isEnabled()
+                                    && plugin.getBridge() != null
+                                    && plugin.getFakePlayerManager() != null
+                                    && plugin.getFakePlayerManager().isBotOnline(canonicalName)) {
+                                Player updatedEntity = plugin.getBridge().updatePlayerSkinAndGet(
+                                        uuid,
+                                        skin.value(),
+                                        skin.signature(),
+                                        plugin.getConfigManager().isHideInTab()
+                                );
+                                if (updatedEntity != null) {
+                                    plugin.getFakePlayerManager().updateOnlineBotEntity(canonicalName, updatedEntity);
+                                }
                             }
                         }));
                     });
                 }
 
-                callback.accept(true);
+                safeAccept(callback, true);
             });
         });
+    }
+
+    private void runOnMainIfEnabled(Runnable task) {
+        if (plugin.isEnabled()) {
+            Bukkit.getScheduler().runTask(plugin, task);
+        }
+    }
+
+    private static void safeAccept(Consumer<Boolean> callback, boolean result) {
+        if (callback != null) {
+            callback.accept(result);
+        }
     }
 
     private Location getForceBotWorldLocation() {

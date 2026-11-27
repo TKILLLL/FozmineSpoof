@@ -7,17 +7,17 @@ import org.phantam.fozminespoofapi.utils.DebugLogger;
 
 import java.io.File;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 
 public class InteractiveMessageConfig {
 
     private final JavaPlugin plugin;
     private final File file;
-    private boolean enabled = true;
-    private final Map<String, InteractionConfig> interactions = new ConcurrentHashMap<>();
+    private volatile boolean enabled = true;
+    private volatile Map<String, InteractionConfig> interactions = Collections.emptyMap();
 
     public InteractiveMessageConfig(JavaPlugin plugin) {
         this.plugin = plugin;
@@ -30,7 +30,7 @@ public class InteractiveMessageConfig {
             ensureDefaultFileExists();
             YamlConfiguration config = YamlConfiguration.loadConfiguration(file);
 
-            this.enabled = config.getBoolean("enabled", true);
+            this.enabled = config.getBoolean("enable", config.getBoolean("enabled", true));
 
             Map<String, InteractionConfig> newMap = new LinkedHashMap<>();
             ConfigurationSection root = config.getConfigurationSection("chat-interactions");
@@ -64,12 +64,11 @@ public class InteractiveMessageConfig {
                 }
             }
 
-            interactions.clear();
-            interactions.putAll(newMap);
+            this.interactions = Collections.unmodifiableMap(newMap);
 
             DebugLogger.log(plugin.getLogger(),
                     "InteractiveMessageConfig: loaded %d chat interaction groups (Enabled: %b).",
-                    interactions.size(), enabled);
+                    this.interactions.size(), enabled);
 
         } catch (Exception e) {
             plugin.getLogger().severe("[InteractiveMessageConfig] Failed to load chats/interactive-messages.yml: " + e.getMessage());

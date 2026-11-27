@@ -47,8 +47,9 @@ public class KeepAliveTask extends BukkitRunnable {
         DebugLogger.logFine(plugin.getLogger(), "KeepAliveTask: running keep-alive cycle");
 
         try {
-            plugin.getBridge().sendKeepAlivePackets();
-            DebugLogger.logFine(plugin.getLogger(), "KeepAliveTask: keep-alive packets sent");
+            boolean hideTab = plugin.getConfigManager() != null && plugin.getConfigManager().isHideInTab();
+            plugin.getBridge().sendKeepAlivePackets(hideTab);
+            DebugLogger.logFine(plugin.getLogger(), "KeepAliveTask: keep-alive packets sent (hideTab=%s)", hideTab);
         } catch (Exception e) {
             plugin.getLogger().log(Level.WARNING,
                     "[KeepAliveTask] Error sending keep-alive packets: " + e.getMessage(), e);

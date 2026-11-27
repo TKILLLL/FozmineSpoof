@@ -40,8 +40,11 @@ public class ChatTickerTask extends BukkitRunnable {
 
     @Override
     public void run() {
+        if (!plugin.isEnabled()) {
+            return;
+        }
         try {
-            if (!chatConfig.isEnabled()) {
+            if (chatConfig == null || !chatConfig.isEnabled()) {
                 return;
             }
 
@@ -51,7 +54,9 @@ public class ChatTickerTask extends BukkitRunnable {
                 executeNormalChatCycle();
             }
         } finally {
-            scheduler.scheduleNextCycle();
+            if (plugin.isEnabled() && chatConfig != null && chatConfig.isEnabled()) {
+                scheduler.scheduleNextCycle();
+            }
         }
     }
 
@@ -83,19 +88,25 @@ public class ChatTickerTask extends BukkitRunnable {
         }
 
         // Probability check for initiating ambient banter
-        if (ThreadLocalRandom.current().nextDouble() > aiConfig.getAiToAiInitiateChance()) {
+        double initiateChance = aiConfig.getAiToAiInitiateChance();
+        if (initiateChance <= 0.0 || ThreadLocalRandom.current().nextDouble() >= initiateChance) {
             DebugLogger.log(plugin.getLogger(), "AiToAiCycle: Initiation probability roll failed.");
             return;
         }
 
         // Select candidate bots, strictly excluding the dedicated AI Help support bot
-        String helpBotName = aiConfig.isAiHelpEnabled() ? aiConfig.getAiHelpBotName() : "";
+        String configuredHelpBot = aiConfig.isAiHelpEnabled() ? aiConfig.getAiHelpBotName() : null;
+        String helpBotName = (configuredHelpBot != null) ? configuredHelpBot : "";
         List<Player> availableBots = botSelector.selectRandomBots(10).stream()
                 .filter(b -> helpBotName.isEmpty() || !b.getName().equalsIgnoreCase(helpBotName))
                 .collect(Collectors.toList());
 
         if (availableBots.size() < 2) {
             DebugLogger.log(plugin.getLogger(), "AiToAiCycle: Skipped. Need at least 2 non-support bots for conversation.");
+            return;
+        }
+
+        if (plugin.getAiChatProcessor() == null) {
             return;
         }
 

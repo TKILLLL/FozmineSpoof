@@ -8,7 +8,7 @@ import net.minecraft.server.network.CommonListenerCookie;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 
 /**
- * Custom packet listener for fake players.
+ * Custom packet listener for fake players in Minecraft 1.21.4.
  * Overrides send() to block all outgoing packets, preventing
  * any data from being transmitted over the fake connection.
  */

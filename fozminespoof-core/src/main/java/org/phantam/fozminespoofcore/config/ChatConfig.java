@@ -3,8 +3,6 @@ package org.phantam.fozminespoofcore.config;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.phantam.fozminespoofcore.utils.Range;
 
-import java.util.concurrent.ThreadLocalRandom;
-
 /**
  * Configuration holder for the chat system.
  * <p>
@@ -67,19 +65,14 @@ public class ChatConfig {
 
     public long getRandomIntervalTicks() {
         Range range = Range.parse(intervalMinutesStr, 2.0, 5.0);
-        double min = range.getMin();
-        double max = range.getMax();
-        double minutes = (min >= max) ? min : ThreadLocalRandom.current().nextDouble(min, max);
+        double minutes = range.getRandomValue();
         double seconds = Math.max(0.05, minutes * 60.0);
         return Math.max(1L, (long) (seconds * 20.0));
     }
 
     public int getRandomBotsPerInterval() {
         Range range = Range.parse(botsPerIntervalStr, 1.0, 2.0);
-        int min = (int) range.getMin();
-        int max = (int) range.getMax();
-        if (min >= max) return min;
-        return ThreadLocalRandom.current().nextInt(min, max + 1);
+        return Math.max(0, range.getRandomIntInclusive());
     }
 
     public long getRandomDelayTicks() {

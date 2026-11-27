@@ -2,41 +2,43 @@ package org.phantam.fozminespoofv1_20_6.network;
 
 import io.netty.channel.embedded.EmbeddedChannel;
 import net.minecraft.network.Connection;
+import net.minecraft.network.PacketListener;
 import net.minecraft.network.PacketSendListener;
+import net.minecraft.network.ProtocolInfo;
+import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.PacketFlow;
 
 import java.net.InetSocketAddress;
 
 /**
- * Fake NetworkManager that provides a virtual connection for fake players in 1.20.6.
- * Allows plugins (e.g., ProtocolLib) to interact with the bot as if it were a real player,
- * but prevents actual packet transmission over the wire.
+ * Fake NetworkManager that provides a virtual connection for fake players in Minecraft 1.20.6.
+ * Keeps isConnected() true while open so PlayerList.placeNewPlayer() completes cleanly,
+ * while safely dropping all outbound packets.
  */
 public class FakeNetworkManager extends Connection {
+
+    private volatile boolean closed = false;
 
     public FakeNetworkManager() {
         super(PacketFlow.SERVERBOUND);
 
-        this.channel = new EmbeddedChannel() {
-            @Override
-            public boolean isOpen() {
-                return false;
-            }
-
-            @Override
-            public boolean isActive() {
-                return false;
-            }
-        };
-
+        this.channel = new EmbeddedChannel();
         this.address = new InetSocketAddress("127.0.0.1", 25565);
         this.preparing = false;
     }
 
     @Override
     public boolean isConnected() {
-        return false;
+        return !this.closed && this.channel != null && this.channel.isOpen();
+    }
+
+    @Override
+    public <T extends PacketListener> void setupInboundProtocol(ProtocolInfo<T> protocol, T packetListener) {
+        super.setupInboundProtocol(protocol, packetListener);
+        if (this.channel instanceof EmbeddedChannel embedded) {
+            embedded.releaseOutbound();
+        }
     }
 
     @Override
@@ -46,16 +48,51 @@ public class FakeNetworkManager extends Connection {
 
     @Override
     public void send(Packet<?> packet, PacketSendListener listener) {
+        completeListener(listener);
+    }
+
+    @Override
+    public void send(Packet<?> packet, PacketSendListener listener, boolean flush) {
+        completeListener(listener);
+    }
+
+    private void completeListener(PacketSendListener listener) {
         if (listener != null) {
             try {
                 listener.onSuccess();
-            } catch (Exception ignored) {}
+            } catch (Exception ignored) {
+            }
         }
     }
 
     @Override
-    public void tick() {}
+    public void disconnect(Component reason) {
+        closeFakeChannel();
+    }
+
+    public void closeFakeChannel() {
+        this.closed = true;
+        if (this.channel instanceof EmbeddedChannel embedded) {
+            try {
+                embedded.finishAndReleaseAll();
+            } catch (Exception ignored) {
+            }
+        }
+        if (this.channel != null && this.channel.isOpen()) {
+            try {
+                this.channel.close();
+            } catch (Exception ignored) {
+            }
+        }
+    }
 
     @Override
-    public void handleDisconnection() {}
+    public void tick() {
+        // No tick logic needed
+    }
+
+    @Override
+    public void handleDisconnection() {
+        // No disconnection logic needed
+    }
 }

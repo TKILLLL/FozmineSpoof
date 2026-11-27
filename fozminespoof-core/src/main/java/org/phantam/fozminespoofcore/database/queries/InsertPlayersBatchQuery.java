@@ -24,15 +24,20 @@ public class InsertPlayersBatchQuery implements Query<Void> {
     public Void execute(Connection connection) throws SQLException {
         if (players == null || players.isEmpty()) return null;
 
-        String sql = "INSERT INTO " + tableName +
+        String sql = "INSERT INTO `" + tableName + "`" +
                 " (name, uuid, world, x, y, z, yaw, pitch, is_active) " +
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) " +
                 "ON DUPLICATE KEY UPDATE world=VALUES(world), x=VALUES(x), y=VALUES(y), z=VALUES(z), " +
                 "yaw=VALUES(yaw), pitch=VALUES(pitch), is_active=VALUES(is_active);";
 
+        boolean previousAutoCommit = connection.getAutoCommit();
         connection.setAutoCommit(false);
         try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            int batchSize = 0;
             for (FakePlayerData data : players) {
+                if (data == null || data.getName() == null || data.getUuid() == null || data.getWorldName() == null) {
+                    continue;
+                }
                 ps.setString(1, data.getName());
                 ps.setString(2, data.getUuid().toString());
                 ps.setString(3, data.getWorldName());
@@ -43,14 +48,29 @@ public class InsertPlayersBatchQuery implements Query<Void> {
                 ps.setFloat(8, data.getPitch());
                 ps.setBoolean(9, data.isActive());
                 ps.addBatch();
+                batchSize++;
             }
-            ps.executeBatch();
+            if (batchSize > 0) {
+                ps.executeBatch();
+            }
             connection.commit();
-            connection.setAutoCommit(true);
-        } catch (SQLException e) {
-            connection.rollback();
-            connection.setAutoCommit(true);
-            throw e;
+        } catch (SQLException | RuntimeException | Error t) {
+            try {
+                if (!connection.isClosed()) {
+                    connection.rollback();
+                }
+            } catch (SQLException rollbackEx) {
+                t.addSuppressed(rollbackEx);
+            }
+            throw t;
+        } finally {
+            try {
+                if (!connection.isClosed()) {
+                    connection.setAutoCommit(previousAutoCommit);
+                }
+            } catch (SQLException ignored) {
+                // Best-effort autoCommit restoration if connection was dropped
+            }
         }
         return null;
     }

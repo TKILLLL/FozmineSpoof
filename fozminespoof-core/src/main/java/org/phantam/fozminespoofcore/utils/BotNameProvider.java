@@ -1,6 +1,8 @@
 package org.phantam.fozminespoofcore.utils;
 
+import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -106,9 +108,11 @@ public final class BotNameProvider {
             "frieren", "himmel", "eisen", "heiter", "fern", "stark", "sein", "flamme", "serie", "lugner"
     );
 
-    private static final List<String> FILTERED_MINECRAFT_NAMES = MINECRAFT_NAMES.stream()
-            .filter(name -> name.length() >= 3 && name.length() <= 16 && name.matches("^[a-zA-Z0-9_]+$"))
-            .collect(Collectors.toList());
+    private static final List<String> FILTERED_MINECRAFT_NAMES = Collections.unmodifiableList(
+            MINECRAFT_NAMES.stream()
+                    .filter(name -> name.length() >= 3 && name.length() <= 16 && name.matches("^[a-zA-Z0-9_]+$"))
+                    .collect(Collectors.toList())
+    );
 
     private BotNameProvider() {
         throw new UnsupportedOperationException("Utility class");
@@ -119,8 +123,9 @@ public final class BotNameProvider {
     }
 
     public static String getNextAvailableName(Set<String> usedNamesLower) {
+        Set<String> used = (usedNamesLower != null) ? usedNamesLower : Collections.emptySet();
         for (String name : FILTERED_MINECRAFT_NAMES) {
-            if (!usedNamesLower.contains(name.toLowerCase())) {
+            if (!used.contains(name.toLowerCase(Locale.ROOT))) {
                 return name;
             }
         }
@@ -128,7 +133,7 @@ public final class BotNameProvider {
         int number = 1;
         while (true) {
             String botName = "Bot" + number;
-            if (!usedNamesLower.contains(botName.toLowerCase())) {
+            if (!used.contains(botName.toLowerCase(Locale.ROOT))) {
                 return botName;
             }
             number++;

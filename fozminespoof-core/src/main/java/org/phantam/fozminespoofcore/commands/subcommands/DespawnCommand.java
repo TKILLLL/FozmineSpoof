@@ -61,19 +61,22 @@ public class DespawnCommand implements SubCommand {
         MessageManager messages = plugin.getConfigManager().getMessages();
         DebugLogger.log(plugin.getLogger(), "DespawnCommand: despawning single bot %s", name);
 
-        if (!plugin.getFakePlayerManager().isBotOnline(name)) {
-            sender.sendMessage(messages.getMessage("bot.already-despawned").replace("%fakeplayer_name%", name));
-            DebugLogger.log(plugin.getLogger(), "DespawnCommand: bot %s already offline", name);
+        FakePlayerData cached = plugin.getFakePlayerManager().getBotData(name);
+        String canonicalName = (cached != null) ? cached.getName() : name;
+
+        if (!plugin.getFakePlayerManager().isBotOnline(canonicalName)) {
+            sender.sendMessage(messages.getMessage("bot.already-despawned").replace("%fakeplayer_name%", canonicalName));
+            DebugLogger.log(plugin.getLogger(), "DespawnCommand: bot %s already offline", canonicalName);
             return;
         }
 
-        boolean success = plugin.getFakePlayerManager().despawnBot(name);
+        boolean success = plugin.getFakePlayerManager().despawnBot(canonicalName);
         if (success) {
-            sender.sendMessage(messages.getMessage("bot.despawn-success").replace("%fakeplayer_name%", name));
-            DebugLogger.log(plugin.getLogger(), "DespawnCommand: bot %s despawned successfully", name);
+            sender.sendMessage(messages.getMessage("bot.despawn-success").replace("%fakeplayer_name%", canonicalName));
+            DebugLogger.log(plugin.getLogger(), "DespawnCommand: bot %s despawned successfully", canonicalName);
         } else {
-            sender.sendMessage(messages.getOnlyMessage("system.prefix") + "§cFailed to despawn " + name + ". Check console logs.");
-            DebugLogger.log(plugin.getLogger(), "DespawnCommand: bot %s despawn failed", name);
+            sender.sendMessage(messages.getOnlyMessage("system.prefix") + "§cFailed to despawn " + canonicalName + ". Check console logs.");
+            DebugLogger.log(plugin.getLogger(), "DespawnCommand: bot %s despawn failed", canonicalName);
         }
     }
 
@@ -82,6 +85,7 @@ public class DespawnCommand implements SubCommand {
 
         List<String> online = plugin.getFakePlayerManager().getOnlineBotsData().stream()
                 .map(FakePlayerData::getName)
+                .filter(Objects::nonNull)
                 .collect(Collectors.toList());
 
         DebugLogger.log(plugin.getLogger(), "DespawnCommand: despawn all, online bots=%d", online.size());
@@ -92,26 +96,29 @@ public class DespawnCommand implements SubCommand {
         }
 
         sender.sendMessage(messages.getOnlyMessage("system.prefix") +
-                "§eStarting despawn queue for §6" + online.size() + " §abots...");
+                "§eStarting despawn queue for §6" + online.size() + " §ebots...");
 
         Queue<String> queue = new LinkedList<>(online);
         processDespawnQueue(sender, queue, messages);
     }
 
     private void processDespawnQueue(CommandSender sender, Queue<String> queue, MessageManager messages) {
-        if (queue.isEmpty() || !plugin.isEnabled()) {
-            sender.sendMessage(messages.getOnlyMessage("system.prefix") + "§a| Despawn queue completed.");
-            DebugLogger.log(plugin.getLogger(), "DespawnCommand: despawn all completed");
+        if (!plugin.isEnabled()) {
             return;
         }
 
-        String next = queue.poll();
-        if (next != null && plugin.getFakePlayerManager().isBotOnline(next)) {
-            boolean success = plugin.getFakePlayerManager().despawnBot(next);
-            DebugLogger.logFine(plugin.getLogger(), "DespawnCommand: despawned %s, success=%s", next, success);
+        if (!queue.isEmpty()) {
+            String next = queue.poll();
+            if (next != null && plugin.getFakePlayerManager().isBotOnline(next)) {
+                boolean success = plugin.getFakePlayerManager().despawnBot(next);
+                DebugLogger.logFine(plugin.getLogger(), "DespawnCommand: despawned %s, success=%s", next, success);
+            }
         }
 
-        if (!queue.isEmpty()) {
+        if (queue.isEmpty()) {
+            sender.sendMessage(messages.getOnlyMessage("system.prefix") + "§a| Despawn queue completed.");
+            DebugLogger.log(plugin.getLogger(), "DespawnCommand: despawn all completed");
+        } else {
             long delayTicks = Math.max(1L, plugin.getConfigManager().getJoinQuitIntervalTicks());
             Bukkit.getScheduler().runTaskLater(plugin, () ->
                     processDespawnQueue(sender, queue, messages), delayTicks);
@@ -121,14 +128,14 @@ public class DespawnCommand implements SubCommand {
     @Override
     public List<String> tabComplete(CommandSender sender, String[] args) {
         if (args.length == 2) {
-            String input = args[1].toLowerCase();
+            String input = args[1].toLowerCase(Locale.ROOT);
             List<String> suggestions = new ArrayList<>();
             if ("*".startsWith(input)) suggestions.add("*");
 
-            suggestions.addAll(plugin.getFakePlayerManager().getAllDatabaseBots().stream()
+            suggestions.addAll(plugin.getFakePlayerManager().getOnlineBotsData().stream()
                     .map(FakePlayerData::getName)
-                    .filter(name -> plugin.getFakePlayerManager().isBotOnline(name))
-                    .filter(name -> name.toLowerCase().startsWith(input))
+                    .filter(Objects::nonNull)
+                    .filter(name -> name.toLowerCase(Locale.ROOT).startsWith(input))
                     .collect(Collectors.toList()));
             return suggestions;
         }

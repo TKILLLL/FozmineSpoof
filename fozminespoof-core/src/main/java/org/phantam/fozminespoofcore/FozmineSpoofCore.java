@@ -53,11 +53,12 @@ public class FozmineSpoofCore extends JavaPlugin {
     private AiChatProcessor aiChatProcessor;
     private AiHelperBotManager aiHelperBotManager;
     private SkinManager skinManager;
+    private PingJitterTask pingJitterTask;
 
     private BukkitTask keepAliveTaskHandle;
-    private BukkitTask tabUpdateTaskHandle;
     private BukkitTask pingJitterTaskHandle;
     private BukkitTask simulatorTaskHandle;
+    private volatile BukkitTask proxySyncTaskHandle;
 
     @Override
     public void onEnable() {
@@ -73,7 +74,7 @@ public class FozmineSpoofCore extends JavaPlugin {
 
             completePluginInitialization();
 
-        } catch (Exception e) {
+        } catch (Exception | LinkageError e) {
             DebugLogger.log(getLogger(), "FozmineSpoofCore: fatal error during enable: %s", e.getMessage());
             logConsole("&#EF4444✖ Fatal exception caught during startup procedure!");
             getLogger().log(Level.SEVERE, "[FozmineSpoofCore] Details: " + e.getMessage(), e);
@@ -114,18 +115,11 @@ public class FozmineSpoofCore extends JavaPlugin {
             registerExternalExtensions();
             logConsole("&#00F2FE[6/8] &#10B981AI Chat Engine & Commands registered.");
 
-            logConsole("&#00F2FE[7/8] &#3B82F6Starting KeepAlive, Tablist Sync, Ping Jitter and Proxy Schedulers...");
+            logConsole("&#00F2FE[7/8] &#3B82F6Starting KeepAlive, Ping Jitter, Simulator and Proxy Schedulers...");
             startKeepAliveTask();
-            startTabUpdateScheduler();
             startPingJitterScheduler();
             startSimulatorScheduler();
-
-            if (configManager.isDatabaseEnabled() && configManager.isProxyEnable()) {
-                startProxySyncTask();
-                logConsole("&#00F2FE[Proxy Bridge] &#10B981Proxy synchronization bridge successfully activated.");
-            } else {
-                logConsole("&#00F2FE[Proxy Bridge] &#9CA3AFProxy synchronization bridge is disabled.");
-            }
+            syncProxyTaskState();
 
             logConsole("&#00F2FE[7/8] &#10B981Background schedulers started.");
 
@@ -136,7 +130,7 @@ public class FozmineSpoofCore extends JavaPlugin {
 
             logConsole("&#10B981✔ FozmineSpoof System successfully enabled and fully operational!");
 
-        } catch (Exception e) {
+        } catch (Exception | LinkageError e) {
             DebugLogger.log(getLogger(), "FozmineSpoofCore: fatal error during feature load: %s", e.getMessage());
             logConsole("&#EF4444✖ Fatal exception caught during feature initialization!");
             getLogger().log(Level.SEVERE, "[FozmineSpoofCore] Details: " + e.getMessage(), e);
@@ -153,10 +147,6 @@ public class FozmineSpoofCore extends JavaPlugin {
             keepAliveTaskHandle.cancel();
             keepAliveTaskHandle = null;
         }
-        if (tabUpdateTaskHandle != null) {
-            tabUpdateTaskHandle.cancel();
-            tabUpdateTaskHandle = null;
-        }
         if (pingJitterTaskHandle != null) {
             pingJitterTaskHandle.cancel();
             pingJitterTaskHandle = null;
@@ -165,6 +155,7 @@ public class FozmineSpoofCore extends JavaPlugin {
             simulatorTaskHandle.cancel();
             simulatorTaskHandle = null;
         }
+        stopProxySyncTask();
 
         if (this.chatScheduler != null) {
             try {
@@ -175,6 +166,17 @@ public class FozmineSpoofCore extends JavaPlugin {
             }
         }
 
+        if (this.botLifecycleManager != null) {
+            try {
+                this.botLifecycleManager.shutdown();
+            } catch (Exception e) {
+                DebugLogger.log(getLogger(), "FozmineSpoofCore: error shutting down lifecycle manager: %s", e.getMessage());
+            }
+        }
+
+        // Cancel any remaining repeating/delayed/async tasks owned by this plugin before tearing down bots & DB
+        Bukkit.getScheduler().cancelTasks(this);
+
         if (this.fakePlayerManager != null) {
             try {
                 this.fakePlayerManager.despawnAllOnShutdown();
@@ -184,11 +186,29 @@ public class FozmineSpoofCore extends JavaPlugin {
             }
         }
 
+        if (this.rankWeightManager != null) {
+            try {
+                this.rankWeightManager.clearAll();
+            } catch (Exception e) {
+                DebugLogger.log(getLogger(), "FozmineSpoofCore: error clearing rank attachments: %s", e.getMessage());
+            }
+        }
+
+        if (this.skinManager != null) {
+            try {
+                this.skinManager.shutdown();
+            } catch (Exception e) {
+                DebugLogger.log(getLogger(), "FozmineSpoofCore: error shutting down skin manager: %s", e.getMessage());
+            }
+        }
+
         if (this.database != null) {
             try {
                 this.database.close();
                 logConsole("&#00F2FE  ▪ &#10B981Database connection safely closed.");
-            } catch (Exception ignored) {}
+            } catch (Exception e) {
+                getLogger().log(Level.WARNING, "[FozmineSpoofCore] Error closing database: " + e.getMessage(), e);
+            }
         }
 
         if (FozmineSpoofProvider.isRegistered()) {
@@ -227,8 +247,8 @@ public class FozmineSpoofCore extends JavaPlugin {
         this.aiPersonalityManager = new AiPersonalityManager(this);
         this.aiChatProcessor = new AiChatProcessor(this, this.aiConfig, this.aiPersonalityManager);
 
+        // Initial helper bot spawn is deferred until BotLifecycleManager finishes loading the DB cache
         this.aiHelperBotManager = new AiHelperBotManager(this, aiConfig);
-        this.aiHelperBotManager.updateHelperBot();
 
         this.chatScheduler = new ChatScheduler(
                 this,
@@ -253,7 +273,7 @@ public class FozmineSpoofCore extends JavaPlugin {
         );
         getServer().getPluginManager().registerEvents(interactiveListener, this);
         getServer().getPluginManager().registerEvents(new ChatTabCompleteListener(this), this);
-        getServer().getPluginManager().registerEvents(new ServerListPingListener(this), this);
+        ServerListPingListener.registerIfSupported(this);
 
         AiChatListener aiListener = new AiChatListener(
                 this,
@@ -289,44 +309,15 @@ public class FozmineSpoofCore extends JavaPlugin {
         keepAliveTaskHandle = new KeepAliveTask(this).runTaskTimer(this, 100L, 200L);
     }
 
-    private void startTabUpdateScheduler() {
-        if (tabUpdateTaskHandle != null) {
-            tabUpdateTaskHandle.cancel();
-        }
-        tabUpdateTaskHandle = new org.bukkit.scheduler.BukkitRunnable() {
-            @Override
-            public void run() {
-                if (fakePlayerManager == null || fakePlayerManager.getOnlineBotsData().isEmpty()) {
-                    return;
-                }
-
-                boolean hideTab = configManager.isHideInTab();
-
-                fakePlayerManager.getOnlineBotsData().forEach(botData -> {
-                    String botName = botData.getName();
-                    org.bukkit.entity.Player botEntity = fakePlayerManager.getOnlineBotEntity(botName);
-                    if (botEntity == null) return;
-
-                    Bukkit.getScheduler().runTask(FozmineSpoofCore.this, () -> {
-                        if (fakePlayerManager.isBotOnline(botName)) {
-                            if (hideTab) {
-                                botEntity.setPlayerListName(null);
-                            } else {
-                                botEntity.setPlayerListName(ColorUtils.colorize(botName));
-                            }
-                        }
-                    });
-                });
-            }
-        }.runTaskTimerAsynchronously(this, 100L, 100L);
-    }
-
     private void startPingJitterScheduler() {
         if (pingJitterTaskHandle != null) {
             pingJitterTaskHandle.cancel();
         }
-        PingJitterTask task = new PingJitterTask(this);
-        pingJitterTaskHandle = task.runTaskTimer(this, 100L, 60L);
+        this.pingJitterTask = new PingJitterTask(this);
+        if (this.fakePlayerManager != null) {
+            this.fakePlayerManager.setPingJitterTask(this.pingJitterTask);
+        }
+        pingJitterTaskHandle = this.pingJitterTask.runTaskTimer(this, 100L, 60L);
     }
 
     private void startSimulatorScheduler() {
@@ -337,14 +328,32 @@ public class FozmineSpoofCore extends JavaPlugin {
         simulatorTaskHandle = simulator.runTaskTimer(this, 12000L, 18000L);
     }
 
-    private void startProxySyncTask() {
-        if (this.configManager.isProxyEnable()) {
-            int initialDelaySeconds = this.configManager.getProxyUpdateInterval();
-            new ProxySyncTask(this, this.database, this.configManager)
-                    .runTaskLaterAsynchronously(this, initialDelaySeconds * 20L);
-            logConsole("&#00F2FE  ▪ &#10B981Proxy Synchronization Bridge Enabled (Sync Interval: " + initialDelaySeconds + "s).");
+    /**
+     * Synchronizes the proxy synchronization scheduler with the current configuration.
+     * Safe to invoke both during startup and on {@code /spoof reload}.
+     */
+    public synchronized void syncProxyTaskState() {
+        if (this.configManager != null && this.configManager.isProxyEnable() && this.database != null) {
+            if (this.proxySyncTaskHandle == null || this.proxySyncTaskHandle.isCancelled()) {
+                int initialDelaySeconds = this.configManager.getProxyUpdateInterval();
+                this.proxySyncTaskHandle = new ProxySyncTask(
+                        this,
+                        this.database,
+                        this.configManager,
+                        nextHandle -> this.proxySyncTaskHandle = nextHandle
+                ).runTaskLaterAsynchronously(this, Math.max(20L, initialDelaySeconds * 20L));
+                logConsole("&#00F2FE[Proxy Bridge] &#10B981Proxy synchronization bridge enabled (Sync Interval: " + initialDelaySeconds + "s).");
+            }
         } else {
-            logConsole("&#00F2FE  ▪ &#9CA3AFProxy Synchronization Bridge Disabled.");
+            stopProxySyncTask();
+            logConsole("&#00F2FE[Proxy Bridge] &#9CA3AFProxy synchronization bridge is disabled.");
+        }
+    }
+
+    private synchronized void stopProxySyncTask() {
+        if (this.proxySyncTaskHandle != null) {
+            this.proxySyncTaskHandle.cancel();
+            this.proxySyncTaskHandle = null;
         }
     }
 
@@ -391,4 +400,5 @@ public class FozmineSpoofCore extends JavaPlugin {
     public AiChatProcessor getAiChatProcessor() { return aiChatProcessor; }
     public AiHelperBotManager getAiHelperBotManager() { return aiHelperBotManager; }
     public SkinManager getSkinManager() { return skinManager; }
+    public PingJitterTask getPingJitterTask() { return pingJitterTask; }
 }

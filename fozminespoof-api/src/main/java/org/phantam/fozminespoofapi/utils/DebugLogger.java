@@ -1,5 +1,6 @@
 package org.phantam.fozminespoofapi.utils;
 
+import java.util.IllegalFormatException;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -9,7 +10,7 @@ import java.util.logging.Logger;
  */
 public final class DebugLogger {
 
-    private static boolean debugEnabled = false;
+    private static volatile boolean debugEnabled = false;
 
     private DebugLogger() {
         throw new UnsupportedOperationException("Utility class");
@@ -22,7 +23,7 @@ public final class DebugLogger {
      * @param message the message to log
      */
     public static void log(Logger logger, String message) {
-        if (debugEnabled) {
+        if (debugEnabled && logger != null) {
             logger.log(Level.INFO, "[DEBUG] " + message);
         }
     }
@@ -35,8 +36,8 @@ public final class DebugLogger {
      * @param args   the arguments for the format string
      */
     public static void log(Logger logger, String format, Object... args) {
-        if (debugEnabled) {
-            logger.log(Level.INFO, "[DEBUG] " + String.format(format, args));
+        if (debugEnabled && logger != null) {
+            logger.log(Level.INFO, "[DEBUG] " + safeFormat(format, args));
         }
     }
 
@@ -47,7 +48,7 @@ public final class DebugLogger {
      * @param message the message to log
      */
     public static void logFine(Logger logger, String message) {
-        if (debugEnabled) {
+        if (debugEnabled && logger != null) {
             logger.log(Level.FINE, "[DEBUG] " + message);
         }
     }
@@ -60,8 +61,19 @@ public final class DebugLogger {
      * @param args   the arguments for the format string
      */
     public static void logFine(Logger logger, String format, Object... args) {
-        if (debugEnabled) {
-            logger.log(Level.FINE, "[DEBUG] " + String.format(format, args));
+        if (debugEnabled && logger != null) {
+            logger.log(Level.FINE, "[DEBUG] " + safeFormat(format, args));
+        }
+    }
+
+    private static String safeFormat(String format, Object... args) {
+        if (format == null) {
+            return "null";
+        }
+        try {
+            return String.format(format, args);
+        } catch (IllegalFormatException e) {
+            return format;
         }
     }
 

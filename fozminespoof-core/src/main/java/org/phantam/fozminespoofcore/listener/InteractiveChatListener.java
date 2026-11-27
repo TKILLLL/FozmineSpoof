@@ -1,31 +1,42 @@
 package org.phantam.fozminespoofcore.listener;
 
 import org.bukkit.Bukkit;
+import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.AsyncPlayerChatEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
-import org.phantam.fozminespoofapi.utils.DebugLogger;
+import org.phantam.fozminespoofapi.model.FakePlayerData;
 import org.phantam.fozminespoofcore.FozmineSpoofCore;
 import org.phantam.fozminespoofcore.chat.BotChatProcessor;
 import org.phantam.fozminespoofcore.chat.BotSelector;
 import org.phantam.fozminespoofcore.chat.TranslatorService;
+import org.phantam.fozminespoofcore.config.ChatConfig;
 import org.phantam.fozminespoofcore.config.InteractionConfig;
 import org.phantam.fozminespoofcore.utils.StringUtils;
 
 import java.time.ZoneId;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
 
 public class InteractiveChatListener implements Listener {
 
     private final FozmineSpoofCore plugin;
+    @SuppressWarnings("unused")
     private final BotSelector botSelector;
     private final BotChatProcessor chatProcessor;
+    @SuppressWarnings("unused")
     private final TranslatorService translator;
 
     private final Map<String, Long> globalCooldowns = new ConcurrentHashMap<>();
@@ -42,7 +53,11 @@ public class InteractiveChatListener implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onPlayerChat(AsyncPlayerChatEvent event) {
-        var chatConfig = plugin.getConfigManager().getChatConfig();
+        if (!plugin.isEnabled()) {
+            return;
+        }
+
+        ChatConfig chatConfig = plugin.getConfigManager().getChatConfig();
         if (chatConfig == null || !chatConfig.isEnabled() || "ai".equalsIgnoreCase(chatConfig.getMode())) {
             return;
         }
@@ -56,7 +71,9 @@ public class InteractiveChatListener implements Listener {
         if (player == null) return;
 
         String name = player.getName();
-        if (player.hasMetadata("NPC") || plugin.getFakePlayerManager().isBotOnline(name)) {
+        if ((plugin.getBridge() != null && plugin.getBridge().isFakePlayer(player.getUniqueId()))
+                || player.hasMetadata("NPC")
+                || plugin.getFakePlayerManager().isBotOnline(name)) {
             return;
         }
 
@@ -68,16 +85,10 @@ public class InteractiveChatListener implements Listener {
 
         long now = System.currentTimeMillis();
         UUID playerUuid = player.getUniqueId();
-        ZoneId zoneId = ZoneId.of("Asia/Ho_Chi_Minh");
+        ZoneId zoneId = resolveActiveZoneId();
 
-        // Tìm bot được nhắc đến bằng Word Boundary
+        // Thread-safe bot mention detection via FakePlayerRegistry snapshot (no off-thread Bukkit.getOnlinePlayers())
         Player targetedBot = findMentionedBot(rawMessage);
-
-        String targetLang = chatConfig.getTranslationTarget();
-        String provider = chatConfig.getTranslationProvider();
-        String apiKey = chatConfig.getTranslationApiKey();
-
-        boolean translateEnabled = !"none".equalsIgnoreCase(targetLang) && !"none".equalsIgnoreCase(provider);
 
         for (InteractionConfig interaction : interactiveConfig.getInteractions()) {
             String interactionKey = interaction.getKey();
@@ -86,53 +97,39 @@ public class InteractiveChatListener implements Listener {
                 continue;
             }
 
-            // Chuẩn bị chuỗi test: thay tên bot bằng Token định danh
             String testMessage = cleanedMessage;
             if (targetedBot != null) {
                 String cleanBotName = StringUtils.cleanMessage(targetedBot.getName());
-                testMessage = Pattern.compile("\\b" + Pattern.quote(cleanBotName) + "\\b", Pattern.CASE_INSENSITIVE)
-                        .matcher(testMessage)
-                        .replaceAll(InteractionConfig.BOT_TOKEN);
+                if (!cleanBotName.isEmpty()) {
+                    testMessage = Pattern.compile("\\b" + Pattern.quote(cleanBotName) + "\\b", Pattern.CASE_INSENSITIVE)
+                            .matcher(testMessage)
+                            .replaceAll(InteractionConfig.BOT_TOKEN);
+                }
             }
 
             if (!interaction.matches(testMessage)) {
                 continue;
             }
 
-            // Cooldowns
-            long lastGlobal = globalCooldowns.getOrDefault(interactionKey, 0L);
-            if (now - lastGlobal < interaction.getGlobalCooldownMs()) {
-                continue;
-            }
-
-            Map<String, Long> pCooldowns = playerCooldowns.computeIfAbsent(playerUuid, k -> new ConcurrentHashMap<>());
-            long lastPlayer = pCooldowns.getOrDefault(interactionKey, 0L);
-            if (now - lastPlayer < interaction.getPerPlayerCooldownMs()) {
-                continue;
-            }
-
-            // Probability Chance Roll
-            if (!interaction.rollsChance()) {
-                continue;
-            }
-
-            globalCooldowns.put(interactionKey, now);
-            pCooldowns.put(interactionKey, now);
-
+            // Validate non-empty replies & bots BEFORE consuming cooldowns
             List<String> replies = interaction.getReplies();
             if (replies == null || replies.isEmpty()) {
                 continue;
             }
 
-            List<Player> speakingBots = new ArrayList<>();
-            if (targetedBot != null) {
-                speakingBots.add(targetedBot);
-            } else {
-                List<Player> selected = botSelector.selectRandomBots(interaction.getMaxBurst());
-                speakingBots.addAll(selected);
+            List<Player> speakingBots = selectSpeakingBots(targetedBot, interaction.getMaxBurst());
+            if (speakingBots.isEmpty()) {
+                continue;
             }
 
-            if (speakingBots.isEmpty()) {
+            // Probability chance roll before touching cooldown maps
+            if (!interaction.rollsChance()) {
+                continue;
+            }
+
+            // Atomic cooldown acquisition across concurrent async chat threads
+            if (!tryAcquireCooldowns(interactionKey, playerUuid, now,
+                    interaction.getGlobalCooldownMs(), interaction.getPerPlayerCooldownMs())) {
                 continue;
             }
 
@@ -142,23 +139,36 @@ public class InteractiveChatListener implements Listener {
                 String reply = selectDeduplicatedReply(playerUuid, replies, now);
                 if (reply == null) continue;
 
-                String translatedReply = reply;
-                if (translateEnabled) {
-                    translatedReply = translateReply(reply, targetLang, provider, apiKey);
-                }
-
-                String formattedReply = translatedReply
+                String botName = bot.getName();
+                String previewForTypingDelay = reply
                         .replace("[name]", name)
                         .replace("%name%", name)
-                        .replace("[bot]", bot.getName())
-                        .replace("%bot%", bot.getName());
+                        .replace("[bot]", botName)
+                        .replace("%bot%", botName);
 
-                long totalDelayTicks = interaction.getTypingDelayTicks(formattedReply) + baseStaggerTicks;
+                Map<String, String> placeholders = Map.of(
+                        "[name]", name,
+                        "%name%", name,
+                        "[bot]", botName,
+                        "%bot%", botName
+                );
 
+                long totalDelayTicks = Math.max(1L, interaction.getTypingDelayTicks(previewForTypingDelay) + baseStaggerTicks);
+
+                if (!plugin.isEnabled()) {
+                    return;
+                }
+
+                // Do NOT run blocking HTTP translation inside AsyncPlayerChatEvent;
+                // BotChatProcessor performs a single async translation before substituting placeholders.
                 Bukkit.getScheduler().runTaskLater(plugin, () -> {
-                    if (!player.isOnline()) return;
-                    if (!bot.isOnline() || !plugin.getFakePlayerManager().isBotOnline(bot.getName())) return;
-                    chatProcessor.processChatAsync(bot, formattedReply, plugin.getConfigManager().getChatConfig());
+                    if (!plugin.isEnabled() || !player.isOnline()) return;
+                    if (!bot.isOnline() || !plugin.getFakePlayerManager().isBotOnline(botName)) return;
+                    ChatConfig latestChatConfig = plugin.getConfigManager().getChatConfig();
+                    if (latestChatConfig == null || !latestChatConfig.isEnabled() || "ai".equalsIgnoreCase(latestChatConfig.getMode())) {
+                        return;
+                    }
+                    chatProcessor.processChatAsync(bot, reply, latestChatConfig, placeholders);
                 }, totalDelayTicks);
 
                 baseStaggerTicks += ThreadLocalRandom.current().nextLong(10L, 25L);
@@ -175,28 +185,128 @@ public class InteractiveChatListener implements Listener {
         playerReplyCache.remove(uuid);
     }
 
+    private boolean tryAcquireCooldowns(String interactionKey, UUID playerUuid, long now,
+                                        long globalCdMs, long perPlayerCdMs) {
+        Map<String, Long> pCooldowns = playerCooldowns.computeIfAbsent(playerUuid, k -> new ConcurrentHashMap<>());
+
+        // Atomically check & claim per-player cooldown first
+        AtomicBoolean playerAllowed = new AtomicBoolean(false);
+        Long previousPlayerTs = pCooldowns.get(interactionKey);
+        pCooldowns.compute(interactionKey, (k, last) -> {
+            if (last != null && now - last < perPlayerCdMs) {
+                return last;
+            }
+            playerAllowed.set(true);
+            return now;
+        });
+        if (!playerAllowed.get()) {
+            return false;
+        }
+
+        // Atomically check & claim global cooldown; roll back per-player claim if global is active
+        AtomicBoolean globalAllowed = new AtomicBoolean(false);
+        globalCooldowns.compute(interactionKey, (k, last) -> {
+            if (last != null && now - last < globalCdMs) {
+                return last;
+            }
+            globalAllowed.set(true);
+            return now;
+        });
+        if (!globalAllowed.get()) {
+            if (previousPlayerTs == null) {
+                pCooldowns.remove(interactionKey, now);
+            } else {
+                pCooldowns.replace(interactionKey, now, previousPlayerTs);
+            }
+            return false;
+        }
+        return true;
+    }
+
+    private List<Player> selectSpeakingBots(Player targetedBot, int maxBurst) {
+        if (targetedBot != null) {
+            return List.of(targetedBot);
+        }
+        if (maxBurst <= 0) {
+            return Collections.emptyList();
+        }
+        Collection<FakePlayerData> onlineBots = plugin.getFakePlayerManager().getOnlineBotsData();
+        if (onlineBots == null || onlineBots.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<Player> candidates = new ArrayList<>();
+        for (FakePlayerData data : onlineBots) {
+            if (data == null || data.getName() == null) continue;
+            Player entity = plugin.getFakePlayerManager().getOnlineBotEntity(data.getName());
+            if (entity != null && entity.isOnline()) {
+                candidates.add(entity);
+            }
+        }
+        if (candidates.isEmpty()) {
+            return Collections.emptyList();
+        }
+        Collections.shuffle(candidates);
+        return new ArrayList<>(candidates.subList(0, Math.min(maxBurst, candidates.size())));
+    }
+
     /**
-     * Tìm bot được nhắc đến chính xác 100% bằng Word Boundary (VD: "@Steve", "Steve:", "Steve")
+     * Thread-safe bot mention matching using FakePlayerRegistry snapshots.
      */
     private Player findMentionedBot(String rawMessage) {
         if (rawMessage == null || rawMessage.isBlank()) return null;
 
-        for (Player online : Bukkit.getOnlinePlayers()) {
-            if (!plugin.getFakePlayerManager().isBotOnline(online.getName())) continue;
+        Collection<FakePlayerData> onlineBots = plugin.getFakePlayerManager().getOnlineBotsData();
+        if (onlineBots == null || onlineBots.isEmpty()) return null;
 
-            String botName = online.getName();
+        for (FakePlayerData data : onlineBots) {
+            if (data == null || data.getName() == null || data.getName().isBlank()) continue;
+            String botName = data.getName();
 
-            // 1. Kiểm tra tag trực tiếp: @BotName
-            if (Pattern.compile("(?:^|\\s+)@" + Pattern.quote(botName) + "(?:$|\\s+|[.,:!?])", Pattern.CASE_INSENSITIVE).matcher(rawMessage).find()) {
-                return online;
-            }
-
-            // 2. Kiểm tra tên bot đứng độc lập dưới dạng một từ riêng biệt
-            if (Pattern.compile("\\b" + Pattern.quote(botName) + "\\b", Pattern.CASE_INSENSITIVE).matcher(rawMessage).find()) {
-                return online;
+            if (Pattern.compile("(?:^|\\s+)@" + Pattern.quote(botName) + "(?:$|\\s+|[.,:!?])", Pattern.CASE_INSENSITIVE)
+                    .matcher(rawMessage).find()
+                    || Pattern.compile("\\b" + Pattern.quote(botName) + "\\b", Pattern.CASE_INSENSITIVE)
+                    .matcher(rawMessage).find()) {
+                Player entity = plugin.getFakePlayerManager().getOnlineBotEntity(botName);
+                if (entity != null && entity.isOnline()) {
+                    return entity;
+                }
             }
         }
         return null;
+    }
+
+    private ZoneId resolveActiveZoneId() {
+        try {
+            FileConfiguration cfg = plugin.getConfig();
+            if (cfg != null) {
+                String configured = cfg.getString("fluctuations.timezone", "");
+                if (configured != null && !configured.isBlank()) {
+                    return parseZoneId(configured);
+                }
+            }
+        } catch (Exception ignored) {
+            // Fall through to system default
+        }
+        return ZoneId.systemDefault();
+    }
+
+    static ZoneId parseZoneId(String zoneStr) {
+        if (zoneStr == null || zoneStr.isBlank() || "system".equalsIgnoreCase(zoneStr.trim())) {
+            return ZoneId.systemDefault();
+        }
+        String normalized = zoneStr.trim();
+        if ("vietnam".equalsIgnoreCase(normalized) || "vn".equalsIgnoreCase(normalized)) {
+            return ZoneId.of("Asia/Ho_Chi_Minh");
+        }
+        try {
+            return ZoneId.of(normalized);
+        } catch (Exception e) {
+            try {
+                return ZoneId.of("GMT" + (normalized.startsWith("+") || normalized.startsWith("-") ? normalized : "+" + normalized));
+            } catch (Exception ex) {
+                return ZoneId.systemDefault();
+            }
+        }
     }
 
     private String selectDeduplicatedReply(UUID playerUuid, List<String> replies, long now) {
@@ -207,7 +317,7 @@ public class InteractiveChatListener implements Listener {
 
         List<String> fresh = new ArrayList<>();
         for (String r : replies) {
-            if (!cache.containsKey(r.toLowerCase())) {
+            if (r != null && !cache.containsKey(r.toLowerCase(Locale.ROOT))) {
                 fresh.add(r);
             }
         }
@@ -216,23 +326,9 @@ public class InteractiveChatListener implements Listener {
                 ? replies.get(ThreadLocalRandom.current().nextInt(replies.size()))
                 : fresh.get(ThreadLocalRandom.current().nextInt(fresh.size()));
 
-        cache.put(chosen.toLowerCase(), now);
-        return chosen;
-    }
-
-    private String translateReply(String reply, String targetLang, String provider, String apiKey) {
-        if (reply == null || reply.isEmpty()) return reply;
-        if (targetLang == null || targetLang.equalsIgnoreCase("none")) return reply;
-        if (provider == null || provider.equalsIgnoreCase("none")) return reply;
-
-        String token = "__NAME__";
-        String withToken = reply.replace("[name]", token).replace("%name%", token);
-
-        String translated = translator.translate(withToken, targetLang, provider, apiKey);
-        if (translated == null || translated.isEmpty()) {
-            return reply;
+        if (chosen != null) {
+            cache.put(chosen.toLowerCase(Locale.ROOT), now);
         }
-
-        return translated.replace(token, "[name]");
+        return chosen;
     }
 }

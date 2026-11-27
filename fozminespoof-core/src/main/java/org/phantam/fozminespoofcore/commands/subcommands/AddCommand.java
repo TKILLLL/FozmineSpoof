@@ -64,10 +64,7 @@ public class AddCommand implements SubCommand {
             return;
         }
 
-        boolean exists = plugin.getFakePlayerManager().getAllDatabaseBots().stream()
-                .anyMatch(bot -> bot.getName().equalsIgnoreCase(name));
-
-        if (exists) {
+        if (plugin.getFakePlayerManager().getBotData(name) != null) {
             sender.sendMessage(messages.getMessage("bot.already-exists").replace("%fakeplayer_name%", name));
             DebugLogger.log(plugin.getLogger(), "AddCommand: bot %s already exists", name);
             return;
@@ -82,7 +79,7 @@ public class AddCommand implements SubCommand {
 
         boolean success = plugin.getFakePlayerManager().addBot(name, location);
         if (!success) {
-            sender.sendMessage(messages.getOnlyMessage("system.prefix") + "§cFailed to add bot. Invalid name format.");
+            sender.sendMessage(messages.getOnlyMessage("system.prefix") + "§cFailed to add bot. Invalid name format or already exists.");
             return;
         }
 
@@ -91,12 +88,16 @@ public class AddCommand implements SubCommand {
                 .replace("%fakeplayer_name%", name)
                 .replace("%world%", worldName));
 
-        DebugLogger.log(plugin.getLogger(), "AddCommand: added bot %s at %s,%s,%s in %s",
-                name, location.getBlockX(), location.getBlockY(), location.getBlockZ(), worldName);
+        var stored = plugin.getFakePlayerManager().getBotData(name);
+        int x = stored != null ? (int) stored.getX() : 0;
+        int y = stored != null ? (int) stored.getY() : 64;
+        int z = stored != null ? (int) stored.getZ() : 0;
+
+        DebugLogger.log(plugin.getLogger(), "AddCommand: added bot %s at %d,%d,%d in %s",
+                name, x, y, z, worldName);
 
         if (plugin.getConfigManager().isDebug()) {
-            sender.sendMessage(" §7▪ Location: §b" + (int) location.getX() + "§7, §b" +
-                    (int) location.getY() + "§7, §b" + (int) location.getZ());
+            sender.sendMessage(" §7▪ Location: §b" + x + "§7, §b" + y + "§7, §b" + z);
             sender.sendMessage(" §7▪ Tip: Use §e/spoof spawn " + name + " §7to activate 3D model.");
         }
     }

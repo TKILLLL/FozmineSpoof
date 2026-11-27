@@ -8,7 +8,9 @@ import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.logging.Logger;
 import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
 
 /**
  * High-accuracy interaction trigger configuration.
@@ -16,6 +18,7 @@ import java.util.regex.Pattern;
  */
 public class InteractionConfig {
 
+    private static final Logger LOGGER = Logger.getLogger(InteractionConfig.class.getName());
     public static final String BOT_TOKEN = "__BOT_MENTION__";
 
     private final String key;
@@ -62,82 +65,134 @@ public class InteractionConfig {
                 if (trig == null || trig.isBlank()) continue;
                 try {
                     compiled.add(Pattern.compile(trig, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE));
-                } catch (Exception ignored) {}
+                } catch (PatternSyntaxException e) {
+                    LOGGER.warning("[InteractionConfig] Invalid regex trigger '" + trig + "' in '" + key + "': " + e.getMessage());
+                }
             }
         } else {
             for (String trig : this.rawTriggers) {
                 if (trig == null || trig.isBlank()) continue;
 
-                // Xử lý riêng biệt trigger Tag [bot]
+                // Dedicated handling for [bot] tag triggers
                 if (trig.contains("[bot]")) {
-                    String patternStr = trig
-                            .replace("*[bot]*", ".*\\b" + BOT_TOKEN + "\\b.*")
-                            .replace("[bot]*", "\\b" + BOT_TOKEN + "\\b.*")
-                            .replace("*[bot]", ".*\\b" + BOT_TOKEN + "\\b")
-                            .replace("[bot]", "\\b" + BOT_TOKEN + "\\b");
-                    compiled.add(Pattern.compile(patternStr, Pattern.CASE_INSENSITIVE));
+                    Pattern botPattern = compileBotTrigger(trig, key);
+                    if (botPattern != null) {
+                        compiled.add(botPattern);
+                    }
                     continue;
                 }
 
-                // Plain trigger không có Wildcard -> Yêu cầu Word Boundary chính xác
+                // Plain trigger without wildcard -> exact word/phrase boundary
                 if (!trig.contains("*")) {
                     String cleaned = StringUtils.cleanMessage(trig);
                     if (!cleaned.isBlank()) {
                         plain.add(cleaned);
-                        // Bắt buộc đứng độc lập như 1 từ hoặc cụm từ hoàn chỉnh
-                        compiled.add(Pattern.compile("(?:^|\\s+)" + Pattern.quote(cleaned) + "(?:$|\\s+)", Pattern.CASE_INSENSITIVE));
+                        compiled.add(Pattern.compile("(?:^|\\s+)" + Pattern.quote(cleaned) + "(?:$|\\s+)",
+                                Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE));
                     }
                     continue;
                 }
 
-                // Xử lý Wildcard * với toán tử OR (|)
-                boolean startsWildcard = trig.startsWith("*");
-                boolean endsWildcard = trig.endsWith("*");
-                String[] parts = trig.split("\\*");
-
-                StringBuilder sb = new StringBuilder();
-                if (startsWildcard) {
-                    sb.append(".*");
-                } else {
-                    sb.append("(?:^|\\s+)");
+                // Wildcard * trigger with optional OR (|)
+                Pattern wildcardPattern = compileWildcardTrigger(trig, key);
+                if (wildcardPattern != null) {
+                    compiled.add(wildcardPattern);
                 }
-
-                List<String> validParts = new ArrayList<>();
-                for (String part : parts) {
-                    if (!part.isBlank()) validParts.add(part);
-                }
-
-                for (int i = 0; i < validParts.size(); i++) {
-                    String part = validParts.get(i);
-                    if (part.contains("|")) {
-                        String[] orParts = part.split("\\|");
-                        sb.append("(?:");
-                        for (int j = 0; j < orParts.length; j++) {
-                            sb.append(Pattern.quote(StringUtils.cleanMessage(orParts[j])));
-                            if (j < orParts.length - 1) sb.append("|");
-                        }
-                        sb.append(")");
-                    } else {
-                        sb.append(Pattern.quote(StringUtils.cleanMessage(part)));
-                    }
-
-                    if (i < validParts.size() - 1) {
-                        sb.append(".*");
-                    }
-                }
-
-                if (endsWildcard) {
-                    sb.append(".*");
-                } else {
-                    sb.append("(?:$|\\s+)");
-                }
-
-                compiled.add(Pattern.compile(sb.toString(), Pattern.CASE_INSENSITIVE));
             }
         }
 
         this.triggerPatterns = List.copyOf(compiled);
         this.cleanPlainTriggers = List.copyOf(plain);
+    }
+
+    private static Pattern compileBotTrigger(String trig, String key) {
+        try {
+            boolean startsWildcard = trig.startsWith("*");
+            boolean endsWildcard = trig.endsWith("*");
+            String[] wildcardParts = trig.split("\\*", -1);
+            List<String> regexSegments = new ArrayList<>();
+
+            for (String wPart : wildcardParts) {
+                if (wPart.isBlank()) continue;
+                String[] botSplit = wPart.split("\\[bot\\]", -1);
+                StringBuilder seg = new StringBuilder();
+                for (int i = 0; i < botSplit.length; i++) {
+                    String cleaned = StringUtils.cleanMessage(botSplit[i]);
+                    if (!cleaned.isBlank()) {
+                        if (seg.length() > 0) seg.append("\\s*");
+                        seg.append(Pattern.quote(cleaned));
+                    }
+                    if (i < botSplit.length - 1) {
+                        if (seg.length() > 0) seg.append("\\s*");
+                        seg.append("\\b").append(BOT_TOKEN).append("\\b");
+                    }
+                }
+                if (seg.length() > 0) {
+                    regexSegments.add(seg.toString());
+                }
+            }
+
+            if (regexSegments.isEmpty()) {
+                return null;
+            }
+
+            StringBuilder sb = new StringBuilder();
+            sb.append(startsWildcard ? ".*" : "(?:^|\\s+)");
+            sb.append(String.join(".*", regexSegments));
+            sb.append(endsWildcard ? ".*" : "(?:$|\\s+)");
+            return Pattern.compile(sb.toString(), Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+        } catch (PatternSyntaxException e) {
+            LOGGER.warning("[InteractionConfig] Invalid [bot] trigger '" + trig + "' in '" + key + "': " + e.getMessage());
+            return null;
+        }
+    }
+
+    private static Pattern compileWildcardTrigger(String trig, String key) {
+        try {
+            boolean startsWildcard = trig.startsWith("*");
+            boolean endsWildcard = trig.endsWith("*");
+            String[] parts = trig.split("\\*", -1);
+
+            List<String> validRegexParts = new ArrayList<>();
+            for (String part : parts) {
+                if (part.isBlank()) continue;
+                if (part.contains("|")) {
+                    String[] orParts = part.split("\\|", -1);
+                    List<String> cleanedBranches = new ArrayList<>();
+                    for (String orPart : orParts) {
+                        String cleaned = StringUtils.cleanMessage(orPart);
+                        if (!cleaned.isBlank()) {
+                            cleanedBranches.add(Pattern.quote(cleaned));
+                        }
+                    }
+                    if (!cleanedBranches.isEmpty()) {
+                        if (cleanedBranches.size() == 1) {
+                            validRegexParts.add(cleanedBranches.get(0));
+                        } else {
+                            validRegexParts.add("(?:" + String.join("|", cleanedBranches) + ")");
+                        }
+                    }
+                } else {
+                    String cleaned = StringUtils.cleanMessage(part);
+                    if (!cleaned.isBlank()) {
+                        validRegexParts.add(Pattern.quote(cleaned));
+                    }
+                }
+            }
+
+            if (validRegexParts.isEmpty()) {
+                return null;
+            }
+
+            StringBuilder sb = new StringBuilder();
+            sb.append(startsWildcard ? ".*" : "(?:^|\\s+)");
+            sb.append(String.join(".*", validRegexParts));
+            sb.append(endsWildcard ? ".*" : "(?:$|\\s+)");
+            return Pattern.compile(sb.toString(), Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+        } catch (PatternSyntaxException e) {
+            LOGGER.warning("[InteractionConfig] Invalid wildcard trigger '" + trig + "' in '" + key + "': " + e.getMessage());
+            return null;
+        }
     }
 
     /**
@@ -205,13 +260,14 @@ public class InteractionConfig {
 
     public long getTypingDelayTicks(String message) {
         long reaction = delayRange.getRandomTicks();
-        double speed = ThreadLocalRandom.current().nextDouble(
-                typingSpeedRange.getMin(), typingSpeedRange.getMax());
+        if (message == null || message.isBlank()) {
+            return Math.max(1L, reaction);
+        }
+        double speed = Math.max(0.0, typingSpeedRange.getRandomValue());
         long typingTicks = (long) (message.length() * speed);
-        long wordCount = message.split("\\s+").length;
-        long pauseTicks = (long) (wordCount * ThreadLocalRandom.current().nextDouble(
-                pauseBetweenWords.getMin(), pauseBetweenWords.getMax()));
-        return reaction + typingTicks + pauseTicks;
+        long wordCount = message.trim().split("\\s+").length;
+        long pauseTicks = (long) (wordCount * Math.max(0.0, pauseBetweenWords.getRandomValue()));
+        return Math.max(1L, reaction + typingTicks + pauseTicks);
     }
 
     public String getKey() { return key; }

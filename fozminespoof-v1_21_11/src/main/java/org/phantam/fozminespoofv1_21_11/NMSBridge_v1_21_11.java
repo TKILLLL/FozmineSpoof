@@ -1,17 +1,21 @@
 package org.phantam.fozminespoofv1_21_11;
 
-import com.mojang.authlib.GameProfile;
-import com.mojang.authlib.properties.Property;
+import io.netty.channel.embedded.EmbeddedChannel;
 import net.minecraft.network.Connection;
+import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.CommonListenerCookie;
+import net.minecraft.server.network.ServerCommonPacketListenerImpl;
+import net.minecraft.server.players.PlayerList;
+import net.minecraft.world.entity.Entity;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.craftbukkit.CraftServer;
 import org.bukkit.craftbukkit.CraftWorld;
+import org.bukkit.craftbukkit.entity.CraftPlayer;
 import org.bukkit.craftbukkit.util.CraftChatMessage;
 import org.bukkit.entity.Player;
 import org.bukkit.metadata.FixedMetadataValue;
@@ -19,13 +23,21 @@ import org.bukkit.plugin.Plugin;
 import org.phantam.fozminespoofapi.FozminespoofApi;
 import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofv1_21_11.factory.FakePlayerFactory;
+import org.phantam.fozminespoofv1_21_11.network.FakeNetworkManager;
 import org.phantam.fozminespoofv1_21_11.network.FakePlayerPacketSender;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
+import java.lang.reflect.ParameterizedType;
+import java.lang.reflect.Type;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.logging.Level;
 
 /**
@@ -33,23 +45,85 @@ import java.util.logging.Level;
  */
 public class NMSBridge_v1_21_11 implements FozminespoofApi {
 
+    private static final Field PLAYERS_BY_UUID_FIELD = findPlayerListMapField("playersByUUID", UUID.class);
+    private static final Field PLAYERS_BY_NAME_FIELD = findPlayerListMapField("playersByName", String.class);
+    private static final Field LATENCY_FIELD = findLatencyField();
+
     private final Map<UUID, ServerPlayer> activeFakePlayers = new ConcurrentHashMap<>();
-    private Plugin pluginInstance;
+    private final Set<UUID> skinUpdatingUuids = ConcurrentHashMap.newKeySet();
+    private volatile Plugin pluginInstance;
+
+    private static Field findPlayerListMapField(String expectedName, Class<?> expectedKeyType) {
+        try {
+            Field f = PlayerList.class.getDeclaredField(expectedName);
+            f.setAccessible(true);
+            return f;
+        } catch (NoSuchFieldException ignored) {
+            for (Field f : PlayerList.class.getDeclaredFields()) {
+                if (!Map.class.isAssignableFrom(f.getType())) continue;
+                Type genericType = f.getGenericType();
+                if (genericType instanceof ParameterizedType pt) {
+                    Type[] args = pt.getActualTypeArguments();
+                    if (args.length == 2 && args[0] == expectedKeyType && args[1] == ServerPlayer.class) {
+                        f.setAccessible(true);
+                        return f;
+                    }
+                }
+            }
+            return null;
+        }
+    }
+
+    private static Field findLatencyField() {
+        try {
+            Field f = ServerCommonPacketListenerImpl.class.getDeclaredField("latency");
+            f.setAccessible(true);
+            return f;
+        } catch (NoSuchFieldException ignored) {
+            for (Field f : ServerCommonPacketListenerImpl.class.getDeclaredFields()) {
+                if (!Modifier.isStatic(f.getModifiers()) && f.getType() == int.class) {
+                    f.setAccessible(true);
+                    return f;
+                }
+            }
+            return null;
+        }
+    }
+
+    private static void setConnectionLatency(ServerPlayer player, int latency) {
+        if (LATENCY_FIELD == null || player == null || player.connection == null) {
+            return;
+        }
+        try {
+            LATENCY_FIELD.setInt(player.connection, latency);
+        } catch (Exception ignored) {
+        }
+    }
 
     private Plugin getPluginInstance() {
-        if (pluginInstance == null) {
-            Plugin plugin = Bukkit.getPluginManager().getPlugin("fozminespoof-core");
+        Plugin plugin = pluginInstance;
+        if (plugin == null) {
+            plugin = Bukkit.getPluginManager().getPlugin("fozminespoof-core");
             if (plugin == null) {
                 plugin = org.bukkit.plugin.java.JavaPlugin.getProvidingPlugin(getClass());
             }
             pluginInstance = plugin;
         }
-        return pluginInstance;
+        return plugin;
     }
 
     @Override
     public Player spawnPlayer(String name, UUID uuid, Location loc, boolean hideTab) {
+        if (name == null || uuid == null || loc == null || loc.getWorld() == null) {
+            Bukkit.getLogger().log(Level.WARNING, "[NMSBridge_v1_21_11] spawnPlayer aborted: null name, uuid, location, or world");
+            return null;
+        }
+
         DebugLogger.log(Bukkit.getLogger(), "NMSBridge_v1_21_11: spawnPlayer(%s, %s, hideTab=%s)", name, uuid, hideTab);
+
+        if (activeFakePlayers.containsKey(uuid)) {
+            despawnPlayer(uuid);
+        }
 
         MinecraftServer server = ((CraftServer) Bukkit.getServer()).getServer();
         ServerLevel level = ((CraftWorld) loc.getWorld()).getHandle();
@@ -57,12 +131,24 @@ public class NMSBridge_v1_21_11 implements FozminespoofApi {
         ServerPlayer fakePlayer = FakePlayerFactory.create(server, level, name, uuid, loc);
         activeFakePlayers.put(uuid, fakePlayer);
 
-        Connection connection = fakePlayer.connection.connection;
-        CommonListenerCookie cookie = CommonListenerCookie.createInitial(fakePlayer.getGameProfile(), false);
-        server.getPlayerList().placeNewPlayer(connection, fakePlayer, cookie);
-
         Player bukkitPlayer = fakePlayer.getBukkitEntity();
-        bukkitPlayer.setMetadata("NPC", new FixedMetadataValue(getPluginInstance(), true));
+        Plugin plugin = getPluginInstance();
+        if (plugin != null) {
+            bukkitPlayer.setMetadata("NPC", new FixedMetadataValue(plugin, true));
+        }
+
+        try {
+            Connection connection = fakePlayer.connection.connection;
+            CommonListenerCookie cookie = CommonListenerCookie.createInitial(fakePlayer.getGameProfile(), false);
+            server.getPlayerList().placeNewPlayer(connection, fakePlayer, cookie);
+        } catch (RuntimeException e) {
+            activeFakePlayers.remove(uuid, fakePlayer);
+            cleanupFakePlayer(server, fakePlayer);
+            throw e;
+        }
+
+        int initialLatency = ThreadLocalRandom.current().nextInt(20, 201);
+        setConnectionLatency(fakePlayer, initialLatency);
 
         FakePlayerPacketSender packetSender = new FakePlayerPacketSender(server.getPlayerList());
         packetSender.sendSpawnPackets(fakePlayer, name, hideTab);
@@ -74,6 +160,7 @@ public class NMSBridge_v1_21_11 implements FozminespoofApi {
 
     @Override
     public void despawnPlayer(UUID uuid) {
+        if (uuid == null) return;
         DebugLogger.log(Bukkit.getLogger(), "NMSBridge_v1_21_11: despawnPlayer(%s)", uuid);
 
         ServerPlayer fakePlayer = activeFakePlayers.remove(uuid);
@@ -87,72 +174,97 @@ public class NMSBridge_v1_21_11 implements FozminespoofApi {
         FakePlayerPacketSender packetSender = new FakePlayerPacketSender(server.getPlayerList());
         packetSender.sendDespawnPackets(uuid, fakePlayer.getId());
 
-        server.getPlayerList().players.remove(fakePlayer);
-        ServerLevel level = fakePlayer.level(); // level() returns ServerLevel in 1.21.11
-        level.removePlayerImmediately(fakePlayer,
-                net.minecraft.world.entity.Entity.RemovalReason.DISCARDED);
-        fakePlayer.discard();
+        cleanupFakePlayer(server, fakePlayer);
 
         DebugLogger.log(Bukkit.getLogger(), "NMSBridge_v1_21_11: despawnPlayer completed for %s", uuid);
     }
 
     @Override
     public void updatePlayerSkin(UUID uuid, String texture, String signature, boolean hideTab) {
-        DebugLogger.log(Bukkit.getLogger(), "NMSBridge_v1_21_11: updatePlayerSkin(%s, texture=%s, hideTab=%s)",
-                uuid, texture != null ? "provided" : "null", hideTab);
+        updatePlayerSkinAndGet(uuid, texture, signature, hideTab);
+    }
+
+    @Override
+    public Player updatePlayerSkinAndGet(UUID uuid, String texture, String signature, boolean hideTab) {
+        if (uuid == null || texture == null || texture.isBlank()) {
+            DebugLogger.log(Bukkit.getLogger(), "NMSBridge_v1_21_11: updatePlayerSkinAndGet(%s) skipped - invalid uuid or blank texture", uuid);
+            return null;
+        }
+
+        DebugLogger.log(Bukkit.getLogger(), "NMSBridge_v1_21_11: updatePlayerSkinAndGet(%s, hideTab=%s)", uuid, hideTab);
 
         ServerPlayer oldPlayer = activeFakePlayers.get(uuid);
         if (oldPlayer == null) {
-            DebugLogger.log(Bukkit.getLogger(), "NMSBridge_v1_21_11: updatePlayerSkin(%s) player not found", uuid);
-            return;
+            DebugLogger.log(Bukkit.getLogger(), "NMSBridge_v1_21_11: updatePlayerSkinAndGet(%s) player not found", uuid);
+            return null;
         }
 
         MinecraftServer server = ((CraftServer) Bukkit.getServer()).getServer();
         ServerLevel level = oldPlayer.level();
         Location currentLoc = oldPlayer.getBukkitEntity().getLocation();
-        // GameProfile is a record → use name()
         String name = oldPlayer.getGameProfile().name();
+        int prevLatency = oldPlayer.connection != null ? oldPlayer.connection.latency() : 0;
+        int preservedLatency = prevLatency > 0 ? prevLatency : ThreadLocalRandom.current().nextInt(20, 201);
 
         FakePlayerPacketSender packetSender = new FakePlayerPacketSender(server.getPlayerList());
 
-        packetSender.sendDespawnPackets(uuid, oldPlayer.getId());
-        server.getPlayerList().players.remove(oldPlayer);
-        level.removePlayerImmediately(oldPlayer,
-                net.minecraft.world.entity.Entity.RemovalReason.DISCARDED);
-        oldPlayer.discard();
+        skinUpdatingUuids.add(uuid);
+        try {
+            packetSender.sendDespawnPackets(uuid, oldPlayer.getId());
+            cleanupFakePlayer(server, oldPlayer);
 
-        ServerPlayer newPlayer = FakePlayerFactory.create(server, level, name, uuid, currentLoc);
+            ServerPlayer newPlayer = FakePlayerFactory.create(server, level, name, uuid, currentLoc, texture, signature);
+            activeFakePlayers.put(uuid, newPlayer);
 
-        GameProfile profile = newPlayer.getGameProfile();
-        // GameProfile is a record → use properties()
-        profile.properties().removeAll("textures");
-        profile.properties().put("textures", new Property("textures", texture, signature));
+            Player bukkitPlayer = newPlayer.getBukkitEntity();
+            Plugin plugin = getPluginInstance();
+            if (plugin != null) {
+                bukkitPlayer.setMetadata("NPC", new FixedMetadataValue(plugin, true));
+            }
 
-        activeFakePlayers.put(uuid, newPlayer);
+            try {
+                Connection connection = newPlayer.connection.connection;
+                CommonListenerCookie cookie = CommonListenerCookie.createInitial(newPlayer.getGameProfile(), false);
+                server.getPlayerList().placeNewPlayer(connection, newPlayer, cookie);
+            } catch (RuntimeException e) {
+                activeFakePlayers.remove(uuid, newPlayer);
+                cleanupFakePlayer(server, newPlayer);
+                throw e;
+            }
 
-        Connection connection = newPlayer.connection.connection;
-        CommonListenerCookie cookie = CommonListenerCookie.createInitial(newPlayer.getGameProfile(), false);
-        server.getPlayerList().placeNewPlayer(connection, newPlayer, cookie);
+            setConnectionLatency(newPlayer, preservedLatency);
+            packetSender.sendSpawnPackets(newPlayer, name, hideTab);
 
-        Player bukkitPlayer = newPlayer.getBukkitEntity();
-        bukkitPlayer.setMetadata("NPC", new FixedMetadataValue(getPluginInstance(), true));
+            Bukkit.getLogger().log(Level.INFO, "[NMSBridge] Updated skin for player '" + name + "'");
+            DebugLogger.log(Bukkit.getLogger(), "NMSBridge_v1_21_11: updatePlayerSkinAndGet completed for %s", name);
+            return bukkitPlayer;
+        } catch (RuntimeException e) {
+            activeFakePlayers.remove(uuid, oldPlayer);
+            throw e;
+        } finally {
+            skinUpdatingUuids.remove(uuid);
+        }
+    }
 
-        // profile.name() is the record accessor
-        packetSender.sendSpawnPackets(newPlayer, profile.name(), hideTab);
-
-        Bukkit.getLogger().log(Level.INFO, "[NMSBridge] Updated skin for player '" + name + "'");
-        DebugLogger.log(Bukkit.getLogger(), "NMSBridge_v1_21_11: updatePlayerSkin completed for %s", name);
+    @Override
+    public boolean isSkinUpdating(UUID uuid) {
+        return uuid != null && skinUpdatingUuids.contains(uuid);
     }
 
     @Override
     public void sendKeepAlivePackets() {
+        sendKeepAlivePackets(false);
+    }
+
+    @Override
+    public void sendKeepAlivePackets(boolean hideTab) {
         if (activeFakePlayers.isEmpty()) {
             DebugLogger.logFine(Bukkit.getLogger(), "NMSBridge_v1_21_11: sendKeepAlivePackets - no active players");
             return;
         }
 
-        DebugLogger.log(Bukkit.getLogger(), "NMSBridge_v1_21_11: sendKeepAlivePackets - %d active players",
-                activeFakePlayers.size());
+        DebugLogger.log(Bukkit.getLogger(), "NMSBridge_v1_21_11: sendKeepAlivePackets - %d active players (hideTab=%s)",
+                activeFakePlayers.size(), hideTab);
 
         MinecraftServer server = ((CraftServer) Bukkit.getServer()).getServer();
         if (server == null) {
@@ -163,7 +275,7 @@ public class NMSBridge_v1_21_11 implements FozminespoofApi {
         FakePlayerPacketSender packetSender = new FakePlayerPacketSender(server.getPlayerList());
 
         activeFakePlayers.forEach((uuid, fakePlayer) ->
-                packetSender.sendSpawnPackets(fakePlayer, fakePlayer.getGameProfile().name(), false)
+                packetSender.sendSpawnPackets(fakePlayer, fakePlayer.getGameProfile().name(), hideTab)
         );
 
         DebugLogger.logFine(Bukkit.getLogger(), "NMSBridge_v1_21_11: sendKeepAlivePackets completed");
@@ -181,16 +293,13 @@ public class NMSBridge_v1_21_11 implements FozminespoofApi {
         try {
             MinecraftServer server = ((CraftServer) Bukkit.getServer()).getServer();
 
-            net.minecraft.network.chat.Component[] components = CraftChatMessage.fromString(message);
+            Component[] components = CraftChatMessage.fromString(message);
             if (components.length == 0) {
-                DebugLogger.logFine(Bukkit.getLogger(), "NMSBridge_v1_21_11: broadcastNMSChat - no components");
                 return;
             }
 
-            net.minecraft.network.chat.MutableComponent finalComponent =
-                    net.minecraft.network.chat.Component.empty();
-
-            for (net.minecraft.network.chat.Component comp : components) {
+            net.minecraft.network.chat.MutableComponent finalComponent = Component.empty();
+            for (Component comp : components) {
                 finalComponent.append(comp);
             }
 
@@ -198,17 +307,18 @@ public class NMSBridge_v1_21_11 implements FozminespoofApi {
             DebugLogger.logFine(Bukkit.getLogger(), "NMSBridge_v1_21_11: broadcastNMSChat - sent");
 
         } catch (Exception e) {
-            Bukkit.getLogger().log(Level.SEVERE,
-                    "[NMSBridge] Failed to broadcast NMS chat for player "
-                            + player.getName() + ": " + e.getMessage(), e);
+            Bukkit.getLogger().log(Level.SEVERE, "[NMSBridge] Failed to broadcast NMS chat for player " + player.getName() + ": " + e.getMessage(), e);
             DebugLogger.log(Bukkit.getLogger(), "NMSBridge_v1_21_11: broadcastNMSChat - error: %s", e.getMessage());
         }
     }
 
     @Override
     public void updatePlayerLatency(UUID uuid, int latency) {
+        if (uuid == null) return;
         ServerPlayer fakePlayer = activeFakePlayers.get(uuid);
         if (fakePlayer == null) return;
+
+        setConnectionLatency(fakePlayer, latency);
 
         MinecraftServer server = ((CraftServer) Bukkit.getServer()).getServer();
         ClientboundPlayerInfoUpdatePacket.Entry entry = new ClientboundPlayerInfoUpdatePacket.Entry(
@@ -217,7 +327,7 @@ public class NMSBridge_v1_21_11 implements FozminespoofApi {
                 true,
                 latency,
                 fakePlayer.gameMode.getGameModeForPlayer(),
-                fakePlayer.getDisplayName(),
+                fakePlayer.getTabListDisplayName(),
                 true,
                 0,
                 null
@@ -229,7 +339,7 @@ public class NMSBridge_v1_21_11 implements FozminespoofApi {
         );
 
         FakePlayerPacketSender packetSender = new FakePlayerPacketSender(server.getPlayerList());
-        packetSender.sendSpawnPackets(fakePlayer, fakePlayer.getGameProfile().name(), false);
+        packetSender.sendLatencyPacket(fakePlayer.getUUID(), latencyPacket);
     }
 
     @Override
@@ -242,7 +352,86 @@ public class NMSBridge_v1_21_11 implements FozminespoofApi {
     @Override
     public boolean isFakePlayer(UUID uuid) {
         boolean isFake = uuid != null && activeFakePlayers.containsKey(uuid);
-        DebugLogger.logFine(Bukkit.getLogger(), "NMSBridge_v1_19_4: isFakePlayer(%s) = %b", uuid, isFake);
+        DebugLogger.logFine(Bukkit.getLogger(), "NMSBridge_v1_21_11: isFakePlayer(%s) = %b", uuid, isFake);
         return isFake;
+    }
+
+    private void cleanupFakePlayer(MinecraftServer server, ServerPlayer fakePlayer) {
+        if (fakePlayer == null) return;
+
+        CraftPlayer bukkitPlayer = fakePlayer.getBukkitEntity();
+        if (bukkitPlayer != null) {
+            Plugin plugin = getPluginInstance();
+            if (plugin != null) {
+                bukkitPlayer.removeMetadata("NPC", plugin);
+            }
+        }
+
+        PlayerList playerList = server.getPlayerList();
+        playerList.getPlayers().remove(fakePlayer);
+        removeFromPlayerListMaps(playerList, fakePlayer);
+
+        try {
+            server.getCustomBossEvents().onPlayerDisconnect(fakePlayer);
+        } catch (Exception ignored) {
+        }
+        try {
+            CraftServer craftServer = (CraftServer) Bukkit.getServer();
+            if (craftServer.getScoreboardManager() != null && bukkitPlayer != null) {
+                craftServer.getScoreboardManager().removePlayer(bukkitPlayer);
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            fakePlayer.getAdvancements().stopListening();
+        } catch (Exception ignored) {
+        }
+        try {
+            fakePlayer.retireScheduler();
+        } catch (Exception ignored) {
+        }
+
+        ServerLevel level = fakePlayer.level();
+        if (level != null) {
+            level.removePlayerImmediately(fakePlayer, Entity.RemovalReason.DISCARDED);
+        }
+        fakePlayer.discard();
+
+        if (fakePlayer.connection != null && fakePlayer.connection.connection != null) {
+            Connection conn = fakePlayer.connection.connection;
+            if (conn instanceof FakeNetworkManager fakeNet) {
+                fakeNet.closeFakeChannel();
+            } else if (conn.channel instanceof EmbeddedChannel embedded) {
+                try {
+                    embedded.finishAndReleaseAll();
+                    embedded.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void removeFromPlayerListMaps(PlayerList playerList, ServerPlayer fakePlayer) {
+        UUID uuid = fakePlayer.getUUID();
+        if (PLAYERS_BY_UUID_FIELD != null) {
+            try {
+                Map<UUID, ServerPlayer> byUuid = (Map<UUID, ServerPlayer>) PLAYERS_BY_UUID_FIELD.get(playerList);
+                if (byUuid != null && byUuid.get(uuid) == fakePlayer) {
+                    byUuid.remove(uuid);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        if (PLAYERS_BY_NAME_FIELD != null) {
+            try {
+                Map<String, ServerPlayer> byName = (Map<String, ServerPlayer>) PLAYERS_BY_NAME_FIELD.get(playerList);
+                String key = fakePlayer.getScoreboardName().toLowerCase(Locale.ROOT);
+                if (byName != null && byName.get(key) == fakePlayer) {
+                    byName.remove(key);
+                }
+            } catch (Exception ignored) {
+            }
+        }
     }
 }

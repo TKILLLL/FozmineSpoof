@@ -10,15 +10,16 @@ import org.phantam.fozminespoofcore.commands.subcommands.*;
 import org.phantam.fozminespoofcore.config.MessageManager;
 
 import java.util.Collections;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.stream.Collectors;
 
 public class CommandManager implements CommandExecutor, TabCompleter {
 
     private final FozmineSpoofCore plugin;
-    private final Map<String, SubCommand> subCommands = new HashMap<>();
+    private final Map<String, SubCommand> subCommands = new LinkedHashMap<>();
 
     public CommandManager(FozmineSpoofCore plugin) {
         this.plugin = plugin;
@@ -32,7 +33,7 @@ public class CommandManager implements CommandExecutor, TabCompleter {
     }
 
     private void registerSubCommand(SubCommand cmd) {
-        subCommands.put(cmd.getName().toLowerCase(), cmd);
+        subCommands.put(cmd.getName().toLowerCase(Locale.ROOT), cmd);
     }
 
     @Override
@@ -44,7 +45,7 @@ public class CommandManager implements CommandExecutor, TabCompleter {
             return true;
         }
 
-        String subName = args[0].toLowerCase();
+        String subName = args[0].toLowerCase(Locale.ROOT);
         DebugLogger.log(plugin.getLogger(), "CommandManager: /%s %s by %s", label, subName, sender.getName());
 
         SubCommand sub = subCommands.get(subName);
@@ -76,11 +77,11 @@ public class CommandManager implements CommandExecutor, TabCompleter {
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
         if (args.length == 0) return Collections.emptyList();
 
-        String input = args[0].toLowerCase();
+        String input = args[0].toLowerCase(Locale.ROOT);
 
         if (args.length == 1) {
             return subCommands.values().stream()
-                    .filter(sub -> sub.getName().toLowerCase().startsWith(input))
+                    .filter(sub -> sub.getName().toLowerCase(Locale.ROOT).startsWith(input))
                     .filter(sub -> sender.hasPermission(sub.getPermission()))
                     .map(SubCommand::getName)
                     .collect(Collectors.toList());
@@ -101,12 +102,19 @@ public class CommandManager implements CommandExecutor, TabCompleter {
         for (SubCommand sub : subCommands.values()) {
             if (!sender.hasPermission(sub.getPermission())) continue;
 
-            String descPath = "commands.help.list." + sub.getName().toLowerCase();
+            String descPath = "commands.help.list." + sub.getName().toLowerCase(Locale.ROOT);
             String description = messages.getOnlyMessage(descPath);
             if (description.startsWith("§cMissing")) description = sub.getDescription();
 
-            String line = messages.getOnlyMessage("commands.help.format")
-                    .replace("%syntax%", sub.getSyntax())
+            String format = messages.getOnlyMessage("commands.help.format");
+            // Backward compatibility if custom messages.yml still prefixes "/spoof %syntax%"
+            String syntax = sub.getSyntax();
+            if (format.contains("/spoof %syntax%") && syntax.startsWith("/spoof ")) {
+                syntax = syntax.substring("/spoof ".length());
+            }
+
+            String line = format
+                    .replace("%syntax%", syntax)
                     .replace("%description%", description);
             sender.sendMessage(line);
         }

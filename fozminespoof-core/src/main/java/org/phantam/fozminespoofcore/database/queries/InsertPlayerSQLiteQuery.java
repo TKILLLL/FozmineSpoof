@@ -21,7 +21,10 @@ public class InsertPlayerSQLiteQuery implements Query<Void> {
 
     @Override
     public Void execute(Connection connection) throws SQLException {
-        String sql = "INSERT OR REPLACE INTO " + tableName +
+        if (data == null) {
+            return null;
+        }
+        String sql = "INSERT OR REPLACE INTO `" + tableName + "`" +
                 " (name, uuid, world, x, y, z, yaw, pitch, is_active) " +
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);";
 

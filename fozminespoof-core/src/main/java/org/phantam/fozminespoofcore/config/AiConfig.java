@@ -9,7 +9,7 @@ import java.io.File;
 import java.time.LocalTime;
 import java.time.ZoneId;
 import java.util.Collections;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -20,85 +20,85 @@ public class AiConfig {
     private final ConfigManager configManager;
     private final File file;
 
-    private String modelProvider;
-    private String apiKey;
+    private volatile String modelProvider = "GPT";
+    private volatile String apiKey = "";
 
     // Language Settings
-    private String langMode;
-    private String defaultLanguage;
-    private Map<String, String> languageHints = new HashMap<>();
+    private volatile String langMode = "auto";
+    private volatile String defaultLanguage = "en";
+    private volatile Map<String, String> languageHints = Collections.emptyMap();
 
     // Sanitization
-    private boolean forceLowercase;
-    private boolean forceNoPunctuation;
-    private boolean overrideBySpeakingStyle;
-    private boolean disableSanitizationForHelp;
-    private String nonAsciiHandling;
-    private String timeoutMessage;
+    private volatile boolean forceLowercase = true;
+    private volatile boolean forceNoPunctuation = true;
+    private volatile boolean overrideBySpeakingStyle = true;
+    private volatile boolean disableSanitizationForHelp = true;
+    private volatile String nonAsciiHandling = "auto-detect";
+    private volatile String timeoutMessage = "sorry bro i have to go now";
 
     // Chat Format & PM
-    private String chatFormatMethod;
-    private String chatFormat;
-    private String pmIncomingFormat;
-    private String pmOutgoingFormat;
+    private volatile String chatFormatMethod = "normal";
+    private volatile String chatFormat = "{bot}: &7{message}";
+    private volatile String pmIncomingFormat = "&7[{bot} -> me] &f{message}";
+    private volatile String pmOutgoingFormat = "&7[me -> {bot}] &f{message}";
 
     // Interaction Modes
-    private boolean playerToAiEnabled;
-    private double playerToAiChance;
-    private double nameSimilarityThreshold;
+    private volatile boolean playerToAiEnabled = true;
+    private volatile double playerToAiChance = 0.15;
+    private volatile double nameSimilarityThreshold = 0.78;
 
-    private boolean aiToAiEnabled;
-    private double aiToAiInitiateChance;
-    private double aiToAiResponseChance;
-    private String aiToAiInitiationPrompt;
+    private volatile boolean aiToAiEnabled = false;
+    private volatile double aiToAiInitiateChance = 0.05;
+    private volatile double aiToAiResponseChance = 0.4;
+    private volatile String aiToAiInitiationPrompt = "";
 
-    private boolean aiHelpEnabled;
-    private String aiHelpBotName;
-    private double aiHelpResponseChance;
-    private String aiHelpTagPrefix;
-    private String aiHelpResponseFormat;
-    private String aiHelpServerPrompt;
-    private Map<String, String> aiHelpServerKnowledgeBase = new HashMap<>();
+    private volatile boolean aiHelpEnabled = true;
+    private volatile String aiHelpBotName = "FozmineBot";
+    private volatile double aiHelpResponseChance = 1.0;
+    private volatile String aiHelpTagPrefix = "@";
+    private volatile String aiHelpResponseFormat = "&b@{bot} &8- &f{message}";
+    private volatile String aiHelpServerPrompt = "";
+    private volatile Map<String, String> aiHelpServerKnowledgeBase = Collections.emptyMap();
 
     // Prompt Engineering
-    private String systemRule;
+    private volatile String systemRule = "";
 
     // Conditions
-    private boolean answerInSameWorld;
-    private int maxHearingDistance;
-    private String timeZone;
-    private String activeHours;
+    private volatile boolean answerInSameWorld = false;
+    private volatile int maxHearingDistance = -1;
+    private volatile String timeZone = "Asia/Ho_Chi_Minh";
+    private volatile String activeHours = "06:00-02:00";
 
     // Timing Str & Ranges
-    private String typingDelayStr;
-    private String cooldownReceiverStr;
-    private String cooldownSenderStr;
-    private String conversationExpiryStr;
-    private String maxResponsesPerSessionStr;
-    private boolean closeOnNewPlayerMention;
+    private volatile String typingDelayStr = "1-3";
+    private volatile String cooldownReceiverStr = "15-30";
+    private volatile String cooldownSenderStr = "20-40";
+    private volatile String conversationExpiryStr = "60-90";
+    private volatile String maxResponsesPerSessionStr = "2-3";
+    private volatile boolean closeOnNewPlayerMention = true;
 
     // Providers
-    private ProviderConfig gptConfig;
-    private ProviderConfig geminiConfig;
-    private CustomProviderConfig customConfig;
+    private volatile ProviderConfig gptConfig = new ProviderConfig("gpt-4o-mini", 64, 0.45, 1.2, 1.5);
+    private volatile ProviderConfig geminiConfig = new ProviderConfig("gemini-1.5-flash", 64, 0.45, 0.0, 0.0);
+    private volatile CustomProviderConfig customConfig = new CustomProviderConfig("http://localhost:1234/v1", "your-local-model", 64, 0.45);
 
     // Security
-    private boolean abortApiOnViolation;
-    private int maxInputLength;
-    private int rateLimitMaxPerMin;
-    private boolean rateLimitWarnEnabled;
-    private String rateLimitWarnMessage;
-    private boolean rateLimitWarnActionBar;
-    private boolean rateLimitPunishmentEnabled;
-    private List<String> rateLimitPunishmentCommands;
+    private volatile boolean abortApiOnViolation = true;
+    private volatile int maxInputLength = 80;
+    private volatile int rateLimitMaxPerMin = 2;
+    private volatile boolean rateLimitWarnEnabled = true;
+    private volatile String rateLimitWarnMessage = "&e&l[AI] &cSlow down!";
+    private volatile boolean rateLimitWarnActionBar = false;
+    private volatile boolean rateLimitPunishmentEnabled = false;
+    private volatile List<String> rateLimitPunishmentCommands = Collections.emptyList();
 
-    private boolean blockCodeBlocks;
-    private List<String> blockSensitiveWords;
+    private volatile boolean blockCodeBlocks = true;
+    private volatile List<String> blockSensitiveWords = Collections.emptyList();
 
     // Input Blacklist
-    private String inputBlacklistMessage;
-    private boolean inputBlacklistRegex;
-    private List<String> inputBlacklistWords;
+    private volatile String inputBlacklistMessage = "you cant use {word}";
+    private volatile boolean inputBlacklistRegex = true;
+    private volatile List<String> inputBlacklistWords = Collections.emptyList();
 
     public AiConfig(JavaPlugin plugin, ConfigManager configManager) {
         this.plugin = plugin;
@@ -122,13 +122,19 @@ public class AiConfig {
             defaultLanguage = config.getString("ai-settings.language-settings.default-language", "en");
             if (defaultLanguage == null || defaultLanguage.isBlank()) defaultLanguage = "en";
 
-            languageHints.clear();
+            Map<String, String> newLanguageHints = new LinkedHashMap<>();
             if (config.isConfigurationSection("ai-settings.language-settings.language-hints")) {
                 var sec = config.getConfigurationSection("ai-settings.language-settings.language-hints");
-                for (String k : sec.getKeys(false)) {
-                    languageHints.put(k, sec.getString(k));
+                if (sec != null) {
+                    for (String k : sec.getKeys(false)) {
+                        String val = sec.getString(k);
+                        if (val != null) {
+                            newLanguageHints.put(k, val);
+                        }
+                    }
                 }
             }
+            languageHints = Collections.unmodifiableMap(newLanguageHints);
 
             // Sanitization
             forceLowercase = config.getBoolean("ai-settings.output-sanitization.force-lowercase", true);
@@ -189,13 +195,19 @@ public class AiConfig {
                 aiHelpServerPrompt = defaultHelpPrompt;
             }
 
-            aiHelpServerKnowledgeBase.clear();
+            Map<String, String> newKnowledgeBase = new LinkedHashMap<>();
             if (config.isConfigurationSection("ai-settings.interaction-modes.ai-help.knowledge-base")) {
                 var sec = config.getConfigurationSection("ai-settings.interaction-modes.ai-help.knowledge-base");
-                for (String k : sec.getKeys(false)) {
-                    aiHelpServerKnowledgeBase.put(k, sec.getString(k));
+                if (sec != null) {
+                    for (String k : sec.getKeys(false)) {
+                        String val = sec.getString(k);
+                        if (val != null) {
+                            newKnowledgeBase.put(k, val);
+                        }
+                    }
                 }
             }
+            aiHelpServerKnowledgeBase = Collections.unmodifiableMap(newKnowledgeBase);
 
             // Prompt Engineering
             systemRule = config.getString("ai-settings.prompt-engineering.system-rule", "");
@@ -247,14 +259,14 @@ public class AiConfig {
             rateLimitWarnActionBar = config.getBoolean("ai-settings.security-safeguards.rate-limiting.warn.action-bar", false);
 
             rateLimitPunishmentEnabled = config.getBoolean("ai-settings.security-safeguards.rate-limiting.punishment.command.enabled", false);
-            rateLimitPunishmentCommands = config.getStringList("ai-settings.security-safeguards.rate-limiting.punishment.command.execute");
+            rateLimitPunishmentCommands = List.copyOf(config.getStringList("ai-settings.security-safeguards.rate-limiting.punishment.command.execute"));
 
             blockCodeBlocks = config.getBoolean("ai-settings.security-safeguards.output-filtration.block-code-blocks", true);
-            blockSensitiveWords = config.getStringList("ai-settings.security-safeguards.output-filtration.block-sensitive-words");
+            blockSensitiveWords = List.copyOf(config.getStringList("ai-settings.security-safeguards.output-filtration.block-sensitive-words"));
 
             inputBlacklistMessage = config.getString("ai-settings.security-safeguards.input-blacklist.message", "you cant use {word}");
             inputBlacklistRegex = config.getBoolean("ai-settings.security-safeguards.input-blacklist.regex", true);
-            inputBlacklistWords = config.getStringList("ai-settings.security-safeguards.input-blacklist.block-blacklist-words");
+            inputBlacklistWords = List.copyOf(config.getStringList("ai-settings.security-safeguards.input-blacklist.block-blacklist-words"));
 
             DebugLogger.log(plugin.getLogger(), "AiConfig: reloaded. Model=%s, KnowledgeBase entries=%d",
                     modelProvider, aiHelpServerKnowledgeBase.size());
@@ -272,11 +284,16 @@ public class AiConfig {
     }
 
     public boolean isInActiveHours() {
-        if (activeHours == null || activeHours.isBlank()) return true;
+        String hours = this.activeHours;
+        if (hours == null || hours.isBlank()) return true;
         try {
-            ZoneId zone = ZoneId.of(timeZone != null ? timeZone : "Asia/Ho_Chi_Minh");
+            String tz = this.timeZone;
+            ZoneId zone = (tz == null || tz.isBlank() || tz.equalsIgnoreCase("System"))
+                    ? ZoneId.systemDefault()
+                    : ZoneId.of(tz.trim());
             LocalTime now = LocalTime.now(zone);
-            String[] parts = activeHours.split("-");
+            String[] parts = hours.split("-");
+            if (parts.length != 2) return true;
             LocalTime start = LocalTime.parse(parts[0].trim());
             LocalTime end = LocalTime.parse(parts[1].trim());
 
@@ -295,11 +312,12 @@ public class AiConfig {
     }
 
     public String getFormattedServerKnowledgeBase() {
-        if (aiHelpServerKnowledgeBase == null || aiHelpServerKnowledgeBase.isEmpty()) {
+        Map<String, String> kb = this.aiHelpServerKnowledgeBase;
+        if (kb == null || kb.isEmpty()) {
             return "No specific server information configured.";
         }
         StringBuilder sb = new StringBuilder();
-        for (Map.Entry<String, String> entry : aiHelpServerKnowledgeBase.entrySet()) {
+        for (Map.Entry<String, String> entry : kb.entrySet()) {
             sb.append("- ").append(entry.getKey()).append(": ").append(entry.getValue()).append("\n");
         }
         return sb.toString().trim();
@@ -325,7 +343,7 @@ public class AiConfig {
 
     public int getMaxResponsesPerSession() {
         Range r = Range.parse(maxResponsesPerSessionStr, 2.0, 3.0);
-        return (int) r.getMin();
+        return Math.max(1, r.getRandomIntInclusive());
     }
 
     // Getters
@@ -334,8 +352,9 @@ public class AiConfig {
     public String getLangMode() { return langMode != null ? langMode : "auto"; }
     public String getDefaultLanguage() { return defaultLanguage != null ? defaultLanguage : "en"; }
     public String getLanguageHint(String lang) {
-        if (languageHints == null || languageHints.isEmpty()) return "Use casual gamer slang.";
-        return languageHints.getOrDefault(lang, languageHints.getOrDefault("en", "Use casual gamer slang."));
+        Map<String, String> hints = this.languageHints;
+        if (hints == null || hints.isEmpty()) return "Use casual gamer slang.";
+        return hints.getOrDefault(lang, hints.getOrDefault("en", "Use casual gamer slang."));
     }
 
     public boolean isForceLowercase() { return forceLowercase; }
@@ -365,7 +384,7 @@ public class AiConfig {
     public String getAiHelpTagPrefix() { return aiHelpTagPrefix; }
     public String getAiHelpResponseFormat() { return aiHelpResponseFormat; }
     public String getAiHelpServerPrompt() { return aiHelpServerPrompt; }
-    public Map<String, String> getAiHelpServerKnowledgeBase() { return Collections.unmodifiableMap(aiHelpServerKnowledgeBase); }
+    public Map<String, String> getAiHelpServerKnowledgeBase() { return aiHelpServerKnowledgeBase; }
 
     public String getSystemRule() { return systemRule; }
     public boolean isAnswerInSameWorld() { return answerInSameWorld; }
@@ -388,11 +407,11 @@ public class AiConfig {
     public List<String> getRateLimitPunishmentCommands() { return rateLimitPunishmentCommands; }
 
     public boolean isBlockCodeBlocks() { return blockCodeBlocks; }
-    public List<String> getBlockSensitiveWords() { return Collections.unmodifiableList(blockSensitiveWords); }
+    public List<String> getBlockSensitiveWords() { return blockSensitiveWords; }
 
     public String getInputBlacklistMessage() { return inputBlacklistMessage; }
     public boolean isInputBlacklistRegex() { return inputBlacklistRegex; }
-    public List<String> getInputBlacklistWords() { return Collections.unmodifiableList(inputBlacklistWords); }
+    public List<String> getInputBlacklistWords() { return inputBlacklistWords; }
 
     public record ProviderConfig(String modelName, int maxTokens, double temperature, double presencePenalty, double frequencyPenalty) {}
     public record CustomProviderConfig(String apiUrl, String modelName, int maxTokens, double temperature) {}

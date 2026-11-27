@@ -6,28 +6,54 @@ import java.sql.SQLException;
 
 /**
  * Inserts or updates proxy sync data for SQLite databases.
- * Uses escaped backtick identifiers to support hyphenated server node cluster names.
+ * Sanitises and quotes table identifiers to prevent SQL injection while supporting hyphenated names.
  */
 public class ProxySyncSQLiteQuery implements Query<Void> {
+
+    private static final String FALLBACK_TABLE = "proxy_sync_default";
+    private static final int MAX_TABLE_LENGTH = 64;
 
     private final String tableName;
     private final String serverNodeName;
     private final int activeCount;
     private final int inactiveCount;
+    private final boolean createTableIfNotExists;
 
     public ProxySyncSQLiteQuery(String tableName, String serverNodeName, int activeCount, int inactiveCount) {
-        this.tableName = tableName;
-        this.serverNodeName = serverNodeName;
+        this(tableName, serverNodeName, activeCount, inactiveCount, true);
+    }
+
+    public ProxySyncSQLiteQuery(String tableName, String serverNodeName, int activeCount, int inactiveCount,
+                                boolean createTableIfNotExists) {
+        this.tableName = sanitizeTableName(tableName);
+        this.serverNodeName = (serverNodeName == null || serverNodeName.isBlank()) ? "default" : serverNodeName;
         this.activeCount = activeCount;
         this.inactiveCount = inactiveCount;
+        this.createTableIfNotExists = createTableIfNotExists;
+    }
+
+    private static String sanitizeTableName(String rawTableName) {
+        if (rawTableName == null || rawTableName.isBlank()) {
+            return FALLBACK_TABLE;
+        }
+        String sanitized = rawTableName.replaceAll("[^a-zA-Z0-9_-]", "");
+        if (sanitized.isEmpty()) {
+            return FALLBACK_TABLE;
+        }
+        if (sanitized.length() > MAX_TABLE_LENGTH) {
+            sanitized = sanitized.substring(0, MAX_TABLE_LENGTH);
+        }
+        return sanitized;
     }
 
     @Override
     public Void execute(Connection connection) throws SQLException {
-        String createSql = "CREATE TABLE IF NOT EXISTS `" + tableName + "` " +
-                "(`name` TEXT NOT NULL PRIMARY KEY, `active_bot` INTEGER DEFAULT 0, `deactive_bot` INTEGER DEFAULT 0);";
-        try (PreparedStatement ps = connection.prepareStatement(createSql)) {
-            ps.execute();
+        if (createTableIfNotExists) {
+            String createSql = "CREATE TABLE IF NOT EXISTS `" + tableName + "` " +
+                    "(`name` TEXT NOT NULL PRIMARY KEY, `active_bot` INTEGER DEFAULT 0, `deactive_bot` INTEGER DEFAULT 0);";
+            try (PreparedStatement ps = connection.prepareStatement(createSql)) {
+                ps.execute();
+            }
         }
 
         String sql = "INSERT OR REPLACE INTO `" + tableName + "` (`name`, `active_bot`, `deactive_bot`) VALUES (?, ?, ?);";

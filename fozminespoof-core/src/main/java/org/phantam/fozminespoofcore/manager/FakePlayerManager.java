@@ -9,11 +9,15 @@ import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofcore.FozmineSpoofCore;
 import org.phantam.fozminespoofcore.chat.FakePlayerBroadcaster;
 import org.phantam.fozminespoofcore.database.executors.*;
+import org.phantam.fozminespoofcore.tasks.PingJitterTask;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Map;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
@@ -22,20 +26,9 @@ import java.util.logging.Level;
 /**
  * Central manager for fake player operations with high-performance in-memory caching.
  * <p>
- * This class orchestrates all bot lifecycle actions (add, spawn, despawn, remove, reload)
- * and maintains a thread-safe RAM cache for instant data access. All database interactions
- * are delegated to dedicated action classes, ensuring separation of concerns and
- * asynchronous execution where appropriate.
+ * Orchestrates all bot lifecycle actions (add, spawn, despawn, remove, reload)
+ * and maintains a thread-safe RAM cache for O(1) lookups.
  * </p>
- *
- * <p><b>Thread-safety:</b> All public methods are thread-safe unless explicitly noted.
- * Internal caches use {@link ConcurrentHashMap} for concurrent access.</p>
- *
- * @author Phantam
- * @version 2.0.0
- * @see FakePlayerData
- * @see IFakePlayerDatabase
- * @see FakePlayerRegistry
  */
 public class FakePlayerManager {
 
@@ -44,24 +37,23 @@ public class FakePlayerManager {
     private final FakePlayerRegistry registry;
 
     /**
-     * RAM cache of all bot data (both online and offline) keyed by lowercase name.
-     * Provides O(1) read access and is updated asynchronously on database changes.
+     * RAM cache of all bot data (both online and offline) keyed by lowercase name (Locale.ROOT).
      */
     private final Map<String, FakePlayerData> botCache = new ConcurrentHashMap<>();
+
+    /**
+     * Per-bot in-flight spawn guard (lowercased names) to prevent concurrent duplicate entity spawns.
+     */
+    private final Set<String> spawningInFlight = ConcurrentHashMap.newKeySet();
 
     private final AddBotAction addAction;
     private final SpawnBotAction spawnAction;
     private final DespawnBotAction despawnAction;
     private final RemoveBotAction removeAction;
     private final ReloadSystemAction reloadAction;
-    private BotLifecycleManager lifecycleManager;
+    private volatile BotLifecycleManager lifecycleManager;
+    private volatile PingJitterTask pingJitterTask;
 
-    /**
-     * Constructs a new FakePlayerManager with the required dependencies.
-     *
-     * @param plugin   the core plugin instance
-     * @param database the database access layer
-     */
     public FakePlayerManager(FozmineSpoofCore plugin, IFakePlayerDatabase database) {
         this.plugin = plugin;
         this.database = database;
@@ -77,28 +69,55 @@ public class FakePlayerManager {
 
     /**
      * Preloads all database records into the RAM cache asynchronously.
-     * <p>
-     * This method should be called during plugin startup to ensure the cache is
-     * populated before any bot operations are performed.
-     * </p>
      *
      * @param onComplete a callback executed on the main thread when loading completes
      */
     public void loadCacheFromDatabaseAsync(Runnable onComplete) {
+        loadCacheFromDatabaseAsync(false, onComplete);
+    }
+
+    /**
+     * Preloads all database records into the RAM cache asynchronously, optionally resetting
+     * all persisted active flags first (used on server startup to clear crash-orphaned state).
+     *
+     * @param resetActiveFlags if true, resets all persisted {@code is_active} flags before loading
+     * @param onComplete       a callback executed on the main thread when loading completes
+     */
+    public void loadCacheFromDatabaseAsync(boolean resetActiveFlags, Runnable onComplete) {
+        if (!plugin.isEnabled()) {
+            return;
+        }
         Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
             try {
+                if (resetActiveFlags) {
+                    database.resetAllActiveFlags();
+                }
+
                 Collection<FakePlayerData> all = database.loadAllPlayers();
-                botCache.clear();
+                Map<String, FakePlayerData> staged = new HashMap<>(all.size());
                 for (FakePlayerData data : all) {
                     if (data != null && data.getName() != null && data.getName().length() <= 16) {
-                        botCache.put(data.getName().toLowerCase(Locale.ROOT), data);
+                        String key = data.getName().toLowerCase(Locale.ROOT);
+                        // Keep active=true if the bot is currently online in the live registry
+                        FakePlayerData effective = registry.isOnline(data.getName()) ? data.withActive(true) : data;
+                        staged.put(key, effective);
                     }
                 }
+                // Preserve any online bot not yet written to DB
+                for (FakePlayerData online : registry.getOnlineData()) {
+                    if (online != null && online.getName() != null && online.getName().length() <= 16) {
+                        staged.putIfAbsent(online.getName().toLowerCase(Locale.ROOT), online.withActive(true));
+                    }
+                }
+
+                botCache.putAll(staged);
+                botCache.keySet().retainAll(staged.keySet());
+
                 plugin.getLogger().info("[FakePlayerManager] Cached " + botCache.size() + " bots into RAM.");
             } catch (Exception e) {
                 plugin.getLogger().log(Level.SEVERE, "[FakePlayerManager] Error loading RAM cache: " + e.getMessage(), e);
             } finally {
-                if (onComplete != null) {
+                if (onComplete != null && plugin.isEnabled()) {
                     Bukkit.getScheduler().runTask(plugin, onComplete);
                 }
             }
@@ -107,9 +126,6 @@ public class FakePlayerManager {
 
     /**
      * Updates the RAM cache with the given bot data.
-     * <p>
-     * This method is called after any database change that affects a bot's state.
-     * </p>
      *
      * @param data the bot data to cache (must have a non-null name, otherwise ignored)
      */
@@ -131,14 +147,37 @@ public class FakePlayerManager {
     }
 
     /**
-     * Adds a new fake player to the system (database + cache) without spawning it.
-     * <p>
-     * The bot is created with an offline-mode UUID derived from its name and stored
-     * in the database. The cache is updated immediately to ensure consistency.
-     * </p>
+     * Performs an O(1) case-insensitive lookup of a bot's data from the RAM cache.
      *
-     * @param name     the bot name (must be 3–16 alphanumeric characters or underscores)
-     * @param location the spawn location (used for initial coordinates; may be ignored)
+     * @param name the bot name
+     * @return the cached {@link FakePlayerData}, or {@code null} if not found
+     */
+    public FakePlayerData getBotData(String name) {
+        if (name == null || name.isBlank()) {
+            return null;
+        }
+        return botCache.get(name.toLowerCase(Locale.ROOT));
+    }
+
+    /**
+     * Updates the stored Bukkit Player entity handle for an online bot
+     * (e.g., after an NMS bridge skin update replaces the underlying ServerPlayer).
+     *
+     * @param name          the bot name
+     * @param updatedEntity the replacement Bukkit Player entity
+     */
+    public void updateOnlineBotEntity(String name, Player updatedEntity) {
+        if (name == null || updatedEntity == null) {
+            return;
+        }
+        registry.updateEntity(name, updatedEntity);
+    }
+
+    /**
+     * Adds a new fake player to the system (database + cache) without spawning it.
+     *
+     * @param name     the bot name (must be 3-16 alphanumeric characters or underscores)
+     * @param location the spawn location (used for initial coordinates if present)
      * @return {@code true} if the bot was added successfully, {@code false} otherwise
      */
     public boolean addBot(String name, Location location) {
@@ -147,11 +186,14 @@ public class FakePlayerManager {
             return false;
         }
 
-        DebugLogger.log(plugin.getLogger(), "FakePlayerManager: addBot(%s)", name);
-        addAction.execute(new AddBotAction.Request(name, location));
+        String key = name.toLowerCase(Locale.ROOT);
+        if (botCache.containsKey(key)) {
+            DebugLogger.log(plugin.getLogger(), "FakePlayerManager: addBot(%s) skipped - already exists", name);
+            return false;
+        }
 
-        // Immediately update cache to avoid race conditions (L-01 fix)
-        // Instead of reloading from DB, construct the data directly.
+        DebugLogger.log(plugin.getLogger(), "FakePlayerManager: addBot(%s)", name);
+
         UUID uuid = UUID.nameUUIDFromBytes(("OfflinePlayer:" + name).getBytes(StandardCharsets.UTF_8));
         String worldName = plugin.getConfigManager().getBotWorldName();
         FakePlayerData data = new FakePlayerData.Builder()
@@ -163,35 +205,52 @@ public class FakePlayerManager {
                 .build();
         updateCache(data);
 
+        addAction.execute(new AddBotAction.Request(name, location));
         return true;
     }
 
     /**
      * Spawns a fake player asynchronously, making it visible in the world.
-     * <p>
-     * This method triggers the spawn pipeline, which loads the bot data from the
-     * database (or cache), creates the NMS entity, broadcasts spawn packets, and
-     * updates the registry. The result is delivered via the callback.
-     * </p>
+     * Deduplicates concurrent spawn requests for the same bot name.
      *
      * @param name     the bot name
      * @param callback consumer that receives {@code true} on success, {@code false} on failure
      */
     public void spawnBotAsync(String name, Consumer<Boolean> callback) {
-        if (name == null || name.length() > 16) {
+        if (name == null || name.isBlank() || name.length() > 16 || !plugin.isEnabled()) {
             if (callback != null) callback.accept(false);
             return;
         }
 
-        spawnAction.executeAsync(name, success -> {
-            if (success) {
-                FakePlayerData cached = botCache.get(name.toLowerCase(Locale.ROOT));
-                if (cached != null) {
-                    updateCache(cached.withActive(true));
+        FakePlayerData cached = getBotData(name);
+        String canonicalName = (cached != null) ? cached.getName() : name;
+        String key = canonicalName.toLowerCase(Locale.ROOT);
+
+        if (registry.isOnline(canonicalName) || !spawningInFlight.add(key)) {
+            if (callback != null) callback.accept(false);
+            return;
+        }
+
+        try {
+            spawnAction.executeAsync(canonicalName, success -> {
+                spawningInFlight.remove(key);
+                if (Boolean.TRUE.equals(success)) {
+                    FakePlayerData current = botCache.get(key);
+                    if (current != null) {
+                        updateCache(current.withActive(true));
+                    }
                 }
+                if (callback != null) {
+                    callback.accept(Boolean.TRUE.equals(success));
+                }
+            });
+        } catch (Exception e) {
+            spawningInFlight.remove(key);
+            plugin.getLogger().log(Level.WARNING, "[FakePlayerManager] Error initiating spawn for '" + canonicalName + "': " + e.getMessage(), e);
+            if (callback != null) {
+                callback.accept(false);
             }
-            if (callback != null) callback.accept(success);
-        });
+        }
     }
 
     /**
@@ -201,11 +260,23 @@ public class FakePlayerManager {
      * @return {@code true} if the bot was despawned, {@code false} otherwise
      */
     public boolean despawnBot(String name) {
-        boolean result = despawnAction.execute(name);
+        if (name == null || name.isBlank()) {
+            return false;
+        }
+        String canonicalName = resolveCanonicalName(name);
+        FakePlayerData existing = registry.getData(canonicalName);
+        if (existing == null) {
+            existing = getBotData(canonicalName);
+        }
+
+        boolean result = Boolean.TRUE.equals(despawnAction.execute(canonicalName));
         if (result) {
-            FakePlayerData cached = botCache.get(name.toLowerCase(Locale.ROOT));
+            FakePlayerData cached = botCache.get(canonicalName.toLowerCase(Locale.ROOT));
             if (cached != null) {
                 updateCache(cached.withActive(false));
+            }
+            if (pingJitterTask != null && existing != null) {
+                pingJitterTask.removeBot(existing.getUuid());
             }
         }
         return result;
@@ -218,126 +289,144 @@ public class FakePlayerManager {
      * @return {@code true} if the bot was removed successfully
      */
     public boolean removeBot(String name) {
-        boolean result = removeAction.execute(name);
+        if (name == null || name.isBlank()) {
+            return false;
+        }
+        String canonicalName = resolveCanonicalName(name);
+        FakePlayerData existing = registry.getData(canonicalName);
+        if (existing == null) {
+            existing = getBotData(canonicalName);
+        }
+
+        boolean result = Boolean.TRUE.equals(removeAction.execute(canonicalName));
         if (result) {
-            removeFromCache(name);
+            removeFromCache(canonicalName);
+            spawningInFlight.remove(canonicalName.toLowerCase(Locale.ROOT));
+            if (pingJitterTask != null && existing != null) {
+                pingJitterTask.removeBot(existing.getUuid());
+            }
         }
         return result;
     }
 
     /**
-     * Reloads the entire bot system from the database and refreshes the cache.
-     * <p>
-     * This method also triggers a re-synchronization of online bot states with
-     * the registry and performs auto‑healing for any missing database entries.
-     * </p>
+     * Reloads the bot system from the database and refreshes the RAM cache asynchronously.
      */
     public void reloadSystem() {
         reloadAction.execute(null);
-        try {
-            Collection<FakePlayerData> all = database.loadAllPlayers();
-            botCache.clear();
-            for (FakePlayerData data : all) {
-                if (data != null && data.getName() != null && data.getName().length() <= 16) {
-                    botCache.put(data.getName().toLowerCase(Locale.ROOT), data);
-                }
-            }
-            plugin.getLogger().info("[FakePlayerManager] Cached " + botCache.size() + " bots into RAM.");
-        } catch (Exception e) {
-            plugin.getLogger().log(Level.SEVERE, "[FakePlayerManager] Error reloading RAM cache: " + e.getMessage(), e);
+        loadCacheFromDatabaseAsync(false, null);
+    }
+
+    private String resolveCanonicalName(String name) {
+        FakePlayerData online = registry.getData(name);
+        if (online != null && online.getName() != null) {
+            return online.getName();
         }
+        FakePlayerData cached = getBotData(name);
+        if (cached != null && cached.getName() != null) {
+            return cached.getName();
+        }
+        return name;
     }
 
     // --- High Speed O(1) Memory Queries ---
 
-    /**
-     * Returns the online Bukkit Player entity for the given bot name.
-     *
-     * @param name the bot name
-     * @return the Player entity, or {@code null} if the bot is offline or not found
-     */
     public Player getOnlineBotEntity(String name) {
         return registry.getEntity(name);
     }
 
-    /**
-     * Returns all cached bot data (both online and offline) as a collection.
-     * <p>
-     * This is a zero-disk‑I/O operation that reads directly from the RAM cache.
-     * </p>
-     *
-     * @return a collection of all bot data; never null
-     */
     public Collection<FakePlayerData> getAllDatabaseBots() {
         return botCache.values();
     }
 
-    /**
-     * Returns the data of all currently online bots.
-     *
-     * @return a collection of online bot data; never null
-     */
     public Collection<FakePlayerData> getOnlineBotsData() {
         return registry.getOnlineData();
     }
 
-    /**
-     * Checks whether a bot is currently online.
-     *
-     * @param name the bot name
-     * @return {@code true} if the bot is online, {@code false} otherwise
-     */
     public boolean isBotOnline(String name) {
         return registry.isOnline(name);
     }
 
     /**
      * Despawns all online bots during plugin shutdown.
-     * <p>
-     * This method iterates over a copy of the online bot list to avoid
-     * concurrent modification issues.
-     * </p>
      */
     public void despawnAllOnShutdown() {
+        spawningInFlight.clear();
         Collection<FakePlayerData> onlineData = this.getOnlineBotsData();
         if (onlineData == null || onlineData.isEmpty()) return;
 
-        for (FakePlayerData bot : new java.util.ArrayList<>(onlineData)) {
+        for (FakePlayerData bot : new ArrayList<>(onlineData)) {
             if (bot != null && bot.getName() != null) {
-                despawnBot(bot.getName());
+                try {
+                    despawnBot(bot.getName());
+                } catch (Exception e) {
+                    plugin.getLogger().log(Level.WARNING, "[FakePlayerManager] Failed to despawn bot '" + bot.getName() + "' on shutdown: " + e.getMessage(), e);
+                }
             }
         }
     }
 
-    /**
-     * Sets the lifecycle manager and propagates it to the spawn and despawn actions.
-     *
-     * @param lifecycleManager the lifecycle manager instance
-     */
     public void setLifecycleManager(BotLifecycleManager lifecycleManager) {
         this.lifecycleManager = lifecycleManager;
         if (this.spawnAction != null) this.spawnAction.setLifecycleManager(lifecycleManager);
         if (this.despawnAction != null) this.despawnAction.setLifecycleManager(lifecycleManager);
     }
 
+    public void setPingJitterTask(PingJitterTask pingJitterTask) {
+        this.pingJitterTask = pingJitterTask;
+    }
+
+    public PingJitterTask getPingJitterTask() {
+        return this.pingJitterTask;
+    }
+
     /**
      * Handles an external quit event (e.g., when a bot is removed by another plugin).
-     * <p>
-     * This method unregisters the bot from the registry, updates its cached state
-     * to inactive, and asynchronously saves the change to the database.
-     * </p>
+     * Intentionally initiated despawns unregister from {@link FakePlayerRegistry} before firing
+     * {@code PlayerQuitEvent}, so this method is a safe no-op for managed despawns and shutdowns.
      *
      * @param name the name of the bot that quit
      */
     public void handleExternalQuit(String name) {
-        if (registry.isOnline(name)) {
-            registry.unregister(name);
-            FakePlayerData cached = botCache.get(name.toLowerCase(Locale.ROOT));
-            if (cached != null) {
-                updateCache(cached.withActive(false));
-            }
+        if (name == null || !registry.isOnline(name)) {
+            return;
+        }
+
+        FakePlayerData onlineData = registry.getData(name);
+        Player entity = registry.getEntity(name);
+        String canonicalName = (onlineData != null && onlineData.getName() != null) ? onlineData.getName() : name;
+
+        registry.unregister(canonicalName);
+        spawningInFlight.remove(canonicalName.toLowerCase(Locale.ROOT));
+
+        FakePlayerData cached = botCache.get(canonicalName.toLowerCase(Locale.ROOT));
+        FakePlayerData inactiveData = null;
+        if (cached != null) {
+            inactiveData = cached.withActive(false);
+            updateCache(inactiveData);
+        } else if (onlineData != null) {
+            inactiveData = onlineData.withActive(false);
+        }
+
+        if (plugin.getRankWeightManager() != null && onlineData != null) {
+            plugin.getRankWeightManager().resetRank(onlineData.getUuid(), entity);
+        }
+        if (pingJitterTask != null && onlineData != null) {
+            pingJitterTask.removeBot(onlineData.getUuid());
+        }
+        if (lifecycleManager != null) {
+            lifecycleManager.onBotDespawn(canonicalName);
+        }
+
+        if (plugin.isEnabled()) {
+            final FakePlayerData toSave = inactiveData;
             Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
-                database.loadFakePlayer(name).ifPresent(data -> database.saveFakePlayer(data.withActive(false)));
+                if (toSave != null) {
+                    database.saveFakePlayer(toSave);
+                } else {
+                    database.loadFakePlayer(canonicalName)
+                            .ifPresent(data -> database.saveFakePlayer(data.withActive(false)));
+                }
             });
         }
     }

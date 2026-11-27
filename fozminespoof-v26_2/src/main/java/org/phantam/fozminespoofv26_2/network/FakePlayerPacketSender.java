@@ -1,15 +1,18 @@
 package org.phantam.fozminespoofv26_2.network;
 
 import net.minecraft.network.protocol.Packet;
-import net.minecraft.network.protocol.game.*;
+import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
+import net.minecraft.network.protocol.game.ClientboundPlayerInfoRemovePacket;
+import net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket;
+import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
+import net.minecraft.network.protocol.game.ClientboundRotateHeadPacket;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.players.PlayerList;
 import net.minecraft.world.phys.Vec3;
 
-import java.util.EnumSet;
 import java.util.List;
 import java.util.UUID;
-import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * Packet broadcaster for fake player presence and tablist latency updates in 26.2.
@@ -22,40 +25,11 @@ public class FakePlayerPacketSender {
         this.playerList = playerList;
     }
 
-    private int randomLatency() {
-        return ThreadLocalRandom.current().nextInt(20, 201); // 20 - 200 ms
-    }
-
     public void sendSpawnPackets(ServerPlayer fakePlayer, String name, boolean hideTab) {
-        if (!hideTab) {
-            int latency = randomLatency();
+        ClientboundPlayerInfoUpdatePacket tabPacket =
+                ClientboundPlayerInfoUpdatePacket.createSinglePlayerInitializing(fakePlayer, !hideTab);
+        broadcastExcept(fakePlayer.getUUID(), tabPacket);
 
-            ClientboundPlayerInfoUpdatePacket.Entry entry = new ClientboundPlayerInfoUpdatePacket.Entry(
-                    fakePlayer.getUUID(),
-                    fakePlayer.getGameProfile(),
-                    true,
-                    latency,
-                    fakePlayer.gameMode.getGameModeForPlayer(),
-                    fakePlayer.getDisplayName(),
-                    true,
-                    0,
-                    null
-            );
-
-            ClientboundPlayerInfoUpdatePacket tabPacket = new ClientboundPlayerInfoUpdatePacket(
-                    EnumSet.of(
-                            ClientboundPlayerInfoUpdatePacket.Action.ADD_PLAYER,
-                            ClientboundPlayerInfoUpdatePacket.Action.UPDATE_GAME_MODE,
-                            ClientboundPlayerInfoUpdatePacket.Action.UPDATE_LISTED,
-                            ClientboundPlayerInfoUpdatePacket.Action.UPDATE_LATENCY,
-                            ClientboundPlayerInfoUpdatePacket.Action.UPDATE_DISPLAY_NAME
-                    ),
-                    List.of(entry)
-            );
-            broadcastExcept(fakePlayer.getUUID(), tabPacket);
-        }
-
-        // Construct spawn packet using the public 11-parameter constructor with fakePlayer.getType()
         ClientboundAddEntityPacket spawnPacket = new ClientboundAddEntityPacket(
                 fakePlayer.getId(),
                 fakePlayer.getUUID(),
@@ -69,14 +43,14 @@ public class FakePlayerPacketSender {
                 Vec3.ZERO,
                 fakePlayer.getYHeadRot()
         );
-
         ClientboundRotateHeadPacket headPacket = new ClientboundRotateHeadPacket(
                 fakePlayer,
                 (byte) (fakePlayer.getYRot() * 256.0F / 360.0F)
         );
 
-        broadcastExcept(fakePlayer.getUUID(), spawnPacket);
-        broadcastExcept(fakePlayer.getUUID(), headPacket);
+        ServerLevel targetLevel = fakePlayer.level();
+        broadcastInLevelExcept(targetLevel, fakePlayer.getUUID(), spawnPacket);
+        broadcastInLevelExcept(targetLevel, fakePlayer.getUUID(), headPacket);
     }
 
     public void sendLatencyPacket(UUID excludedUuid, ClientboundPlayerInfoUpdatePacket packet) {
@@ -94,10 +68,25 @@ public class FakePlayerPacketSender {
     private void broadcastExcept(UUID excludedUuid, Packet<?> packet) {
         for (ServerPlayer player : playerList.getPlayers()) {
             if (player == null || player.getUUID().equals(excludedUuid)) continue;
-
-            if (player.connection != null && !(player.connection instanceof FakeServerGamePacketListenerImpl)) {
+            if (isRealPlayer(player)) {
                 player.connection.send(packet);
             }
         }
+    }
+
+    private void broadcastInLevelExcept(ServerLevel targetLevel, UUID excludedUuid, Packet<?> packet) {
+        for (ServerPlayer player : playerList.getPlayers()) {
+            if (player == null || player.getUUID().equals(excludedUuid)) continue;
+            if (player.level() != targetLevel) continue;
+            if (isRealPlayer(player)) {
+                player.connection.send(packet);
+            }
+        }
+    }
+
+    private boolean isRealPlayer(ServerPlayer player) {
+        return player.connection != null
+                && !(player.connection instanceof FakeServerGamePacketListenerImpl)
+                && !(player.connection.connection instanceof FakeNetworkManager);
     }
 }

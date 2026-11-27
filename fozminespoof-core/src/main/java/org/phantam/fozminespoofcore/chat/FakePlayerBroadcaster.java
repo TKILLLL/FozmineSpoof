@@ -1,9 +1,9 @@
 package org.phantam.fozminespoofcore.chat;
 
 import org.bukkit.Bukkit;
-import org.bukkit.ChatColor;
 import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofcore.config.ConfigManager;
+import org.phantam.fozminespoofcore.utils.ColorUtils;
 
 import java.util.logging.Logger;
 
@@ -18,6 +18,9 @@ public class FakePlayerBroadcaster {
     }
 
     public void broadcastJoin(String botName) {
+        if (botName == null || botName.isEmpty()) {
+            return;
+        }
         if (!configManager.isJoinLeaveMessageEnable()) {
             DebugLogger.log(logger, "broadcastJoin: disabled (config false)");
             return;
@@ -27,12 +30,15 @@ public class FakePlayerBroadcaster {
             DebugLogger.log(logger, "broadcastJoin: raw message is null/empty");
             return;
         }
-        String msg = raw.replace("%fakeplayer_name%", botName);
-        DebugLogger.log(logger, "broadcastJoin: broadcasting -> " + msg);
-        broadcast(msg);
+        String formatted = formatMessage(raw, botName);
+        DebugLogger.log(logger, "broadcastJoin: broadcasting -> " + formatted);
+        broadcast(formatted);
     }
 
     public void broadcastLeave(String botName) {
+        if (botName == null || botName.isEmpty()) {
+            return;
+        }
         DebugLogger.log(logger, "broadcastLeave: called for " + botName);
         if (!configManager.isJoinLeaveMessageEnable()) {
             DebugLogger.log(logger, "broadcastLeave: disabled (config false)");
@@ -44,18 +50,25 @@ public class FakePlayerBroadcaster {
             DebugLogger.log(logger, "broadcastLeave: raw message is null/empty, skipping");
             return;
         }
-        String msg = raw.replace("%fakeplayer_name%", botName);
-        DebugLogger.log(logger, "broadcastLeave: final message = '" + msg + "'");
-        broadcast(msg);
+        String formatted = formatMessage(raw, botName);
+        DebugLogger.log(logger, "broadcastLeave: final message = '" + formatted + "'");
+        broadcast(formatted);
     }
 
-    private void broadcast(String message) {
-        if (message == null || message.isEmpty()) {
+    static String formatMessage(String rawTemplate, String botName) {
+        String coloredTemplate = ColorUtils.colorize(rawTemplate);
+        return coloredTemplate
+                .replace("%fakeplayer_name%", botName)
+                .replace("{name}", botName)
+                .replace("{bot}", botName);
+    }
+
+    private void broadcast(String coloredMessage) {
+        if (coloredMessage == null || coloredMessage.isEmpty()) {
             DebugLogger.log(logger, "broadcast: message empty, skipping");
             return;
         }
-        String colored = ChatColor.translateAlternateColorCodes('&', message);
-        Bukkit.broadcastMessage(colored);
-        DebugLogger.log(logger, "broadcast: sent -> " + colored);
+        Bukkit.broadcastMessage(coloredMessage);
+        DebugLogger.log(logger, "broadcast: sent -> " + coloredMessage);
     }
 }

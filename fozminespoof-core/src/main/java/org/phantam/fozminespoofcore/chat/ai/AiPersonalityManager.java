@@ -7,6 +7,7 @@ import org.phantam.fozminespoofapi.utils.DebugLogger;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
@@ -16,9 +17,18 @@ import java.util.concurrent.ThreadLocalRandom;
  */
 public class AiPersonalityManager {
 
+    private static final List<String> SITUATIONS = List.of(
+            "mining for diamonds at deepslate level",
+            "building a base near spawn",
+            "fighting mobs in a dark cave",
+            "farming wheat and potatoes",
+            "exploring a ruined portal",
+            "trading with villagers"
+    );
+
     private final JavaPlugin plugin;
-    private final List<String> personalities = new ArrayList<>();
-    private final List<String> speakingStyles = new ArrayList<>();
+    private volatile List<String> personalities = List.of();
+    private volatile List<String> speakingStyles = List.of();
 
     // In-memory assignment per bot: botNameLower -> BotProfile
     private final Map<String, BotProfile> botProfiles = new ConcurrentHashMap<>();
@@ -29,15 +39,19 @@ public class AiPersonalityManager {
     }
 
     public void reload() {
-        personalities.clear();
-        speakingStyles.clear();
-        botProfiles.clear();
+        List<String> loadedPersonalities = new ArrayList<>();
+        List<String> loadedStyles = new ArrayList<>();
 
-        loadYamlList("chats/ai/personalities.yml", "personalities", personalities);
-        loadYamlList("chats/ai/speaking_styles.yml", "speaking_styles", speakingStyles);
+        loadYamlList("chats/ai/personalities.yml", "personalities", loadedPersonalities);
+        loadYamlList("chats/ai/speaking_styles.yml", "speaking_styles", loadedStyles);
+
+        // Publish immutable snapshots before clearing cached profiles so concurrent readers never observe empty/mutating lists.
+        this.personalities = List.copyOf(loadedPersonalities);
+        this.speakingStyles = List.copyOf(loadedStyles);
+        this.botProfiles.clear();
 
         DebugLogger.log(plugin.getLogger(), "AiPersonalityManager: loaded %d personalities, %d speaking styles.",
-                personalities.size(), speakingStyles.size());
+                this.personalities.size(), this.speakingStyles.size());
     }
 
     private void loadYamlList(String relativePath, String key, List<String> targetList) {
@@ -56,7 +70,11 @@ public class AiPersonalityManager {
             YamlConfiguration config = YamlConfiguration.loadConfiguration(file);
             List<String> loaded = config.getStringList(key);
             if (loaded != null && !loaded.isEmpty()) {
-                targetList.addAll(loaded);
+                for (String entry : loaded) {
+                    if (entry != null && !entry.isBlank()) {
+                        targetList.add(entry);
+                    }
+                }
             }
         }
     }
@@ -67,7 +85,7 @@ public class AiPersonalityManager {
     public BotProfile assignProfile(String botName) {
         if (botName == null) return generateRandomProfile();
         BotProfile profile = generateRandomProfile();
-        botProfiles.put(botName.toLowerCase(), profile);
+        botProfiles.put(botName.toLowerCase(Locale.ROOT), profile);
         DebugLogger.log(plugin.getLogger(), "AiPersonalityManager: assigned unique profile to %s: [%s] | [%s]",
                 botName, profile.personality(), profile.speakingStyle());
         return profile;
@@ -75,31 +93,26 @@ public class AiPersonalityManager {
 
     public BotProfile getProfile(String botName) {
         if (botName == null) return generateRandomProfile();
-        return botProfiles.computeIfAbsent(botName.toLowerCase(), k -> generateRandomProfile());
+        return botProfiles.computeIfAbsent(botName.toLowerCase(Locale.ROOT), k -> generateRandomProfile());
     }
 
     public void removeProfile(String botName) {
         if (botName != null) {
-            botProfiles.remove(botName.toLowerCase());
+            botProfiles.remove(botName.toLowerCase(Locale.ROOT));
         }
     }
 
     private BotProfile generateRandomProfile() {
-        String p = personalities.isEmpty() ? "friendly survivalist"
-                : personalities.get(ThreadLocalRandom.current().nextInt(personalities.size()));
+        List<String> currentPersonalities = this.personalities;
+        List<String> currentStyles = this.speakingStyles;
 
-        String s = speakingStyles.isEmpty() ? "never uses any capital letters"
-                : speakingStyles.get(ThreadLocalRandom.current().nextInt(speakingStyles.size()));
+        String p = currentPersonalities.isEmpty() ? "friendly survivalist"
+                : currentPersonalities.get(ThreadLocalRandom.current().nextInt(currentPersonalities.size()));
 
-        List<String> situations = List.of(
-                "mining for diamonds at deepslate level",
-                "building a base near spawn",
-                "fighting mobs in a dark cave",
-                "farming wheat and potatoes",
-                "exploring a ruined portal",
-                "trading with villagers"
-        );
-        String sit = situations.get(ThreadLocalRandom.current().nextInt(situations.size()));
+        String s = currentStyles.isEmpty() ? "never uses any capital letters"
+                : currentStyles.get(ThreadLocalRandom.current().nextInt(currentStyles.size()));
+
+        String sit = SITUATIONS.get(ThreadLocalRandom.current().nextInt(SITUATIONS.size()));
 
         return new BotProfile(p, s, sit);
     }

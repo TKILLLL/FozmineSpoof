@@ -7,7 +7,15 @@ import org.phantam.fozminespoofcore.FozmineSpoofCore;
 import org.phantam.fozminespoofcore.config.ChatConfig;
 import org.phantam.fozminespoofcore.config.JoinMessageConfig;
 
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.LinkedList;
+import java.util.List;
+import java.util.Map;
+import java.util.Queue;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ThreadLocalRandom;
@@ -35,10 +43,12 @@ public class JoinChatProcessor {
     }
 
     /**
-     * Xử lý khi Real Player kết nối vào Server.
+     * Handles greeting chatter when a real human player connects to the server.
      */
     public void handleRealPlayerJoin(Player realPlayer) {
         if (realPlayer == null || !plugin.isEnabled()) return;
+        pruneExpiredCooldowns();
+
         var chatConfig = plugin.getConfigManager().getChatConfig();
         if (chatConfig == null || !chatConfig.isEnabled() || "ai".equalsIgnoreCase(chatConfig.getMode())) {
             return;
@@ -70,7 +80,7 @@ public class JoinChatProcessor {
     }
 
     /**
-     * Xử lý khi Bot vừa Spawn/Session Join vào Server từ Lifecycle.
+     * Queues a bot for casual session-join chatter upon entering the server.
      */
     public void handleBotSessionJoin(Player bot) {
         if (bot == null || !plugin.isEnabled()) return;
@@ -100,6 +110,14 @@ public class JoinChatProcessor {
         }
     }
 
+    /**
+     * Evicts expired player greeting cooldowns to prevent unbounded map growth across unique joins.
+     */
+    public void pruneExpiredCooldowns() {
+        long now = System.currentTimeMillis();
+        playerGreetingCooldowns.entrySet().removeIf(entry -> now >= entry.getValue());
+    }
+
     private void processPlayerGreetings(Player realPlayer, boolean isNewPlayer, JoinMessageConfig joinConfig, ChatConfig chatConfig) {
         int maxBurst = isNewPlayer ? joinConfig.getNewPlayerGreetingsMaxBurst() : joinConfig.getPlayerGreetingsMaxBurst();
         List<String> rawPhrases = isNewPlayer ? joinConfig.getNewPlayerGreetingsPhrases() : joinConfig.getPlayerGreetingsPhrases();
@@ -111,6 +129,10 @@ public class JoinChatProcessor {
 
         String realPlayerName = realPlayer.getName();
         UUID realPlayerUuid = realPlayer.getUniqueId();
+        Map<String, String> placeholders = Map.of(
+                "[name]", realPlayerName,
+                "%name%", realPlayerName
+        );
         long accumDelayTicks = 20L;
 
         List<String> uniquePhrases = getUniquePhrasesPool(rawPhrases, speakingBots.size());
@@ -118,17 +140,22 @@ public class JoinChatProcessor {
         for (int i = 0; i < speakingBots.size(); i++) {
             Player bot = speakingBots.get(i);
             String chosenPhrase = uniquePhrases.get(i);
-
-            String formattedMessage = chosenPhrase.replace("[name]", realPlayerName).replace("%name%", realPlayerName);
             markPhraseAsUsed(chosenPhrase);
 
             final long scheduledDelay = accumDelayTicks;
+            if (!plugin.isEnabled()) return;
+
             Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                if (!plugin.isEnabled()) return;
                 Player target = Bukkit.getPlayer(realPlayerUuid);
                 if (target == null || !target.isOnline()) return;
                 if (bot == null || !bot.isOnline() || !plugin.getFakePlayerManager().isBotOnline(bot.getName())) return;
 
-                chatProcessor.processChatAsync(bot, formattedMessage, chatConfig);
+                ChatConfig latestConfig = plugin.getConfigManager().getChatConfig();
+                if (latestConfig == null || !latestConfig.isEnabled() || "ai".equalsIgnoreCase(latestConfig.getMode())) {
+                    return;
+                }
+                chatProcessor.processChatAsync(bot, chosenPhrase, latestConfig, placeholders);
             }, scheduledDelay);
 
             accumDelayTicks += ThreadLocalRandom.current().nextLong(20L, 50L);
@@ -136,7 +163,7 @@ public class JoinChatProcessor {
     }
 
     private void tryScheduleSessionFlush() {
-        if (isSessionFlushTaskScheduled) return;
+        if (isSessionFlushTaskScheduled || !plugin.isEnabled()) return;
         if (pendingSessionBots.isEmpty()) return;
 
         isSessionFlushTaskScheduled = true;
@@ -149,9 +176,19 @@ public class JoinChatProcessor {
 
     private void executeSessionFlush() {
         if (pendingSessionBots.isEmpty()) return;
+        if (!plugin.isEnabled()) {
+            pendingSessionBots.clear();
+            return;
+        }
 
         ChatConfig chatConfig = plugin.getConfigManager().getChatConfig();
         JoinMessageConfig joinConfig = plugin.getJoinMessageConfig();
+
+        if (chatConfig == null || !chatConfig.isEnabled() || "ai".equalsIgnoreCase(chatConfig.getMode())
+                || joinConfig == null || !joinConfig.isSessionJoinChatsEnabled()) {
+            pendingSessionBots.clear();
+            return;
+        }
 
         if (getRealPlayerCount() < chatConfig.getMinRealPlayers()) {
             pendingSessionBots.clear();
@@ -163,14 +200,13 @@ public class JoinChatProcessor {
         }
 
         List<String> rawPhrases = joinConfig.getSessionJoinChatsPhrases();
-        if (rawPhrases == null || rawPhrases.isEmpty()) {
+        int maxBurst = joinConfig.getSessionJoinChatsMaxBurst();
+        if (rawPhrases == null || rawPhrases.isEmpty() || maxBurst <= 0) {
             pendingSessionBots.clear();
             return;
         }
 
-        int maxBurst = joinConfig.getSessionJoinChatsMaxBurst();
-        List<UUID> toProcess = new ArrayList<>();
-
+        Set<UUID> toProcess = new LinkedHashSet<>();
         UUID botUuid;
         while ((botUuid = pendingSessionBots.poll()) != null && toProcess.size() < maxBurst) {
             toProcess.add(botUuid);
@@ -187,19 +223,25 @@ public class JoinChatProcessor {
         for (UUID uuid : toProcess) {
             Player bot = Bukkit.getPlayer(uuid);
             if (bot != null && bot.isOnline() && plugin.getFakePlayerManager().isBotOnline(bot.getName())) {
-                dispatchBotSessionChat(bot, rawPhrases, chatConfig, accumDelayTicks);
+                dispatchBotSessionChat(bot, rawPhrases, accumDelayTicks);
                 accumDelayTicks += ThreadLocalRandom.current().nextLong(30L, 60L);
             }
         }
     }
 
-    private void dispatchBotSessionChat(Player bot, List<String> rawPhrases, ChatConfig chatConfig, long delayTicks) {
+    private void dispatchBotSessionChat(Player bot, List<String> rawPhrases, long delayTicks) {
+        if (!plugin.isEnabled()) return;
         String chosenPhrase = selectNonRepeatingPhrase(rawPhrases);
         markPhraseAsUsed(chosenPhrase);
 
         Bukkit.getScheduler().runTaskLater(plugin, () -> {
+            if (!plugin.isEnabled()) return;
             if (bot == null || !bot.isOnline() || !plugin.getFakePlayerManager().isBotOnline(bot.getName())) return;
-            chatProcessor.processChatAsync(bot, chosenPhrase, chatConfig);
+            ChatConfig latestConfig = plugin.getConfigManager().getChatConfig();
+            if (latestConfig == null || !latestConfig.isEnabled() || "ai".equalsIgnoreCase(latestConfig.getMode())) {
+                return;
+            }
+            chatProcessor.processChatAsync(bot, chosenPhrase, latestConfig);
         }, delayTicks);
     }
 
@@ -212,13 +254,16 @@ public class JoinChatProcessor {
     }
 
     private void setPlayerCooldown(UUID uuid, double delaySeconds) {
+        if (delaySeconds <= 0) return;
         playerGreetingCooldowns.put(uuid, System.currentTimeMillis() + (long) (delaySeconds * 1000.0));
     }
 
     private List<String> getUniquePhrasesPool(List<String> rawPhrases, int requiredCount) {
         List<String> pool = new ArrayList<>();
         List<String> available = new ArrayList<>(rawPhrases);
-        available.removeIf(recentPhrasesCache::contains);
+        synchronized (recentPhrasesCache) {
+            available.removeIf(recentPhrasesCache::contains);
+        }
         if (available.isEmpty()) available = new ArrayList<>(rawPhrases);
         Collections.shuffle(available);
 
@@ -234,7 +279,9 @@ public class JoinChatProcessor {
 
     private String selectNonRepeatingPhrase(List<String> rawPhrases) {
         List<String> available = new ArrayList<>(rawPhrases);
-        available.removeIf(recentPhrasesCache::contains);
+        synchronized (recentPhrasesCache) {
+            available.removeIf(recentPhrasesCache::contains);
+        }
         if (available.isEmpty()) available = rawPhrases;
         return available.get(ThreadLocalRandom.current().nextInt(available.size()));
     }
