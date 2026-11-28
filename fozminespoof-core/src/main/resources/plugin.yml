@@ -17,7 +17,7 @@ commands:
       - fakeplayer
       - fozminespoof
     permission: fozminespoof.admin
-    usage: /<command> <add|spawn|despawn|remove|list|info|reload> [args]
+    usage: /<command> <add|spawn|despawn|remove|list|info|ai|reload> [args]
 
 permissions:
   fozminespoof.admin:

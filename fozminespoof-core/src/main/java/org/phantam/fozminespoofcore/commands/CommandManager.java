@@ -6,6 +6,7 @@ import org.bukkit.command.CommandSender;
 import org.bukkit.command.TabCompleter;
 import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofcore.FozmineSpoofCore;
+import org.phantam.fozminespoofcore.ai.command.AiDebugCommand;
 import org.phantam.fozminespoofcore.commands.subcommands.*;
 import org.phantam.fozminespoofcore.config.MessageManager;
 
@@ -29,6 +30,7 @@ public class CommandManager implements CommandExecutor, TabCompleter {
         registerSubCommand(new RemoveCommand(plugin));
         registerSubCommand(new ListCommand(plugin));
         registerSubCommand(new InfoCommand(plugin));
+        registerSubCommand(new AiDebugCommand(plugin));
         registerSubCommand(new ReloadCommand(plugin));
     }
 

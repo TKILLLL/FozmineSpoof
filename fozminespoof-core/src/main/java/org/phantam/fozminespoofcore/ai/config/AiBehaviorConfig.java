@@ -417,6 +417,12 @@ public class AiBehaviorConfig {
 
     public boolean isEnabled() { return enabled; }
 
+    /**
+     * Updates the in-memory enabled flag at runtime (e.g. via {@code /spoof ai toggle}).
+     * Subsequent {@link #reload()} calls restore the value from {@code ai-behavior.yml}.
+     */
+    public void setEnabled(boolean enabled) { this.enabled = enabled; }
+
     public String getProvider() { return provider; }
     public String getApiKey() { return apiKey; }
     public boolean isInheritChatAiCredentials() { return inheritChatAiCredentials; }

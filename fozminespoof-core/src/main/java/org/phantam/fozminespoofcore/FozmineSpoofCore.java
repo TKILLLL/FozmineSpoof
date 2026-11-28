@@ -7,6 +7,7 @@ import org.phantam.fozminespoofapi.FozmineSpoofProvider;
 import org.phantam.fozminespoofapi.FozminespoofApi;
 import org.phantam.fozminespoofapi.database.IFakePlayerDatabase;
 import org.phantam.fozminespoofapi.utils.DebugLogger;
+import org.phantam.fozminespoofcore.ai.AiBehaviorManager;
 import org.phantam.fozminespoofcore.chat.*;
 import org.phantam.fozminespoofcore.chat.ai.AiChatProcessor;
 import org.phantam.fozminespoofcore.chat.ai.AiPersonalityManager;
@@ -58,6 +59,7 @@ public class FozmineSpoofCore extends JavaPlugin {
     private AiChatProcessor aiChatProcessor;
     private AiHelperBotManager aiHelperBotManager;
     private ChatTabCompleteListener chatTabCompleteListener;
+    private AiBehaviorManager aiBehaviorManager;
     private SkinManager skinManager;
     private PingJitterTask pingJitterTask;
 
@@ -118,6 +120,8 @@ public class FozmineSpoofCore extends JavaPlugin {
 
             logConsole("&#00F2FE[6/8] &#3B82F6Setting up Chat Simulation Engine & Interceptors...");
             setupChatSystem();
+            this.aiBehaviorManager = new AiBehaviorManager(this);
+            this.aiBehaviorManager.start();
             registerExternalExtensions();
             logChatEngineStatus();
 
@@ -204,6 +208,15 @@ public class FozmineSpoofCore extends JavaPlugin {
                 this.botLifecycleManager.shutdown();
             } catch (Exception e) {
                 DebugLogger.log(getLogger(), "FozmineSpoofCore: error shutting down lifecycle manager: %s", e.getMessage());
+            }
+        }
+
+        if (this.aiBehaviorManager != null) {
+            try {
+                this.aiBehaviorManager.shutdown();
+                logConsole("&#00F2FE  ▪ &#9CA3AFAI Behavior Engine shut down.");
+            } catch (Exception e) {
+                DebugLogger.log(getLogger(), "FozmineSpoofCore: error shutting down AI behavior manager: %s", e.getMessage());
             }
         }
 
@@ -462,6 +475,7 @@ public class FozmineSpoofCore extends JavaPlugin {
     public AiChatProcessor getAiChatProcessor() { return aiChatProcessor; }
     public AiHelperBotManager getAiHelperBotManager() { return aiHelperBotManager; }
     public ChatTabCompleteListener getChatTabCompleteListener() { return chatTabCompleteListener; }
+    public AiBehaviorManager getAiBehaviorManager() { return aiBehaviorManager; }
     public SkinManager getSkinManager() { return skinManager; }
     public PingJitterTask getPingJitterTask() { return pingJitterTask; }
 }

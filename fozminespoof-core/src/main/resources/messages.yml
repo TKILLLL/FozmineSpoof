@@ -64,6 +64,7 @@ commands:
       remove: "remove <name> | Permanently delete a fake player from database"
       list: "list | Display all registered fake players and online statuses"
       info: "info <name> | View detailed status, location, and UUID of a bot"
+      ai: "ai <status|profile|learn|dispatch|state|summon|toggle|reload|save> | Inspect and control the AI behavior engine"
       reload: "reload | Hot-reload configurations and synchronize database"
 
 

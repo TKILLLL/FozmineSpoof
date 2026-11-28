@@ -102,6 +102,11 @@ public class ReloadCommand implements SubCommand {
                 DebugLogger.log(plugin.getLogger(), "ReloadCommand: AI chat runtime state reset");
             }
 
+            if (plugin.getAiBehaviorManager() != null) {
+                plugin.getAiBehaviorManager().reload();
+                DebugLogger.log(plugin.getLogger(), "ReloadCommand: AI behavior manager reloaded");
+            }
+
             // 4. Restart Chat Scheduler with updated config
             if (plugin.getChatScheduler() != null) {
                 plugin.getChatScheduler().stop();

@@ -101,6 +101,10 @@ public class BotJoinQuitListener implements Listener {
                 plugin.getJoinChatProcessor().handleBotQuit(player);
             }
 
+            if (plugin.getAiBehaviorManager() != null) {
+                plugin.getAiBehaviorManager().onBotDespawn(player.getUniqueId());
+            }
+
             // Internal despawns unregister from FakePlayerManager before firing PlayerQuitEvent,
             // so isBotOnline(name) is true here ONLY for genuine external quits while the plugin is enabled.
             if (plugin.isEnabled()
