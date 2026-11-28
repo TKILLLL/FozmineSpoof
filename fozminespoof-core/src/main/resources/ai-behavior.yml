@@ -1,0 +1,69 @@
+# ==================================================================================== #
+#                 FOZMINE SPOOF - AI BEHAVIOR & MOTION ENGINE CONFIG                   #
+# ==================================================================================== #
+# Enables autonomous LLM-guided strategic behavior, local player motion learning,
+# and tick-level reflex execution for fake players.
+# Disabled by default so existing installations are unaffected until opted in.
+# ==================================================================================== #
+
+enabled: false
+
+api:
+  # Supported providers: GEMINI, OPENAI, GROQ, CUSTOM
+  provider: "GEMINI"
+  # Leave blank ("") to inherit from chats/ai-chat-bot.yml when inherit-chat-ai-credentials is true
+  api-key: ""
+  inherit-chat-ai-credentials: true
+  # Custom OpenAI-compatible or override endpoint URL (e.g., "http://localhost:11434/v1/chat/completions")
+  endpoint: ""
+  # Leave blank ("") to use the provider's default model
+  model: ""
+  timeout-seconds: 15
+  max-tokens: 1024
+  temperature: 0.3
+  max-requests-per-minute: 15
+
+collector:
+  enabled: true
+  sample-interval-ticks: 2
+  afk-threshold-ms: 3000
+  max-ping-ms: 200
+  # Clamped to [5000, 10000]
+  bank-capacity: 8000
+  # Clamped to [10, 20]
+  motion-clip-ticks: 15
+  flush-interval-seconds: 60
+  data-directory: "data"
+
+learning:
+  enabled: true
+  interval-seconds: 180
+  min-new-samples: 150
+  max-chat-samples-per-batch: 40
+  max-command-samples-per-batch: 30
+
+dispatcher:
+  enabled: true
+  # Clamped to [10, 20]
+  flush-interval-ticks: 15
+  max-bots-per-batch: 16
+  min-decision-cooldown-ticks: 40
+  periodic-refresh-ticks: 200
+  cold-start-fallback-enabled: true
+
+executor:
+  reflex-interval-ticks: 1
+  max-yaw-step-degrees: 18.0
+  max-pitch-step-degrees: 12.0
+  walk-speed-blocks-per-tick: 0.215
+  sprint-speed-blocks-per-tick: 0.28
+  allow-block-break: false
+  allow-combat-damage: true
+  allow-chat: true
+  allow-commands: false
+  allowed-commands:
+    - "/spawn"
+    - "/is"
+    - "/home"
+  avoid-botworld-gravity: true
+  active-worlds: []

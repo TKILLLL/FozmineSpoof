@@ -1,0 +1,129 @@
+package org.phantam.fozminespoofcore.ai.model;
+
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class BatchDecisionDtoTest {
+
+    @Test
+    @DisplayName("StrategicState.fromString handles case, hyphens, spaces, and defaults to IDLE")
+    void testStrategicStateFromString() {
+        assertEquals(StrategicState.MOVE_TO, StrategicState.fromString("move-to"));
+        assertEquals(StrategicState.LOOK_AROUND, StrategicState.fromString("  look around "));
+        assertEquals(StrategicState.ATTACK, StrategicState.fromString("ATTACK"));
+        assertEquals(StrategicState.IDLE, StrategicState.fromString(null));
+        assertEquals(StrategicState.IDLE, StrategicState.fromString(""));
+        assertEquals(StrategicState.IDLE, StrategicState.fromString("NOT_A_REAL_STATE"));
+    }
+
+    @Test
+    @DisplayName("BatchDecisionRequest round-trips via Gson with BotSnapshot and ServerBehaviorProfile")
+    void testBatchDecisionRequestRoundTrip() {
+        ContextVector ctx = new ContextVector(0.9, 0.8, 0.35, 0.5, 0.0, 0.66);
+        BatchDecisionRequest.BotSnapshot snapshot = new BatchDecisionRequest.BotSnapshot(
+                "bot-1",
+                StrategicState.WANDER,
+                ReflexState.NONE,
+                "PERIODIC_REFRESH",
+                ctx,
+                "world",
+                120.5,
+                64.0,
+                -42.25,
+                "PLAINS",
+                "Zombie",
+                "anyone want to mine?"
+        );
+        BatchDecisionRequest request = new BatchDecisionRequest(
+                ServerBehaviorProfile.coldStartDefault(),
+                4200L,
+                "DAY",
+                List.of(snapshot)
+        );
+
+        String json = request.toJson();
+        BatchDecisionRequest decoded = BatchDecisionRequest.fromJson(json);
+
+        assertEquals(4200L, decoded.serverTick());
+        assertEquals("DAY", decoded.worldTimePhase());
+        assertEquals(1, decoded.bots().size());
+        assertEquals("bot-1", decoded.bots().get(0).botId());
+        assertEquals(StrategicState.WANDER, decoded.bots().get(0).currentState());
+        assertEquals(ReflexState.NONE, decoded.bots().get(0).activeReflex());
+        assertEquals(ctx, decoded.bots().get(0).context());
+    }
+
+    @Test
+    @DisplayName("BatchDecisionResponse.parseLenient handles markdown fences, wrapped object, bare array, and garbage")
+    void testParseLenientFormats() {
+        String fencedWrapped = """
+                Here are the bot decisions:
+                ```json
+                {
+                  "decisions": [
+                    {
+                      "botId": "AlexBot",
+                      "state": "move-to",
+                      "targetX": 100.5,
+                      "targetY": 64.0,
+                      "targetZ": -20.0,
+                      "durationTicks": 120,
+                      "urgency": 0.85,
+                      "reason": "head toward village"
+                    },
+                    {
+                      "botId": "SteveBot",
+                      "state": "CHAT",
+                      "chatMessage": "brb mining iron",
+                      "durationTicks": 40,
+                      "urgency": 1.5,
+                      "reason": "reply to player"
+                    }
+                  ]
+                }
+                ```
+                """;
+
+        BatchDecisionResponse wrappedResp = BatchDecisionResponse.parseLenient(fencedWrapped);
+        assertEquals(2, wrappedResp.decisions().size());
+
+        BatchDecisionResponse.BotCommand first = wrappedResp.decisions().get(0);
+        assertEquals("AlexBot", first.botId());
+        assertEquals(StrategicState.MOVE_TO, first.state());
+        assertEquals(100.5, first.targetX());
+        assertEquals(64.0, first.targetY());
+        assertEquals(-20.0, first.targetZ());
+        assertEquals(120, first.durationTicks());
+        assertEquals(0.85, first.urgency(), 1e-6);
+
+        BatchDecisionResponse.BotCommand second = wrappedResp.decisions().get(1);
+        assertEquals("SteveBot", second.botId());
+        assertEquals(StrategicState.CHAT, second.state());
+        assertNull(second.targetX());
+        assertEquals("brb mining iron", second.chatMessage());
+        assertEquals(1.0, second.urgency(), 1e-6);
+
+        String bareArray = """
+                [
+                  {
+                    "botId": "MinerBot",
+                    "state": "UNKNOWN_ACTION",
+                    "durationTicks": -10,
+                    "reason": "fallback check"
+                  }
+                ]
+                """;
+        BatchDecisionResponse arrayResp = BatchDecisionResponse.parseLenient(bareArray);
+        assertEquals(1, arrayResp.decisions().size());
+        assertEquals(StrategicState.IDLE, arrayResp.decisions().get(0).state());
+        assertEquals(0, arrayResp.decisions().get(0).durationTicks());
+
+        assertTrue(BatchDecisionResponse.parseLenient("not json at all").decisions().isEmpty());
+        assertTrue(BatchDecisionResponse.parseLenient("").decisions().isEmpty());
+        assertTrue(BatchDecisionResponse.parseLenient(null).decisions().isEmpty());
+    }
+}
