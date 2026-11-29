@@ -65,8 +65,10 @@ public final class TranslatorService {
             return "";
         }
 
-        if (targetLang == null || targetLang.trim().isEmpty() || "none".equalsIgnoreCase(targetLang.trim())) {
-            DebugLogger.logFine(LOGGER, "TranslatorService: translation disabled (targetLang=none)");
+        if (targetLang == null || targetLang.trim().isEmpty()
+                || "none".equalsIgnoreCase(targetLang.trim())
+                || "auto".equalsIgnoreCase(targetLang.trim())) {
+            DebugLogger.logFine(LOGGER, "TranslatorService: translation disabled/auto (%s)", targetLang);
             return text;
         }
 

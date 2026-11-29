@@ -27,6 +27,7 @@ import org.phantam.fozminespoofcore.ai.model.ProfileProvider;
 import org.phantam.fozminespoofcore.ai.model.ReflexState;
 import org.phantam.fozminespoofcore.ai.model.ServerBehaviorProfile;
 import org.phantam.fozminespoofcore.ai.model.StrategicState;
+import org.phantam.fozminespoofcore.ai.perception.BotPerceptionService;
 import org.phantam.fozminespoofcore.chat.ai.ServerContextTracker;
 import org.phantam.fozminespoofcore.manager.FakePlayerManager;
 
@@ -495,12 +496,14 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
 
     private BatchDecisionRequest.BotSnapshot buildSnapshot(Player bot, String reason, String chatSnippet) {
         UUID botId = bot.getUniqueId();
+        String botName = safeBotName(bot);
         StrategicState currentState = decisionApplier.getCurrentStrategicState(botId);
         ReflexState activeReflex = decisionApplier.getCurrentReflexState(botId);
 
         double healthRatio = computeHealthRatio(bot);
         double foodRatio = clampUnit(bot.getFoodLevel() / 20.0);
-        ContextVector.HeldItemCategory heldCategory = classifyHeldItem(bot);
+        ContextVector.HeldItemCategory heldCategory =
+                BotPerceptionService.classifyHeldItem(BotPerceptionService.getMainHandMaterial(bot));
 
         Location loc = safeLocation(bot);
         World world = safeWorld(bot, loc);
@@ -508,22 +511,29 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
         double x = loc != null ? loc.getX() : 0.0;
         double y = loc != null ? loc.getY() : 64.0;
         double z = loc != null ? loc.getZ() : 0.0;
-        String biomeName = resolveBiomeName(world, loc);
-        boolean frontBlocked = isFrontBlocked(loc);
+        String biomeName = BotPerceptionService.resolveBiomeName(world, loc);
+        boolean frontBlocked = BotPerceptionService.isFrontBlocked(loc);
 
-        NearestEntityInfo nearest = findNearestEntity(bot, loc);
+        BotPerceptionService.NearestEntityInfo nearest =
+                BotPerceptionService.scanNearestEntity(bot, ENTITY_SCAN_RADIUS, ENTITY_SCAN_VERTICAL);
 
         ContextVector context = new ContextVector(
                 healthRatio,
                 foodRatio,
-                nearest.normalizedDist(),
+                nearest.normalizedDistance(),
                 nearest.entityTypeWeight(),
                 frontBlocked,
                 heldCategory
         );
 
+        String equipmentSummary = BotPerceptionService.summarizeEquipment(bot);
+
         return new BatchDecisionRequest.BotSnapshot(
                 botId.toString(),
+                botName,
+                "",
+                "",
+                equipmentSummary,
                 currentState,
                 activeReflex,
                 reason,
@@ -536,79 +546,20 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
         );
     }
 
-    private record NearestEntityInfo(double normalizedDist, double entityTypeWeight, String entityName) {}
-
-    private static NearestEntityInfo findNearestEntity(Player bot, Location botLoc) {
-        if (botLoc == null) {
-            return new NearestEntityInfo(1.0, 0.0, "");
-        }
+    private static String safeBotName(Player bot) {
         try {
-            List<Entity> nearby = bot.getNearbyEntities(ENTITY_SCAN_RADIUS, ENTITY_SCAN_VERTICAL, ENTITY_SCAN_RADIUS);
-            if (nearby == null || nearby.isEmpty()) {
-                return new NearestEntityInfo(1.0, 0.0, "");
-            }
-            Entity closest = null;
-            double closestDistSq = Double.MAX_VALUE;
-            for (Entity entity : nearby) {
-                if (entity == null || entity.equals(bot) || !(entity instanceof LivingEntity)) {
-                    continue;
-                }
-                Location entityLoc = entity.getLocation();
-                if (entityLoc == null || (entityLoc.getWorld() != null && !entityLoc.getWorld().equals(botLoc.getWorld()))) {
-                    continue;
-                }
-                double dSq = botLoc.distanceSquared(entityLoc);
-                if (dSq < closestDistSq) {
-                    closestDistSq = dSq;
-                    closest = entity;
-                }
-            }
-            if (closest == null) {
-                return new NearestEntityInfo(1.0, 0.0, "");
-            }
-            double dist = Math.sqrt(closestDistSq);
-            double normalizedDist = clampUnit(dist / ENTITY_SCAN_RADIUS);
-            double typeWeight = (closest instanceof Player) ? 1.0 : 0.5;
-            String name = closest.getName() != null ? closest.getName() : closest.getType().name();
-            return new NearestEntityInfo(normalizedDist, typeWeight, name);
+            return bot.getName() != null ? bot.getName() : "";
         } catch (Throwable ignored) {
-            return new NearestEntityInfo(1.0, 0.0, "");
+            return "";
         }
     }
 
     private static double computeHealthRatio(Player bot) {
         try {
-            AttributeInstance maxAttr = bot.getAttribute(Attribute.GENERIC_MAX_HEALTH);
-            double maxHealth = (maxAttr != null && maxAttr.getValue() > 0.0) ? maxAttr.getValue() : 20.0;
+            double maxHealth = BotPerceptionService.resolveMaxHealth(bot);
             return clampUnit(bot.getHealth() / maxHealth);
         } catch (Throwable ignored) {
             return 1.0;
-        }
-    }
-
-    private static ContextVector.HeldItemCategory classifyHeldItem(Player bot) {
-        try {
-            EntityEquipment equipment = bot.getEquipment();
-            ItemStack mainHand = equipment != null ? equipment.getItemInMainHand() : null;
-            if (mainHand == null || mainHand.getType() == Material.AIR) {
-                return ContextVector.HeldItemCategory.EMPTY;
-            }
-            Material type = mainHand.getType();
-            if (type.isEdible()) {
-                return ContextVector.HeldItemCategory.FOOD;
-            }
-            String name = type.name();
-            if (name.endsWith("_SWORD") || name.endsWith("_AXE")
-                    || type == Material.BOW || type == Material.CROSSBOW || type == Material.TRIDENT) {
-                return ContextVector.HeldItemCategory.WEAPON;
-            }
-            if (name.endsWith("_PICKAXE") || name.endsWith("_SHOVEL") || name.endsWith("_HOE")
-                    || type == Material.SHEARS || type == Material.FISHING_ROD) {
-                return ContextVector.HeldItemCategory.TOOL;
-            }
-            return ContextVector.HeldItemCategory.EMPTY;
-        } catch (Throwable ignored) {
-            return ContextVector.HeldItemCategory.EMPTY;
         }
     }
 
@@ -635,45 +586,6 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
             return bot.getWorld();
         } catch (Throwable ignored) {
             return null;
-        }
-    }
-
-    private static String resolveBiomeName(World world, Location loc) {
-        if (world == null || loc == null) {
-            return "PLAINS";
-        }
-        try {
-            var biome = world.getBiome(loc);
-            return biome != null ? biome.name() : "PLAINS";
-        } catch (Throwable ignored) {
-            return "PLAINS";
-        }
-    }
-
-    private static boolean isFrontBlocked(Location loc) {
-        if (loc == null) {
-            return false;
-        }
-        try {
-            if (loc.getWorld() == null) {
-                return false;
-            }
-            Vector dir = loc.getDirection();
-            if (dir == null) {
-                return false;
-            }
-            Vector horizontal = dir.clone().setY(0);
-            if (horizontal.lengthSquared() < 1e-6) {
-                return false;
-            }
-            horizontal.normalize();
-            Location ahead = loc.clone().add(horizontal);
-            Block feetBlock = ahead.getBlock();
-            Block headBlock = ahead.clone().add(0, 1, 0).getBlock();
-            return (feetBlock != null && feetBlock.getType().isSolid())
-                    || (headBlock != null && headBlock.getType().isSolid());
-        } catch (Throwable ignored) {
-            return false;
         }
     }
 

@@ -1,5 +1,6 @@
 package org.phantam.fozminespoofcore.chat.ai;
 
+import org.phantam.fozminespoofcore.ai.debug.AiDebugTracer;
 import org.phantam.fozminespoofcore.config.AiConfig;
 
 import java.util.HashMap;
@@ -22,7 +23,8 @@ import java.util.logging.Logger;
 /**
  * Coordinates AI provider request traffic using per-player smooth token buckets,
  * a global RPM token bucket, bounded concurrency permits, a priority queue
- * ({@link Priority#HELP} &gt; {@link Priority#PLAYER} &gt; {@link Priority#AMBIENT}),
+ * ({@link Priority#HELP} &gt; {@link Priority#PLAYER} &gt; {@link Priority#BEHAVIOR_BATCH}
+ * &gt; {@link Priority#AMBIENT} &gt; {@link Priority#PROFILE_LEARN}),
  * exponential upstream HTTP 429 backoff, and a bounded TTL cache for AI-Help FAQs.
  */
 public class AiTrafficController {
@@ -37,12 +39,18 @@ public class AiTrafficController {
     public enum Priority {
         HELP(0),
         PLAYER(1),
-        AMBIENT(2);
+        BEHAVIOR_BATCH(2),
+        AMBIENT(3),
+        PROFILE_LEARN(4);
 
         public final int rank;
 
         Priority(int rank) {
             this.rank = rank;
+        }
+
+        public boolean isSystemTraffic() {
+            return this == BEHAVIOR_BATCH || this == AMBIENT || this == PROFILE_LEARN;
         }
     }
 
@@ -176,14 +184,16 @@ public class AiTrafficController {
                     ? (int) Math.max(1L, (backoffUntilMs - now + 999L) / 1000L)
                     : 0;
 
-            // Reject ambient chatter immediately during upstream 429 backoff
-            if (effectivePriority == Priority.AMBIENT && inBackoff) {
+            // Reject system traffic immediately during upstream 429 backoff
+            if (effectivePriority.isSystemTraffic() && inBackoff) {
+                AiDebugTracer.trace(AiDebugTracer.Category.TRAFFIC, logger,
+                        "Rejected %s during global backoff (%ds remaining)", effectivePriority, backoffRemainingSeconds);
                 return new DispatchDecision(SubmitResult.GLOBAL_BACKOFF, backoffRemainingSeconds);
             }
 
-            // Smooth per-player token bucket (skipped for AMBIENT, null UUID, or <= 0 refill rate)
+            // Smooth per-player token bucket (skipped for system traffic, null UUID, or <= 0 refill rate)
             boolean consumedPlayerToken = false;
-            if (effectivePriority != Priority.AMBIENT && playerUuid != null && playerRefillPerMin > 0) {
+            if (!effectivePriority.isSystemTraffic() && playerUuid != null && playerRefillPerMin > 0) {
                 TokenBucket bucket = playerBuckets.get(playerUuid);
                 if (bucket == null) {
                     if (playerBuckets.size() >= MAX_TRACKED_PLAYER_BUCKETS) {
@@ -199,6 +209,8 @@ public class AiTrafficController {
                     double needed = Math.max(0.0, 1.0 - bucket.tokens);
                     long waitMs = Math.max(1L, (long) Math.ceil((needed * 60_000.0) / playerRefillPerMin));
                     int retryAfterSeconds = (int) Math.max(1L, (waitMs + 999L) / 1000L);
+                    AiDebugTracer.trace(AiDebugTracer.Category.TRAFFIC, logger,
+                            "Throttled %s for player=%s (retryAfter=%ds)", effectivePriority, playerUuid, retryAfterSeconds);
                     return new DispatchDecision(SubmitResult.PLAYER_THROTTLED, retryAfterSeconds);
                 }
 
@@ -212,10 +224,16 @@ public class AiTrafficController {
                     if (consumedPlayerToken) {
                         refundPlayerTokenLocked(playerUuid, playerBurst);
                     }
+                    AiDebugTracer.trace(AiDebugTracer.Category.TRAFFIC, logger,
+                            "Queue full during global backoff for %s (queued=%d/%d)",
+                            effectivePriority, pendingQueue.size(), maxQueued);
                     return new DispatchDecision(SubmitResult.GLOBAL_BACKOFF, backoffRemainingSeconds);
                 }
                 pendingQueue.offer(new QueuedRequest(effectivePriority, sequenceCounter++, asyncWork));
                 scheduleDrainLocked(now);
+                AiDebugTracer.trace(AiDebugTracer.Category.TRAFFIC, logger,
+                        "Queued %s during global backoff (queued=%d/%d)",
+                        effectivePriority, pendingQueue.size(), maxQueued);
                 return new DispatchDecision(SubmitResult.QUEUED, 0);
             }
 
@@ -239,11 +257,17 @@ public class AiTrafficController {
                 }
                 inFlight++;
                 executeImmediately = true;
+                AiDebugTracer.trace(AiDebugTracer.Category.TRAFFIC, logger,
+                        "Accepted %s immediately (inFlight=%d/%d, queued=%d)",
+                        effectivePriority, inFlight, maxConcurrent, pendingQueue.size());
             } else {
-                // Preserve queue headroom for real players: drop AMBIENT when queue is >50% full
-                if (effectivePriority == Priority.AMBIENT
+                // Preserve queue headroom for real players: drop system traffic when queue is >50% full
+                if (effectivePriority.isSystemTraffic()
                         && (maxQueued == 0 || pendingQueue.size() * 2 > maxQueued)) {
                     int retryAfter = estimateQueueRetrySecondsLocked(now, globalRpm);
+                    AiDebugTracer.trace(AiDebugTracer.Category.TRAFFIC, logger,
+                            "Shed system traffic %s at >50%% queue capacity (queued=%d/%d)",
+                            effectivePriority, pendingQueue.size(), maxQueued);
                     return new DispatchDecision(SubmitResult.QUEUE_FULL, retryAfter);
                 }
 
@@ -252,11 +276,17 @@ public class AiTrafficController {
                         refundPlayerTokenLocked(playerUuid, playerBurst);
                     }
                     int retryAfter = estimateQueueRetrySecondsLocked(now, globalRpm);
+                    AiDebugTracer.trace(AiDebugTracer.Category.TRAFFIC, logger,
+                            "Queue full for %s (queued=%d/%d, retryAfter=%ds)",
+                            effectivePriority, pendingQueue.size(), maxQueued, retryAfter);
                     return new DispatchDecision(SubmitResult.QUEUE_FULL, retryAfter);
                 }
 
                 pendingQueue.offer(new QueuedRequest(effectivePriority, sequenceCounter++, asyncWork));
                 scheduleDrainLocked(now);
+                AiDebugTracer.trace(AiDebugTracer.Category.TRAFFIC, logger,
+                        "Queued %s (inFlight=%d/%d, queued=%d/%d)",
+                        effectivePriority, inFlight, maxConcurrent, pendingQueue.size(), maxQueued);
                 return new DispatchDecision(SubmitResult.QUEUED, 0);
             }
         }
@@ -293,8 +323,11 @@ public class AiTrafficController {
         }
 
         if (shouldWarn && logger != null) {
-            logger.warning("[AI] Upstream rate limit (HTTP 429) detected; pausing ambient AI chat and backing off for "
+            logger.warning("[AI] Upstream rate limit (HTTP 429) detected; pausing system AI traffic and backing off for "
                     + appliedSeconds + "s.");
+            AiDebugTracer.trace(AiDebugTracer.Category.TRAFFIC, logger,
+                    "Upstream HTTP 429 backoff activated for %ds (consecutive=%d)",
+                    appliedSeconds, consecutiveRateLimits);
         }
     }
 

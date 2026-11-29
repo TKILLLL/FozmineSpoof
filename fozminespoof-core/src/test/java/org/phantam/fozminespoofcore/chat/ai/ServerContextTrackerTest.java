@@ -226,6 +226,13 @@ class ServerContextTrackerTest {
         assertEquals("vi", ServerContextTracker.inferLanguage("cai nay la gi"));
         assertEquals("vi", ServerContextTracker.inferLanguage("the nao roi ae"));
         assertEquals("vi", ServerContextTracker.inferLanguage("ban len k"));
+        assertEquals("vi", ServerContextTracker.inferLanguage("chao mn nha"));
+        assertEquals("vi", ServerContextTracker.inferLanguage("may h reset vay mn"));
+        assertEquals("vi", ServerContextTracker.inferLanguage("bi mob tan cong roi"));
+        assertEquals("vi", ServerContextTracker.inferLanguage("di dao khoang ko ae"));
+        assertEquals("vi", ServerContextTracker.inferLanguage("lag qua di mat"));
+        assertEquals("vi", ServerContextTracker.inferLanguage("bro o dau v"));
+        assertEquals("vi", ServerContextTracker.inferLanguage("lam gi nua thi lam"));
 
         // English sentences (including words like "ban", "dang", "dc") must NOT trigger Vietnamese
         assertEquals("en", ServerContextTracker.inferLanguage("please ban this hacker"));
@@ -233,6 +240,7 @@ class ServerContextTrackerTest {
         assertEquals("en", ServerContextTracker.inferLanguage("can anyone help me find diamonds"));
         assertEquals("en", ServerContextTracker.inferLanguage("going to the farm now"));
         assertEquals("en", ServerContextTracker.inferLanguage("dang bro that creeper blew up my house"));
+        assertEquals("en", ServerContextTracker.inferLanguage("may I ask where the shop is"));
 
         // Language-neutral tokens return "" and preserve existing inferred language
         assertEquals("", ServerContextTracker.inferLanguage("haha"));

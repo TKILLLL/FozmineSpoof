@@ -32,24 +32,24 @@ chat-interactions:
       - "chao mn"
 
     # Probability to trigger response (0.0 = 0% | 1.0 = 100%)
-    chance: 0.7
+    chance: 0.55
 
     # Cooldown matrix to prevent chat floods (Time in seconds)
     cooldowns:
-      global: 15       # Minimum delay before ANY fake player can trigger this again
-      per-player: 30   # Minimum delay before the SAME player can trigger this again
+      global: 25       # Minimum delay before ANY fake player can trigger this again
+      per-player: 60   # Minimum delay before the SAME player can trigger this again
 
     # Maximum responses allowed in a single conversation burst
     max-burst: 2
 
     # Human reaction delay (seconds) before fake player begins typing (Format: "min-max")
-    delay-range: "1.5-2.3"
+    delay-range: "2.5-5.0"
 
     # Active operational window (24h format: "HH:mm-HH:mm")
     active-hours: "08:00-23:30"
 
     # Typing speed emulation (seconds per character/word block)
-    typing-speed-range: "0.8-1.8"
+    typing-speed-range: "1.0-2.0"
 
     # Natural pause interval between individual words to simulate typing rhythm
     pause-between-words: "2-4"
@@ -79,12 +79,12 @@ chat-interactions:
       - "\\blam\\s+sao\\s+ban\\s+do\\b"
       - "\\bban\\s+do\\s+o\\s+dau\\b"
 
-    chance: 0.9
+    chance: 0.8
     cooldowns:
-      global: 10
-      per-player: 20
+      global: 20
+      per-player: 45
     max-burst: 1
-    delay-range: "2.0-3.5"
+    delay-range: "2.5-4.5"
     active-hours: "00:00-23:59"
     typing-speed-range: "1.0-2.0"
     pause-between-words: "2-5"
@@ -105,12 +105,12 @@ chat-interactions:
       - "\\blink\\s+store\\b"
       - "\\bhow\\s+to\\s+donate\\b"
 
-    chance: 1.0
+    chance: 0.9
     cooldowns:
-      global: 5
-      per-player: 15
+      global: 15
+      per-player: 45
     max-burst: 1
-    delay-range: "2.0-3.0"
+    delay-range: "2.5-4.5"
     active-hours: "00:00-23:59"
     typing-speed-range: "0.8-1.5"
     pause-between-words: "2-3"
@@ -130,12 +130,12 @@ chat-interactions:
       - "community\\s+chat"
       - "\\bdc\\s+link\\b"
 
-    chance: 1.0
+    chance: 0.9
     cooldowns:
-      global: 10
-      per-player: 20
+      global: 20
+      per-player: 45
     max-burst: 1
-    delay-range: "1.5-2.5"
+    delay-range: "2.0-4.0"
     active-hours: "00:00-23:59"
     typing-speed-range: "0.8-1.5"
     pause-between-words: "2-3"
@@ -156,12 +156,12 @@ chat-interactions:
       - "\\bis\\s+pvp\\s+allowed\\b"
       - "\\bhacking\\s+allowed\\b"
 
-    chance: 0.8
+    chance: 0.7
     cooldowns:
-      global: 15
-      per-player: 30
+      global: 25
+      per-player: 60
     max-burst: 1
-    delay-range: "2.0-3.0"
+    delay-range: "2.5-4.5"
     active-hours: "08:00-22:00"
     typing-speed-range: "0.8-1.8"
     pause-between-words: "2-4"
@@ -183,14 +183,14 @@ chat-interactions:
       - "\\bhows\\s+it\\s+going\\s+.*"
       - "\\bwhats\\s+up\\s+.*"
 
-    chance: 0.9
+    chance: 0.65
     cooldowns:
-      global: 10
-      per-player: 30
+      global: 20
+      per-player: 45
     max-burst: 1
-    delay-range: "1.2-2.5"
+    delay-range: "2.0-4.5"
     active-hours: "00:00-23:59"
-    typing-speed-range: "0.7-1.5"
+    typing-speed-range: "0.9-1.8"
     pause-between-words: "2-4"
     fuzzy-threshold: 0.85
     replies:
@@ -208,15 +208,15 @@ chat-interactions:
     triggers:
       - "*[bot]*"
 
-    chance: 1.0
+    chance: 0.92
     cooldowns:
-      global: 5
-      per-player: 10
+      global: 12
+      per-player: 25
     max-burst: 1
-    # Ultra-fast reaction delay for high realism when directly called
-    delay-range: "1.0-2.0"
+    # Natural human reaction delay when directly called
+    delay-range: "1.8-3.5"
     active-hours: "00:00-23:59"
-    typing-speed-range: "0.5-1.0"
+    typing-speed-range: "0.8-1.5"
     pause-between-words: "1-3"
     use-regex: false
     fuzzy-threshold: 0.85

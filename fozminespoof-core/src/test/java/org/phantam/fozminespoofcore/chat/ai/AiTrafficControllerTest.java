@@ -1,9 +1,11 @@
 package org.phantam.fozminespoofcore.chat.ai;
 
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofcore.config.AiConfig;
 
 import java.util.ArrayList;
@@ -538,6 +540,64 @@ class AiTrafficControllerTest {
         controller.reset();
         assertFalse(controller.isInGlobalBackoff());
         assertNull(controller.getCachedHelpResponse("q204"));
+    }
+
+    @AfterEach
+    void tearDown() {
+        DebugLogger.setDebugEnabled(false);
+    }
+
+    @Test
+    @DisplayName("5-tier Priority drains HELP > PLAYER > BEHAVIOR_BATCH > AMBIENT > PROFILE_LEARN and treats system traffic uniformly")
+    void testFiveTierPriorityAndSystemTraffic() {
+        DebugLogger.setDebugEnabled(true);
+        when(aiConfig.getMaxConcurrentRequests()).thenReturn(1);
+        when(aiConfig.getGlobalMaxRequestsPerMinute()).thenReturn(0);
+        when(aiConfig.getMaxQueuedRequests()).thenReturn(10);
+
+        CompletableFuture<String> blocker = new CompletableFuture<>();
+        assertEquals(AiTrafficController.SubmitResult.ACCEPTED,
+                controller.submit(UUID.randomUUID(), AiTrafficController.Priority.PLAYER, () -> blocker).result());
+
+        List<String> order = new ArrayList<>();
+        assertEquals(AiTrafficController.SubmitResult.QUEUED,
+                controller.submit(null, AiTrafficController.Priority.PROFILE_LEARN, () -> {
+                    order.add("LEARN");
+                    return CompletableFuture.completedFuture("ok");
+                }).result());
+        assertEquals(AiTrafficController.SubmitResult.QUEUED,
+                controller.submit(null, AiTrafficController.Priority.AMBIENT, () -> {
+                    order.add("AMBIENT");
+                    return CompletableFuture.completedFuture("ok");
+                }).result());
+        assertEquals(AiTrafficController.SubmitResult.QUEUED,
+                controller.submit(null, AiTrafficController.Priority.BEHAVIOR_BATCH, () -> {
+                    order.add("BATCH");
+                    return CompletableFuture.completedFuture("ok");
+                }).result());
+        assertEquals(AiTrafficController.SubmitResult.QUEUED,
+                controller.submit(UUID.randomUUID(), AiTrafficController.Priority.PLAYER, () -> {
+                    order.add("PLAYER");
+                    return CompletableFuture.completedFuture("ok");
+                }).result());
+        assertEquals(AiTrafficController.SubmitResult.QUEUED,
+                controller.submit(UUID.randomUUID(), AiTrafficController.Priority.HELP, () -> {
+                    order.add("HELP");
+                    return CompletableFuture.completedFuture("ok");
+                }).result());
+
+        blocker.complete("done");
+        assertEquals(List.of("HELP", "PLAYER", "BATCH", "AMBIENT", "LEARN"), order);
+        assertTrue(logRecords.stream().anyMatch(r -> r.getMessage() != null && r.getMessage().contains("[AI-TRAFFIC]")));
+
+        // System traffic (BEHAVIOR_BATCH / PROFILE_LEARN) pauses during 429 backoff
+        controller.recordUpstreamRateLimit(5);
+        assertEquals(AiTrafficController.SubmitResult.GLOBAL_BACKOFF,
+                controller.submit(null, AiTrafficController.Priority.BEHAVIOR_BATCH,
+                        () -> CompletableFuture.completedFuture("batch")).result());
+        assertEquals(AiTrafficController.SubmitResult.GLOBAL_BACKOFF,
+                controller.submit(null, AiTrafficController.Priority.PROFILE_LEARN,
+                        () -> CompletableFuture.completedFuture("learn")).result());
     }
 
     @Test

@@ -32,6 +32,7 @@ import org.phantam.fozminespoofcore.FozmineSpoofCore;
 import org.phantam.fozminespoofcore.ai.config.AiBehaviorConfig;
 import org.phantam.fozminespoofcore.ai.model.ContextVector;
 import org.phantam.fozminespoofcore.ai.model.MotionClip;
+import org.phantam.fozminespoofcore.ai.perception.BotPerceptionService;
 import org.phantam.fozminespoofcore.manager.FakePlayerManager;
 
 import java.util.ArrayList;
@@ -699,24 +700,15 @@ public class PlayerBehaviorCollector implements Listener {
                                                      double nearestEntityType,
                                                      boolean frontBlocked,
                                                      Material heldMaterial) {
-        double healthRatio = (Double.isFinite(health) && Double.isFinite(maxHealth) && maxHealth > 0.0)
-                ? health / maxHealth
-                : 0.0;
-        double foodRatio = foodLevel / 20.0;
-        double range = (Double.isFinite(maxEntityRangeBlocks) && maxEntityRangeBlocks > 0.0)
-                ? maxEntityRangeBlocks
-                : MAX_ENTITY_SCAN_RADIUS;
-        double distNorm = (Double.isFinite(nearestEntityDistanceBlocks) && nearestEntityDistanceBlocks >= 0.0)
-                ? Math.min(1.0, nearestEntityDistanceBlocks / range)
-                : 1.0;
-
-        return new ContextVector(
-                healthRatio,
-                foodRatio,
-                distNorm,
+        return BotPerceptionService.buildContextVector(
+                health,
+                maxHealth,
+                foodLevel,
+                nearestEntityDistanceBlocks,
+                maxEntityRangeBlocks,
                 nearestEntityType,
                 frontBlocked,
-                classifyHeldItem(heldMaterial)
+                heldMaterial
         );
     }
 
@@ -724,49 +716,18 @@ public class PlayerBehaviorCollector implements Listener {
      * Maps a Bukkit {@link Material} to its {@link ContextVector.HeldItemCategory}.
      */
     public static ContextVector.HeldItemCategory classifyHeldItem(Material material) {
-        if (material == null || material.isAir()) {
-            return ContextVector.HeldItemCategory.EMPTY;
-        }
-        if (material.isEdible()) {
-            return ContextVector.HeldItemCategory.FOOD;
-        }
-        String name = material.name();
-        if (name.endsWith("_SWORD")
-                || "BOW".equals(name)
-                || "CROSSBOW".equals(name)
-                || "TRIDENT".equals(name)) {
-            return ContextVector.HeldItemCategory.WEAPON;
-        }
-        if (name.endsWith("_PICKAXE")
-                || name.endsWith("_AXE")
-                || name.endsWith("_SHOVEL")
-                || name.endsWith("_HOE")
-                || "SHEARS".equals(name)
-                || "FISHING_ROD".equals(name)
-                || "FLINT_AND_STEEL".equals(name)) {
-            return ContextVector.HeldItemCategory.TOOL;
-        }
-        return ContextVector.HeldItemCategory.EMPTY;
+        return BotPerceptionService.classifyHeldItem(material);
     }
 
     /**
      * Encodes nearby entity type into {@code ContextVector} scale: {@code 1.0}=Player, {@code 0.5}=Mob, {@code 0.0}=None.
      */
     public static double classifyEntityType(Entity entity) {
-        if (entity == null) {
-            return 0.0;
-        }
-        return classifyEntityType(entity instanceof Player, entity instanceof LivingEntity);
+        return BotPerceptionService.classifyEntityType(entity);
     }
 
     public static double classifyEntityType(boolean isPlayer, boolean isLivingMob) {
-        if (isPlayer) {
-            return 1.0;
-        }
-        if (isLivingMob) {
-            return 0.5;
-        }
-        return 0.0;
+        return BotPerceptionService.classifyEntityType(isPlayer, isLivingMob);
     }
 
     static float wrapDegrees(float degrees) {
@@ -815,71 +776,11 @@ public class PlayerBehaviorCollector implements Listener {
     }
 
     private ContextVector sampleContextVector(Player player) {
-        double maxHealth = resolveMaxHealth(player);
-        double health = player.getHealth();
-        int food = player.getFoodLevel();
-
-        Location loc = player.getLocation();
-        double nearestDist = MAX_ENTITY_SCAN_RADIUS;
-        double nearestType = 0.0;
-
-        List<Entity> nearby = player.getNearbyEntities(MAX_ENTITY_SCAN_RADIUS, MAX_ENTITY_SCAN_RADIUS, MAX_ENTITY_SCAN_RADIUS);
-        if (nearby != null) {
-            for (Entity entity : nearby) {
-                if (entity == null || entity.equals(player) || !(entity instanceof LivingEntity living) || living.isDead()) {
-                    continue;
-                }
-                if (entity instanceof Player other && other.getGameMode() == GameMode.SPECTATOR) {
-                    continue;
-                }
-                double dist = entity.getLocation().distance(loc);
-                if (dist < nearestDist) {
-                    nearestDist = dist;
-                    nearestType = classifyEntityType(entity);
-                }
-            }
-        }
-
-        boolean frontBlocked = isFrontBlocked(player, loc);
-        ItemStack mainHand = player.getInventory() != null ? player.getInventory().getItemInMainHand() : null;
-        Material heldMat = (mainHand != null) ? mainHand.getType() : Material.AIR;
-
-        return buildContextVector(
-                health,
-                maxHealth,
-                food,
-                nearestDist,
-                MAX_ENTITY_SCAN_RADIUS,
-                nearestType,
-                frontBlocked,
-                heldMat
-        );
+        return BotPerceptionService.buildContextVector(player, MAX_ENTITY_SCAN_RADIUS, MAX_ENTITY_SCAN_RADIUS);
     }
 
     private static double resolveMaxHealth(Player player) {
-        AttributeInstance attr = player.getAttribute(Attribute.GENERIC_MAX_HEALTH);
-        return (attr != null && attr.getValue() > 0.0) ? attr.getValue() : 20.0;
-    }
-
-    private static boolean isFrontBlocked(Player player, Location loc) {
-        World world = loc.getWorld();
-        if (world == null) {
-            return false;
-        }
-        Vector dir = loc.getDirection().setY(0);
-        if (dir.lengthSquared() < 1e-6) {
-            return false;
-        }
-        dir.normalize();
-        Location waistFront = loc.clone().add(dir.getX() * 0.9, 0.5, dir.getZ() * 0.9);
-        Location eyeFront = loc.clone().add(dir.getX() * 0.9, 1.5, dir.getZ() * 0.9);
-        if (!world.isChunkLoaded(waistFront.getBlockX() >> 4, waistFront.getBlockZ() >> 4)) {
-            return false;
-        }
-        Block waistBlock = world.getBlockAt(waistFront);
-        Block eyeBlock = world.getBlockAt(eyeFront);
-        return (waistBlock != null && waistBlock.getType().isSolid())
-                || (eyeBlock != null && eyeBlock.getType().isSolid());
+        return BotPerceptionService.resolveMaxHealth(player);
     }
 
     private static String resolveActionTag(PlayerTrackingState state, ContextVector ctx, long now) {

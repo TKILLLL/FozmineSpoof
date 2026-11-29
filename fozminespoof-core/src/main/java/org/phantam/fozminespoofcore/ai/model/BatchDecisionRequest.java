@@ -43,6 +43,10 @@ public record BatchDecisionRequest(
      */
     public record BotSnapshot(
             String botId,
+            String botName,
+            String personality,
+            String speakingStyle,
+            String equipmentSummary,
             StrategicState currentState,
             ReflexState activeReflex,
             String triggerReason,
@@ -57,6 +61,10 @@ public record BatchDecisionRequest(
     ) {
         public BotSnapshot {
             botId = (botId != null) ? botId.trim() : "";
+            botName = (botName != null) ? botName.trim() : "";
+            personality = (personality != null) ? personality.trim() : "";
+            speakingStyle = (speakingStyle != null) ? speakingStyle.trim() : "";
+            equipmentSummary = (equipmentSummary != null) ? equipmentSummary.trim() : "";
             currentState = (currentState != null) ? currentState : StrategicState.IDLE;
             activeReflex = (activeReflex != null) ? activeReflex : ReflexState.NONE;
             triggerReason = (triggerReason != null) ? triggerReason.trim() : "";
@@ -67,6 +75,38 @@ public record BatchDecisionRequest(
             biome = (biome != null) ? biome.trim() : "";
             nearestEntityName = (nearestEntityName != null) ? nearestEntityName.trim() : "";
             recentChatSnippet = (recentChatSnippet != null) ? recentChatSnippet.trim() : "";
+        }
+
+        public BotSnapshot(
+                String botId,
+                StrategicState currentState,
+                ReflexState activeReflex,
+                String triggerReason,
+                ContextVector context,
+                String world,
+                double x,
+                double y,
+                double z,
+                String biome,
+                String nearestEntityName,
+                String recentChatSnippet
+        ) {
+            this(botId,
+                    "",
+                    "",
+                    "",
+                    "",
+                    currentState,
+                    activeReflex,
+                    triggerReason,
+                    context,
+                    world,
+                    x,
+                    y,
+                    z,
+                    biome,
+                    nearestEntityName,
+                    recentChatSnippet);
         }
 
         public BotSnapshot(
@@ -84,6 +124,10 @@ public record BatchDecisionRequest(
                 String recentChatSnippet
         ) {
             this(botId,
+                    "",
+                    "",
+                    "",
+                    "",
                     StrategicState.fromString(currentState),
                     ReflexState.fromString(activeReflex),
                     triggerReason,

@@ -5,14 +5,19 @@ import org.bukkit.plugin.java.JavaPlugin;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.phantam.fozminespoofcore.ai.model.StrategicState;
 import org.phantam.fozminespoofcore.config.AiConfig;
 import org.phantam.fozminespoofcore.config.ConfigManager;
 
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
 import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -61,27 +66,84 @@ class AiBehaviorConfigTest {
     }
 
     @Test
-    @DisplayName("Bundled ai-behavior.yml resource defaults load with enabled=false and all documented values")
+    @DisplayName("Bundled ai-config.yml resource defaults load with enabled=false and all documented sections")
     void testBundledResourceDefaults() throws Exception {
-        Path configFile = tempDir.resolve("ai-behavior.yml");
-        try (InputStream in = getClass().getClassLoader().getResourceAsStream("ai-behavior.yml")) {
-            assertNotNull(in, "Bundled ai-behavior.yml resource must exist on classpath");
+        Path configFile = tempDir.resolve("ai-config.yml");
+        try (InputStream in = getClass().getClassLoader().getResourceAsStream("ai-config.yml")) {
+            assertNotNull(in, "Bundled ai-config.yml resource must exist on classpath");
             Files.copy(in, configFile);
         }
 
-        AiBehaviorConfig config = new AiBehaviorConfig(tempDir.toFile(), newSilentLogger(), null);
+        AiBehaviorConfig config = new AiBehaviorConfig(tempDir.toFile(), newSilentLogger());
 
         assertFalse(config.isEnabled());
+        assertEquals("ai-config.yml", config.getActiveSourceName());
+        assertFalse(config.isLoadedFromLegacyFile());
         assertEquals("GEMINI", config.getProvider());
         assertEquals("GEMINI", config.getEffectiveProvider());
-        assertEquals("", config.getApiKey());
+        assertEquals("YOUR_API_KEY_HERE", config.getApiKey());
         assertFalse(config.hasConfiguredApiKey());
-        assertTrue(config.isInheritChatAiCredentials());
+        assertEquals("gemini-2.5-flash-lite", config.getModel());
         assertEquals(15, config.getTimeoutSeconds());
         assertEquals(1024, config.getMaxTokens());
-        assertEquals(0.3, config.getTemperature(), 1e-6);
-        assertEquals(15, config.getMaxRequestsPerMinute());
+        assertEquals(0.45, config.getTemperature(), 1e-6);
+        assertEquals(12, config.getGlobalMaxRequestsPerMinute());
+        assertEquals(12, config.getMaxRequestsPerMinute());
+        assertEquals(2, config.getMaxConcurrentRequests());
+        assertEquals(12, config.getMaxQueuedRequests());
+        assertEquals(3, config.getPlayerBurstCapacity());
+        assertEquals(4, config.getPlayerRefillPerMinute());
 
+        // worlds
+        assertTrue(config.isAutoDistribute());
+        assertEquals(List.of("botworld", "world_the_end"), config.getWorldBlacklist());
+        assertTrue(config.getActiveWorlds().isEmpty());
+        assertTrue(config.isRequireLoadedChunks());
+        assertTrue(config.isStayInsideLoadedChunks());
+        assertTrue(config.isPreferNearRealPlayers());
+        assertEquals(24, config.getMinPlayerDistance());
+        assertEquals(110, config.getMaxPlayerDistance());
+        assertEquals(2, config.getPlacementBatchSize());
+        assertEquals(20, config.getPlacementBatchIntervalTicks());
+        assertEquals(8, config.getMaxLocationProbesPerTick());
+        assertEquals(18.0, config.getMinTpsThreshold(), 1e-6);
+        assertFalse(config.isRebalanceOnReload());
+
+        // survival
+        assertFalse(config.isGodMode());
+        assertTrue(config.isEnableHunger());
+        assertTrue(config.isEnableFallDamage());
+        assertTrue(config.isEnableMobTargeting());
+        assertTrue(config.isAutoRespawnOnDeath());
+        assertEquals("4-9", config.getRespawnDelaySeconds());
+
+        // equipment
+        assertTrue(config.isAutoEquipArmor());
+        assertTrue(config.isAutoEquipOffhandShield());
+        assertTrue(config.isAutoSelectWeapon());
+        assertTrue(config.isAutoSelectTool());
+        assertTrue(config.isAutoSelectFood());
+        assertEquals(40, config.getArmorCheckIntervalTicks());
+        assertEquals(10, config.getMinSlotSwitchCooldownTicks());
+
+        // behavior-weights
+        assertEquals(1.0, config.getCombatWeight(), 1e-6);
+        assertEquals(1.0, config.getGatherWeight(), 1e-6);
+        assertEquals(1.2, config.getWanderWeight(), 1e-6);
+        assertEquals(0.8, config.getSocializeWeight(), 1e-6);
+        assertEquals(1.0, config.getFleeWeight(), 1e-6);
+        assertEquals(1.0, config.getIdleWeight(), 1e-6);
+        assertEquals(1.2, config.getBehaviorWeight(StrategicState.WANDER), 1e-6);
+
+        // chat-integration
+        assertTrue(config.isAllowBehaviorChat());
+        assertTrue(config.isAllowChat());
+        assertTrue(config.isDelegateToChatEngine());
+        assertEquals(0.12, config.getBehaviorChatChance(), 1e-6);
+        assertEquals(25, config.getMinGlobalChatGapSeconds());
+        assertEquals(90, config.getPerBotChatCooldownSeconds());
+
+        // collector, learning, dispatcher, executor
         assertTrue(config.isCollectorEnabled());
         assertEquals(2, config.getSampleIntervalTicks());
         assertEquals(3000L, config.getAfkThresholdMs());
@@ -93,37 +155,73 @@ class AiBehaviorConfigTest {
         assertEquals(tempDir.resolve("data").normalize(), config.resolveDataDirectory());
 
         assertTrue(config.isLearningEnabled());
-        assertEquals(180, config.getLearningIntervalSeconds());
+        assertEquals(240, config.getLearningIntervalSeconds());
         assertEquals(150, config.getMinNewSamples());
         assertEquals(40, config.getMaxChatSamplesPerBatch());
         assertEquals(30, config.getMaxCommandSamplesPerBatch());
 
         assertTrue(config.isDispatcherEnabled());
-        assertEquals(15, config.getDispatcherFlushIntervalTicks());
-        assertEquals(16, config.getMaxBotsPerBatch());
-        assertEquals(40, config.getMinDecisionCooldownTicks());
-        assertEquals(200, config.getPeriodicRefreshTicks());
+        assertEquals(20, config.getDispatcherFlushIntervalTicks());
+        assertEquals(12, config.getMaxBotsPerBatch());
+        assertEquals(100, config.getMinDecisionCooldownTicks());
+        assertEquals(400, config.getPeriodicRefreshTicks());
         assertTrue(config.isColdStartFallbackEnabled());
 
         assertEquals(1, config.getReflexIntervalTicks());
-        assertEquals(18.0, config.getMaxYawStepDegrees(), 1e-6);
-        assertEquals(12.0, config.getMaxPitchStepDegrees(), 1e-6);
+        assertEquals(15.0, config.getMaxYawStepDegrees(), 1e-6);
+        assertEquals(10.0, config.getMaxPitchStepDegrees(), 1e-6);
         assertEquals(0.215, config.getWalkSpeedBlocksPerTick(), 1e-6);
         assertEquals(0.28, config.getSprintSpeedBlocksPerTick(), 1e-6);
         assertFalse(config.isAllowBlockBreak());
         assertTrue(config.isAllowCombatDamage());
-        assertTrue(config.isAllowChat());
         assertFalse(config.isAllowCommands());
         assertEquals(List.of("/spawn", "/is", "/home"), config.getAllowedCommands());
         assertTrue(config.isAvoidBotworldGravity());
-        assertTrue(config.getActiveWorlds().isEmpty());
         assertTrue(config.collectDiagnostics().isEmpty());
+    }
+
+    @Test
+    @DisplayName("Falls back to legacy ai-behavior.yml with migration warning when ai-config.yml is absent")
+    void testLegacyAiBehaviorFallbackWithMigrationWarning() throws Exception {
+        Files.writeString(tempDir.resolve("ai-behavior.yml"), """
+                enabled: true
+                api:
+                  provider: "OPENAI"
+                  api-key: "sk-legacy-behavior-key"
+                  max-requests-per-minute: 22
+                executor:
+                  allow-chat: false
+                  active-worlds:
+                    - "survival"
+                """);
+
+        List<LogRecord> records = new ArrayList<>();
+        Logger logger = newSilentLogger();
+        logger.setLevel(Level.ALL);
+        logger.addHandler(new Handler() {
+            @Override public void publish(LogRecord record) { records.add(record); }
+            @Override public void flush() {}
+            @Override public void close() {}
+        });
+
+        AiBehaviorConfig config = new AiBehaviorConfig(tempDir.toFile(), logger);
+        assertTrue(config.isLoadedFromLegacyFile());
+        assertEquals("ai-behavior.yml", config.getActiveSourceName());
+        assertTrue(config.isEnabled());
+        assertEquals("OPENAI", config.getEffectiveProvider());
+        assertEquals("sk-legacy-behavior-key", config.getEffectiveApiKey());
+        assertEquals(22, config.getGlobalMaxRequestsPerMinute());
+        assertFalse(config.isAllowBehaviorChat());
+        assertEquals(List.of("survival"), config.getActiveWorlds());
+        assertTrue(records.stream().anyMatch(r -> r.getLevel() == Level.WARNING
+                && r.getMessage().contains("ai-behavior.yml")
+                && r.getMessage().contains("ai-config.yml")));
     }
 
     @Test
     @DisplayName("Clamps bank-capacity [5000,10000], motion-clip-ticks [10,20], and flush-interval-ticks [10,20]")
     void testClampingBounds() throws Exception {
-        Path configFile = tempDir.resolve("ai-behavior.yml");
+        Path configFile = tempDir.resolve("ai-config.yml");
         Files.writeString(configFile, """
                 enabled: true
                 collector:
@@ -158,9 +256,8 @@ class AiBehaviorConfigTest {
     @DisplayName("Credential inheritance falls back to AiConfig when blank/placeholder and respects inherit flag")
     void testCredentialInheritanceAndProviderResolution() throws Exception {
         AiConfig fallback = createFallbackAiConfig("GPT", "sk-inherited-secret-12345");
-        Path configFile = tempDir.resolve("ai-behavior.yml");
+        Path configFile = tempDir.resolve("ai-config.yml");
 
-        // 1. Blank/placeholder key + inherit=true -> inherits key and provider from AiConfig
         Files.writeString(configFile, """
                 enabled: true
                 api:
@@ -175,19 +272,17 @@ class AiBehaviorConfigTest {
         assertEquals("gpt-4o-mini", config.getEffectiveModel());
         assertTrue(config.collectDiagnostics().isEmpty());
 
-        // 2. Direct key overrides fallback
         Files.writeString(configFile, """
                 enabled: true
                 api:
                   provider: "GROQ"
-                  api-key: "gsk-direct-secret-999"
+                  api-key: "gsk_direct-secret-999"
                   inherit-chat-ai-credentials: true
                 """);
         config.reload();
-        assertEquals("gsk-direct-secret-999", config.getEffectiveApiKey());
+        assertEquals("gsk_direct-secret-999", config.getEffectiveApiKey());
         assertEquals("GROQ", config.getEffectiveProvider());
 
-        // 3. inherit=false ignores fallback key
         Files.writeString(configFile, """
                 enabled: true
                 api:
@@ -208,7 +303,7 @@ class AiBehaviorConfigTest {
         String ownSecret = "AIzaOwnSuperSecretKeyDoNotLeak";
         String inheritedSecret = "sk-InheritedSecretDoNotLeak";
         AiConfig fallback = createFallbackAiConfig("GPT", inheritedSecret);
-        Path configFile = tempDir.resolve("ai-behavior.yml");
+        Path configFile = tempDir.resolve("ai-config.yml");
 
         Files.writeString(configFile, """
                 enabled: false
@@ -243,13 +338,13 @@ class AiBehaviorConfigTest {
     }
 
     @Test
-    @DisplayName("Plugin constructor calls saveResource when ai-behavior.yml is absent")
-    void testPluginConstructorSavesDefaultResource() throws Exception {
+    @DisplayName("Plugin constructor calls saveResource(ai-config.yml) when neither ai-config.yml nor ai-behavior.yml exists")
+    void testPluginConstructorSavesDefaultResource() {
         JavaPlugin plugin = mock(JavaPlugin.class);
         when(plugin.getDataFolder()).thenReturn(tempDir.toFile());
         when(plugin.getLogger()).thenReturn(newSilentLogger());
 
-        new AiBehaviorConfig(plugin, null);
-        verify(plugin, times(1)).saveResource("ai-behavior.yml", false);
+        new AiBehaviorConfig(plugin);
+        verify(plugin, times(1)).saveResource("ai-config.yml", false);
     }
 }

@@ -2,14 +2,16 @@ package org.phantam.fozminespoofcore.config;
 
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.plugin.java.JavaPlugin;
-import org.phantam.fozminespoofapi.utils.DebugLogger;
+import org.phantam.fozminespoofcore.ai.config.AiBehaviorConfig;
+import org.phantam.fozminespoofcore.ai.debug.AiDebugTracer;
+import org.phantam.fozminespoofcore.chat.ai.AiLanguageService;
 import org.phantam.fozminespoofcore.utils.Range;
+import org.phantam.fozminespoofcore.utils.TimeWindowUtils;
 
 import java.io.File;
 import java.net.URI;
 import java.time.LocalTime;
 import java.time.ZoneId;
-import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -17,8 +19,16 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.logging.Logger;
 import java.util.regex.Pattern;
 
+/**
+ * Configuration holder for {@code chats/ai-chat-bot.yml}.
+ * Delegates centralized AI provider credentials, model hyperparameters, and global rate-limits to
+ * {@link AiBehaviorConfig} (from {@code ai-config.yml}), and delegates language mode, fallback language,
+ * public chat formatting, and timezone to {@link ConfigManager}/{@link ChatConfig}, while preserving
+ * graceful legacy fallback with migration warnings for older {@code chats/ai-chat-bot.yml} files.
+ */
 public class AiConfig {
 
     static final String PLACEHOLDER_API_KEY = "YOUR_API_KEY_HERE";
@@ -29,10 +39,10 @@ public class AiConfig {
     static final int DEFAULT_MAX_TOKENS = 256;
 
     private static final Set<String> RECOGNIZED_PROVIDERS = Set.of(
-            "GPT", "OPENAI", "GEMINI", "GOOGLE", "CUSTOM", "CUSTOM-LOCAL", "LOCAL", "OLLAMA", "LMSTUDIO", "VLLM"
+            "GPT", "OPENAI", "GEMINI", "GOOGLE", "GROQ",
+            "CUSTOM", "CUSTOM-LOCAL", "LOCAL", "OLLAMA", "LMSTUDIO", "VLLM"
     );
     private static final Pattern VALID_BOT_NAME_PATTERN = Pattern.compile("^[a-zA-Z0-9_]{3,16}$");
-    private static final DateTimeFormatter FLEXIBLE_TIME_FORMAT = DateTimeFormatter.ofPattern("H:mm[:ss]");
 
     private static final String DEFAULT_HELP_PROMPT = """
             [CONTEXT & ROLE]
@@ -80,10 +90,18 @@ public class AiConfig {
 
     private final JavaPlugin plugin;
     private final ConfigManager configManager;
+    private final AiBehaviorConfig behaviorConfig;
     private final File file;
 
-    private volatile String modelProvider = "GPT";
+    // Legacy / local provider fields (used only if behaviorConfig is absent or legacy keys exist on disk)
+    private volatile String modelProvider = "GEMINI";
     private volatile String apiKey = "";
+    private volatile boolean legacyCredentialsPresent = false;
+    private volatile boolean legacyLanguageSettingsPresent = false;
+    private volatile boolean legacyChatFormatPresent = false;
+    private volatile boolean legacyChatMethodPresent = false;
+    private volatile boolean legacyTimeZonePresent = false;
+    private volatile boolean legacyRateLimitsPresent = false;
 
     // Language Settings
     private volatile String langMode = "auto";
@@ -106,24 +124,24 @@ public class AiConfig {
 
     // Interaction Modes
     private volatile boolean playerToAiEnabled = true;
-    private volatile double playerToAiChance = 0.85;
-    private volatile double directMentionResponseChance = 0.95;
+    private volatile double playerToAiChance = 0.75;
+    private volatile double directMentionResponseChance = 0.92;
     private volatile double nameSimilarityThreshold = 0.80;
     private volatile boolean generalChatEnabled = true;
-    private volatile double generalChatResponseChance = 0.75;
-    private volatile double generalChatQuestionChance = 0.95;
+    private volatile double generalChatResponseChance = 0.45;
+    private volatile double generalChatQuestionChance = 0.80;
     private volatile String generalChatRespondersCountStr = "1-2";
-    private volatile String generalChatStaggerDelayStr = "2-5";
-    private volatile String generalChatCooldownStr = "4-8";
+    private volatile String generalChatStaggerDelayStr = "3-7";
+    private volatile String generalChatCooldownStr = "12-25";
 
     private volatile boolean aiToAiEnabled = false;
-    private volatile String aiToAiIntervalSecondsStr = "45-90";
-    private volatile double aiToAiInitiateChance = 0.75;
-    private volatile double aiToAiResponseChance = 0.40;
-    private volatile String aiToAiConcurrentGroupsStr = "1-2";
+    private volatile String aiToAiIntervalSecondsStr = "90-180";
+    private volatile double aiToAiInitiateChance = 0.55;
+    private volatile double aiToAiResponseChance = 0.35;
+    private volatile String aiToAiConcurrentGroupsStr = "1-1";
     private volatile String aiToAiParticipantsPerGroupStr = "2-3";
-    private volatile String aiToAiMessagesPerGroupStr = "3-6";
-    private volatile String aiToAiLineDelaySecondsStr = "3-8";
+    private volatile String aiToAiMessagesPerGroupStr = "2-4";
+    private volatile String aiToAiLineDelaySecondsStr = "4-10";
     private volatile boolean aiToAiContextAware = true;
     private volatile String aiToAiInitiationPrompt = "";
 
@@ -142,16 +160,16 @@ public class AiConfig {
     // Conditions
     private volatile boolean answerInSameWorld = false;
     private volatile int maxHearingDistance = -1;
-    private volatile String timeZone = "System";
+    private volatile String timeZone = "Asia/Ho_Chi_Minh";
     private volatile String activeHours = "00:00-24:00";
 
     // Timing Str & Ranges
-    private volatile String typingDelayStr = "1-3";
-    private volatile long messageCoalesceMs = 1200L;
+    private volatile String typingDelayStr = "2-5";
+    private volatile long messageCoalesceMs = 1500L;
     private volatile int maxHistoryTurns = 6;
-    private volatile String cooldownReceiverStr = "15-30";
-    private volatile String cooldownSenderStr = "20-40";
-    private volatile String conversationExpiryStr = "60-90";
+    private volatile String cooldownReceiverStr = "20-45";
+    private volatile String cooldownSenderStr = "30-60";
+    private volatile String conversationExpiryStr = "90-150";
     private volatile String maxResponsesPerSessionStr = "3-4";
     private volatile boolean closeOnNewPlayerMention = true;
 
@@ -184,26 +202,49 @@ public class AiConfig {
     private volatile List<String> inputBlacklistWords = Collections.emptyList();
 
     public AiConfig(JavaPlugin plugin, ConfigManager configManager) {
+        this(plugin, configManager, null);
+    }
+
+    public AiConfig(JavaPlugin plugin, ConfigManager configManager, AiBehaviorConfig behaviorConfig) {
         this.plugin = plugin;
         this.configManager = configManager;
+        this.behaviorConfig = behaviorConfig;
         this.file = new File(plugin.getDataFolder(), "chats/ai-chat-bot.yml");
         this.reload();
+    }
+
+    public boolean isDelegatingTo(AiBehaviorConfig candidate) {
+        return candidate != null && this.behaviorConfig == candidate;
     }
 
     public void reload() {
         try {
             ensureDefaultFileExists();
             YamlConfiguration config = YamlConfiguration.loadConfiguration(file);
+            Logger logger = plugin.getLogger();
 
-            String rawProvider = config.getString("ai-settings.model", "GPT");
+            legacyCredentialsPresent = config.contains("ai-settings.model")
+                    || config.contains("ai-settings.api-key")
+                    || config.isConfigurationSection("ai-settings.providers");
+            if (legacyCredentialsPresent && behaviorConfig != null && logger != null) {
+                logger.warning("[AiConfig] Legacy provider/api-key keys detected in chats/ai-chat-bot.yml. "
+                        + "Please move them to ai-config.yml -> api.");
+            }
+
+            String rawProvider = config.getString("ai-settings.model", "GEMINI");
             modelProvider = (rawProvider == null || rawProvider.isBlank())
-                    ? "GPT"
+                    ? "GEMINI"
                     : rawProvider.trim().toUpperCase(Locale.ROOT);
 
             String rawApiKey = config.getString("ai-settings.api-key", "");
             apiKey = rawApiKey != null ? rawApiKey.trim() : "";
 
-            // Language Settings
+            // Language Settings (legacy fallback if still in chats/ai-chat-bot.yml)
+            legacyLanguageSettingsPresent = config.isConfigurationSection("ai-settings.language-settings");
+            if (legacyLanguageSettingsPresent && logger != null) {
+                logger.warning("[AiConfig] Legacy 'ai-settings.language-settings' detected in chats/ai-chat-bot.yml. "
+                        + "Configure chat-system.translation-target and fallback-language in config.yml instead.");
+            }
             String rawLangMode = config.getString("ai-settings.language-settings.mode", "auto");
             langMode = (rawLangMode == null || rawLangMode.isBlank()) ? "auto" : rawLangMode.trim();
 
@@ -238,7 +279,13 @@ public class AiConfig {
             String rawTimeoutMessage = config.getString("ai-settings.output-sanitization.timeout-message", "");
             timeoutMessage = rawTimeoutMessage != null ? rawTimeoutMessage : "";
 
-            // Chat Format & PM Settings
+            // Chat Format & PM Settings (public chat-format & method moved to config.yml)
+            legacyChatMethodPresent = config.contains("ai-settings.chat-format.method");
+            legacyChatFormatPresent = config.contains("ai-settings.chat-format.chat-format");
+            if ((legacyChatMethodPresent || legacyChatFormatPresent) && logger != null) {
+                logger.warning("[AiConfig] Legacy 'ai-settings.chat-format.method/chat-format' detected in chats/ai-chat-bot.yml. "
+                        + "Configure public chat formatting in config.yml -> chat-system.message-format.");
+            }
             chatFormatMethod = trimOrDefault(config.getString("ai-settings.chat-format.method", "normal"), "normal");
             chatFormat = config.getString("ai-settings.chat-format.chat-format", "{bot}: &7{message}");
             pmIncomingFormat = config.getString("ai-settings.chat-format.private-message.incoming-format", "&7[{bot} -> me] &f{message}");
@@ -246,24 +293,24 @@ public class AiConfig {
 
             // Interaction Modes
             playerToAiEnabled = config.getBoolean("ai-settings.interaction-modes.player-to-ai.enabled", true);
-            playerToAiChance = config.getDouble("ai-settings.interaction-modes.player-to-ai.response-chance", 0.85);
-            directMentionResponseChance = config.getDouble("ai-settings.interaction-modes.player-to-ai.direct-mention-chance", 0.95);
+            playerToAiChance = config.getDouble("ai-settings.interaction-modes.player-to-ai.response-chance", 0.75);
+            directMentionResponseChance = config.getDouble("ai-settings.interaction-modes.player-to-ai.direct-mention-chance", 0.92);
             nameSimilarityThreshold = config.getDouble("ai-settings.interaction-modes.player-to-ai.name-similarity-threshold", 0.80);
             generalChatEnabled = config.getBoolean("ai-settings.interaction-modes.player-to-ai.general-chat.enabled", true);
-            generalChatResponseChance = config.getDouble("ai-settings.interaction-modes.player-to-ai.general-chat.response-chance", 0.75);
-            generalChatQuestionChance = config.getDouble("ai-settings.interaction-modes.player-to-ai.general-chat.question-response-chance", 0.95);
+            generalChatResponseChance = config.getDouble("ai-settings.interaction-modes.player-to-ai.general-chat.response-chance", 0.45);
+            generalChatQuestionChance = config.getDouble("ai-settings.interaction-modes.player-to-ai.general-chat.question-response-chance", 0.80);
             generalChatRespondersCountStr = config.getString("ai-settings.interaction-modes.player-to-ai.general-chat.responders-count", "1-2");
-            generalChatStaggerDelayStr = config.getString("ai-settings.interaction-modes.player-to-ai.general-chat.reply-delay-stagger", "2-5");
-            generalChatCooldownStr = config.getString("ai-settings.interaction-modes.player-to-ai.general-chat.cooldown-seconds", "4-8");
+            generalChatStaggerDelayStr = config.getString("ai-settings.interaction-modes.player-to-ai.general-chat.reply-delay-stagger", "3-7");
+            generalChatCooldownStr = config.getString("ai-settings.interaction-modes.player-to-ai.general-chat.cooldown-seconds", "12-25");
 
             aiToAiEnabled = config.getBoolean("ai-settings.interaction-modes.ai-to-ai.enabled", false);
-            aiToAiIntervalSecondsStr = config.getString("ai-settings.interaction-modes.ai-to-ai.interval-seconds", "45-90");
-            aiToAiInitiateChance = config.getDouble("ai-settings.interaction-modes.ai-to-ai.initiate-chance", 0.75);
-            aiToAiResponseChance = config.getDouble("ai-settings.interaction-modes.ai-to-ai.response-chance", 0.40);
-            aiToAiConcurrentGroupsStr = config.getString("ai-settings.interaction-modes.ai-to-ai.concurrent-groups", "1-2");
+            aiToAiIntervalSecondsStr = config.getString("ai-settings.interaction-modes.ai-to-ai.interval-seconds", "90-180");
+            aiToAiInitiateChance = config.getDouble("ai-settings.interaction-modes.ai-to-ai.initiate-chance", 0.55);
+            aiToAiResponseChance = config.getDouble("ai-settings.interaction-modes.ai-to-ai.response-chance", 0.35);
+            aiToAiConcurrentGroupsStr = config.getString("ai-settings.interaction-modes.ai-to-ai.concurrent-groups", "1-1");
             aiToAiParticipantsPerGroupStr = config.getString("ai-settings.interaction-modes.ai-to-ai.participants-per-group", "2-3");
-            aiToAiMessagesPerGroupStr = config.getString("ai-settings.interaction-modes.ai-to-ai.messages-per-group", "3-6");
-            aiToAiLineDelaySecondsStr = config.getString("ai-settings.interaction-modes.ai-to-ai.line-delay-seconds", "3-8");
+            aiToAiMessagesPerGroupStr = config.getString("ai-settings.interaction-modes.ai-to-ai.messages-per-group", "2-4");
+            aiToAiLineDelaySecondsStr = config.getString("ai-settings.interaction-modes.ai-to-ai.line-delay-seconds", "4-10");
             aiToAiContextAware = config.getBoolean("ai-settings.interaction-modes.ai-to-ai.context-aware", true);
             aiToAiInitiationPrompt = config.getString("ai-settings.interaction-modes.ai-to-ai.initiation-prompt", "");
 
@@ -285,7 +332,6 @@ public class AiConfig {
             if (config.isConfigurationSection("ai-settings.interaction-modes.ai-help.knowledge-base")) {
                 var sec = config.getConfigurationSection("ai-settings.interaction-modes.ai-help.knowledge-base");
                 if (sec != null) {
-                    // Use deep traversal filtering out nested sections so dotted keys (e.g., "mc.example.com") preserve leaf values.
                     for (String k : sec.getKeys(true)) {
                         if (sec.isConfigurationSection(k)) {
                             continue;
@@ -308,16 +354,21 @@ public class AiConfig {
             // Conditions
             answerInSameWorld = config.getBoolean("ai-settings.conditions.answer-in-same-world", false);
             maxHearingDistance = config.getInt("ai-settings.conditions.max-hearing-distance", -1);
-            timeZone = trimOrDefault(config.getString("ai-settings.conditions.time-zone", "System"), "System");
+            legacyTimeZonePresent = config.contains("ai-settings.conditions.time-zone");
+            if (legacyTimeZonePresent && logger != null) {
+                logger.warning("[AiConfig] Legacy 'ai-settings.conditions.time-zone' detected in chats/ai-chat-bot.yml. "
+                        + "Configure Plugin-settings.timezone in config.yml instead.");
+            }
+            timeZone = trimOrDefault(config.getString("ai-settings.conditions.time-zone", "Asia/Ho_Chi_Minh"), "Asia/Ho_Chi_Minh");
             String rawActiveHours = config.getString("ai-settings.conditions.active-hours", "00:00-24:00");
             activeHours = rawActiveHours != null ? rawActiveHours.trim() : "";
 
             // Timing Strings
-            typingDelayStr = config.getString("ai-settings.timing.typing-delay", "1-3");
-            messageCoalesceMs = Math.max(0L, config.getLong("ai-settings.timing.message-coalesce-ms", 1200L));
-            cooldownReceiverStr = config.getString("ai-settings.timing.cooldowns.receiver", "15-30");
-            cooldownSenderStr = config.getString("ai-settings.timing.cooldowns.sender", "20-40");
-            conversationExpiryStr = config.getString("ai-settings.timing.cooldowns.conversation-expiry", "60-90");
+            typingDelayStr = config.getString("ai-settings.timing.typing-delay", "2-5");
+            messageCoalesceMs = Math.max(0L, config.getLong("ai-settings.timing.message-coalesce-ms", 1500L));
+            cooldownReceiverStr = config.getString("ai-settings.timing.cooldowns.receiver", "20-45");
+            cooldownSenderStr = config.getString("ai-settings.timing.cooldowns.sender", "30-60");
+            conversationExpiryStr = config.getString("ai-settings.timing.cooldowns.conversation-expiry", "90-150");
             maxResponsesPerSessionStr = config.getString("ai-settings.timing.max-responses-per-session", "3-4");
             if (config.contains("ai-settings.timing.max-history-turns")) {
                 maxHistoryTurns = Math.max(1, config.getInt("ai-settings.timing.max-history-turns", 6));
@@ -329,7 +380,7 @@ public class AiConfig {
             }
             closeOnNewPlayerMention = config.getBoolean("ai-settings.timing.close-on-new-player-mention", true);
 
-            // Providers
+            // Legacy Providers
             gptConfig = new ProviderConfig(
                     trimOrEmpty(config.getString("ai-settings.providers.gpt.model-name", DEFAULT_GPT_MODEL)),
                     Math.max(1, config.getInt("ai-settings.providers.gpt.max-tokens", DEFAULT_MAX_TOKENS)),
@@ -355,6 +406,12 @@ public class AiConfig {
             // Security
             abortApiOnViolation = config.getBoolean("ai-settings.security-safeguards.abort-api-on-violation", true);
             maxInputLength = config.getInt("ai-settings.security-safeguards.max-input-length", 200);
+            legacyRateLimitsPresent = config.contains("ai-settings.security-safeguards.rate-limiting.global-requests-per-minute")
+                    || config.contains("ai-settings.security-safeguards.rate-limiting.max-concurrent-requests")
+                    || config.contains("ai-settings.security-safeguards.rate-limiting.max-queued-requests")
+                    || config.contains("ai-settings.security-safeguards.rate-limiting.burst-capacity")
+                    || config.contains("ai-settings.security-safeguards.rate-limiting.refill-per-minute");
+
             rateLimitMaxPerMin = config.getInt("ai-settings.security-safeguards.rate-limiting.max-requests-per-minute", 2);
             playerBurstCapacity = Math.max(1, config.getInt("ai-settings.security-safeguards.rate-limiting.burst-capacity", 6));
             if (config.contains("ai-settings.security-safeguards.rate-limiting.refill-per-minute")) {
@@ -382,8 +439,10 @@ public class AiConfig {
             inputBlacklistRegex = config.getBoolean("ai-settings.security-safeguards.input-blacklist.regex", true);
             inputBlacklistWords = List.copyOf(config.getStringList("ai-settings.security-safeguards.input-blacklist.block-blacklist-words"));
 
-            DebugLogger.log(plugin.getLogger(), "AiConfig: reloaded. Provider=%s, Model=%s, Enabled=%s, KnowledgeBase entries=%d",
-                    modelProvider, getActiveModelName(), isEnabled(), aiHelpServerKnowledgeBase.size());
+            AiDebugTracer.trace(AiDebugTracer.Category.CONFIG, logger,
+                    "AiConfig reloaded (provider=%s, model=%s, enabled=%s, langMode=%s, defaultLang=%s, kbEntries=%d, delegated=%s)",
+                    getModelProvider(), getActiveModelName(), isEnabled(), getLangMode(),
+                    getDefaultLanguage(), aiHelpServerKnowledgeBase.size(), behaviorConfig != null);
 
         } catch (Exception e) {
             plugin.getLogger().severe("[AiConfig] Failed to load chats/ai-chat-bot.yml: " + e.getMessage());
@@ -395,6 +454,13 @@ public class AiConfig {
         File folder = new File(plugin.getDataFolder(), "chats");
         if (!folder.exists()) folder.mkdirs();
         if (!file.exists()) plugin.saveResource("chats/ai-chat-bot.yml", false);
+    }
+
+    private boolean shouldUseBehaviorConfigCredentials() {
+        if (behaviorConfig == null) {
+            return false;
+        }
+        return behaviorConfig.hasConfiguredApiKey() || !isValidKey(apiKey);
     }
 
     /**
@@ -410,62 +476,68 @@ public class AiConfig {
                     + "' in config.yml (valid values: \"normal\" or \"ai\"). Falling back to normal mode.");
         }
 
+        String effProvider = getModelProvider();
+        String effModel = getActiveModelName();
+        String sourceLabel = (behaviorConfig != null && shouldUseBehaviorConfigCredentials())
+                ? behaviorConfig.getActiveSourceName()
+                : "chats/ai-chat-bot.yml";
+
         if (!isEnabled()) {
             if (hasConfiguredApiKey() || aiToAiEnabled) {
                 boolean chatEnabled = chatConfig != null && chatConfig.isEnabled();
                 String currentMode = chatConfig != null ? chatConfig.getMode() : "normal";
                 String configuredSummary = hasConfiguredApiKey()
-                        ? "provider=" + modelProvider + ", API key configured"
+                        ? "provider=" + effProvider + ", API key configured"
                         : "ai-to-ai enabled";
-                warnings.add("chats/ai-chat-bot.yml has AI settings configured (" + configuredSummary
+                warnings.add(sourceLabel + " / chats/ai-chat-bot.yml has AI settings configured (" + configuredSummary
                         + "), but AI chat is INACTIVE because config.yml has chat-system.enable=" + chatEnabled
                         + ", mode=\"" + currentMode + "\". Set chat-system.enable: true and chat-system.mode: \"ai\" in config.yml, then run /spoof reload.");
             }
             return Collections.unmodifiableList(warnings);
         }
 
-        String provider = modelProvider != null ? modelProvider.trim().toUpperCase(Locale.ROOT) : "GPT";
+        String provider = effProvider != null ? effProvider.trim().toUpperCase(Locale.ROOT) : "GEMINI";
         if (!RECOGNIZED_PROVIDERS.contains(provider)) {
-            warnings.add("Unknown ai-settings.model provider '" + provider
-                    + "' in chats/ai-chat-bot.yml (valid values: GPT, GEMINI, CUSTOM).");
+            warnings.add("Unknown AI provider '" + provider
+                    + "' in " + sourceLabel + " (valid values: GEMINI, OPENAI, GROQ, CUSTOM).");
         }
 
-        boolean isCloudProvider = isOpenAiProvider(provider) || isGeminiProvider(provider);
+        boolean isCloudProvider = isOpenAiProvider(provider) || isGeminiProvider(provider) || "GROQ".equals(provider);
         if (isCloudProvider && !hasConfiguredApiKey()) {
             warnings.add("AI chat mode is active (provider=" + provider
-                    + "), but ai-settings.api-key in chats/ai-chat-bot.yml is blank or still set to '"
+                    + "), but api-key in " + sourceLabel + " is blank or still set to '"
                     + PLACEHOLDER_API_KEY + "'. AI replies will fail until a valid API key is set.");
         }
 
         if (isGeminiProvider(provider)) {
-            String geminiModel = geminiConfig != null ? geminiConfig.modelName() : "";
-            if (geminiModel == null || geminiModel.isBlank()) {
-                warnings.add("ai-settings.providers.gemini.model-name is blank in chats/ai-chat-bot.yml. Recommended: \""
+            if (effModel == null || effModel.isBlank()) {
+                warnings.add("Gemini model-name is blank in " + sourceLabel + ". Recommended: \""
                         + DEFAULT_GEMINI_MODEL + "\" or \"gemini-3.8-flash\".");
-            } else if (isRetiredGeminiModel(geminiModel)) {
-                warnings.add("Configured Gemini model '" + geminiModel
-                        + "' is retired/deprecated and will return HTTP 404. Update ai-settings.providers.gemini.model-name to \""
+            } else if (isRetiredGeminiModel(effModel)) {
+                warnings.add("Configured Gemini model '" + effModel
+                        + "' is retired/deprecated and will return HTTP 404. Update model to \""
                         + DEFAULT_GEMINI_MODEL + "\" or \"gemini-3.8-flash\".");
-            } else if (isLegacyNewKeyGeminiModel(geminiModel)) {
-                warnings.add("Configured Gemini model '" + geminiModel
-                        + "' is no longer available to newer Gemini API keys (returns HTTP 404). Update ai-settings.providers.gemini.model-name to \""
+            } else if (isLegacyNewKeyGeminiModel(effModel)) {
+                warnings.add("Configured Gemini model '" + effModel
+                        + "' is no longer available to newer Gemini API keys (returns HTTP 404). Update model to \""
                         + DEFAULT_GEMINI_MODEL + "\" or \"gemini-3.8-flash\".");
             }
         } else if (isOpenAiProvider(provider)) {
-            String gptModel = gptConfig != null ? gptConfig.modelName() : "";
-            if (gptModel == null || gptModel.isBlank()) {
-                warnings.add("ai-settings.providers.gpt.model-name is blank in chats/ai-chat-bot.yml. Recommended: \""
+            if (effModel == null || effModel.isBlank()) {
+                warnings.add("OpenAI model-name is blank in " + sourceLabel + ". Recommended: \""
                         + DEFAULT_GPT_MODEL + "\".");
             }
         } else if (isCustomProvider(provider)) {
-            String customUrl = customConfig != null ? customConfig.apiUrl() : "";
+            String customUrl = getCustomEndpoint();
+            boolean delegated = shouldUseBehaviorConfigCredentials();
+            String urlKey = delegated ? "api.endpoint" : "ai-settings.providers.custom-local.api-url";
+            String modelKey = delegated ? "api.model" : "ai-settings.providers.custom-local.model-name";
             if (!isValidHttpUri(customUrl)) {
-                warnings.add("ai-settings.providers.custom-local.api-url ('" + customUrl
-                        + "') is blank or invalid in chats/ai-chat-bot.yml (example: \"http://localhost:11434/v1\").");
+                warnings.add(urlKey + " ('" + customUrl
+                        + "') is blank or invalid in " + sourceLabel + " (example: \"http://localhost:11434/v1\").");
             }
-            String customModel = customConfig != null ? customConfig.modelName() : "";
-            if (customModel == null || customModel.isBlank()) {
-                warnings.add("ai-settings.providers.custom-local.model-name is blank in chats/ai-chat-bot.yml.");
+            if (effModel == null || effModel.isBlank()) {
+                warnings.add(modelKey + " is blank in " + sourceLabel + ".");
             }
         }
 
@@ -474,9 +546,9 @@ public class AiConfig {
                     + "') is invalid. Must be 3-16 alphanumeric/underscore characters without '@' prefix.");
         }
 
-        if (timeZone != null && !timeZone.isBlank() && parseZoneIdOrNull(timeZone) == null) {
-            warnings.add("Invalid ai-settings.conditions.time-zone '" + timeZone
-                    + "' in chats/ai-chat-bot.yml. Falling back to system timezone.");
+        String tz = getTimeZone();
+        if (tz != null && !tz.isBlank() && parseZoneIdOrNull(tz) == null) {
+            warnings.add("Invalid timezone '" + tz + "'. Falling back to system timezone.");
         }
 
         if (activeHours != null && !activeHours.isBlank() && !isValidActiveHours(activeHours)) {
@@ -488,14 +560,48 @@ public class AiConfig {
     }
 
     public boolean hasConfiguredApiKey() {
-        String key = this.apiKey;
+        return isValidKey(getApiKey());
+    }
+
+    private static boolean isValidKey(String key) {
         if (key == null) return false;
         String trimmed = key.trim();
         return !trimmed.isEmpty() && !PLACEHOLDER_API_KEY.equalsIgnoreCase(trimmed);
     }
 
+    public String getModelProvider() {
+        if (shouldUseBehaviorConfigCredentials()) {
+            return behaviorConfig.getEffectiveProvider();
+        }
+        return modelProvider;
+    }
+
+    public String getApiKey() {
+        if (shouldUseBehaviorConfigCredentials()) {
+            return behaviorConfig.getEffectiveApiKey();
+        }
+        return apiKey;
+    }
+
     public String getActiveModelName() {
-        String provider = modelProvider != null ? modelProvider.trim().toUpperCase(Locale.ROOT) : "GPT";
+        if (shouldUseBehaviorConfigCredentials()) {
+            String effModel = behaviorConfig.getEffectiveModel();
+            if (effModel != null && !effModel.isBlank()) {
+                return effModel;
+            }
+            String prov = normalizeProvider(behaviorConfig.getEffectiveProvider());
+            if (isGeminiProvider(prov)) {
+                return DEFAULT_GEMINI_MODEL;
+            }
+            if (isOpenAiProvider(prov)) {
+                return DEFAULT_GPT_MODEL;
+            }
+            if (isCustomProvider(prov)) {
+                return customConfig != null ? customConfig.modelName() : DEFAULT_CUSTOM_MODEL;
+            }
+            return "";
+        }
+        String provider = modelProvider != null ? modelProvider.trim().toUpperCase(Locale.ROOT) : "GEMINI";
         if (isGeminiProvider(provider)) {
             return geminiConfig != null ? geminiConfig.modelName() : "";
         }
@@ -503,6 +609,51 @@ public class AiConfig {
             return customConfig != null ? customConfig.modelName() : "";
         }
         return gptConfig != null ? gptConfig.modelName() : "";
+    }
+
+    public String getCustomEndpoint() {
+        if (shouldUseBehaviorConfigCredentials()) {
+            String ep = behaviorConfig.getEffectiveEndpoint();
+            if (ep != null && !ep.isBlank()) {
+                return ep;
+            }
+        }
+        return customConfig != null ? customConfig.apiUrl() : "";
+    }
+
+    public int getMaxTokens() {
+        if (shouldUseBehaviorConfigCredentials()) {
+            return behaviorConfig.getMaxTokens();
+        }
+        String provider = getModelProvider();
+        if (isGeminiProvider(provider) && geminiConfig != null) {
+            return geminiConfig.maxTokens();
+        }
+        if (isCustomProvider(provider) && customConfig != null) {
+            return customConfig.maxTokens();
+        }
+        return gptConfig != null ? gptConfig.maxTokens() : DEFAULT_MAX_TOKENS;
+    }
+
+    public double getTemperature() {
+        if (shouldUseBehaviorConfigCredentials()) {
+            return behaviorConfig.getTemperature();
+        }
+        String provider = getModelProvider();
+        if (isGeminiProvider(provider) && geminiConfig != null) {
+            return geminiConfig.temperature();
+        }
+        if (isCustomProvider(provider) && customConfig != null) {
+            return customConfig.temperature();
+        }
+        return gptConfig != null ? gptConfig.temperature() : 0.45;
+    }
+
+    private static String normalizeProvider(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "GEMINI";
+        }
+        return raw.trim().toUpperCase(Locale.ROOT);
     }
 
     private static boolean isGeminiProvider(String provider) {
@@ -527,105 +678,24 @@ public class AiConfig {
         if (hours == null || hours.isBlank()) {
             return true;
         }
-        ZoneId zone = resolveZoneId(this.timeZone);
+        ZoneId zone = TimeWindowUtils.parseZoneId(getTimeZone(), plugin != null ? plugin.getLogger() : null);
         return isInActiveHours(LocalTime.now(zone));
     }
 
     boolean isInActiveHours(LocalTime now) {
-        String hours = this.activeHours;
-        if (hours == null || hours.isBlank() || now == null) {
-            return true;
-        }
-        try {
-            String[] parts = hours.split("-", -1);
-            if (parts.length != 2) {
-                return true;
-            }
-            String startRaw = parts[0].trim();
-            String endRaw = parts[1].trim();
-            if (startRaw.isEmpty() || endRaw.isEmpty()) {
-                return true;
-            }
-
-            boolean startIsEndOfDay = isEndOfDayToken(startRaw);
-            boolean endIsEndOfDay = isEndOfDayToken(endRaw);
-
-            LocalTime start = startIsEndOfDay ? LocalTime.MIDNIGHT : LocalTime.parse(startRaw, FLEXIBLE_TIME_FORMAT);
-            if (endIsEndOfDay) {
-                return !now.isBefore(start);
-            }
-            LocalTime end = LocalTime.parse(endRaw, FLEXIBLE_TIME_FORMAT);
-
-            if (start.equals(end)) {
-                return true;
-            }
-            if (start.isBefore(end)) {
-                return !now.isBefore(start) && now.isBefore(end);
-            }
-            return !now.isBefore(start) || now.isBefore(end);
-        } catch (Exception e) {
-            return true;
-        }
+        return TimeWindowUtils.isWithinActiveWindow(this.activeHours, now);
     }
 
     static ZoneId resolveZoneId(String zoneStr) {
-        ZoneId parsed = parseZoneIdOrNull(zoneStr);
-        return parsed != null ? parsed : ZoneId.systemDefault();
+        return TimeWindowUtils.parseZoneId(zoneStr, null);
     }
 
     static ZoneId parseZoneIdOrNull(String zoneStr) {
-        if (zoneStr == null || zoneStr.isBlank()) {
-            return ZoneId.systemDefault();
-        }
-        String normalized = zoneStr.trim();
-        if (normalized.equalsIgnoreCase("System")) {
-            return ZoneId.systemDefault();
-        }
-        if (normalized.equalsIgnoreCase("Vietnam") || normalized.equalsIgnoreCase("VN")) {
-            return ZoneId.of("Asia/Ho_Chi_Minh");
-        }
-        try {
-            return ZoneId.of(normalized);
-        } catch (Exception e) {
-            try {
-                String offset = (normalized.startsWith("+") || normalized.startsWith("-"))
-                        ? normalized
-                        : "+" + normalized;
-                return ZoneId.of("GMT" + offset);
-            } catch (Exception ex) {
-                return null;
-            }
-        }
+        return TimeWindowUtils.parseZoneIdOrNull(zoneStr);
     }
 
     static boolean isValidActiveHours(String hours) {
-        if (hours == null || hours.isBlank()) {
-            return true;
-        }
-        String[] parts = hours.split("-", -1);
-        if (parts.length != 2) {
-            return false;
-        }
-        String startRaw = parts[0].trim();
-        String endRaw = parts[1].trim();
-        if (startRaw.isEmpty() || endRaw.isEmpty()) {
-            return false;
-        }
-        try {
-            if (!isEndOfDayToken(startRaw)) {
-                LocalTime.parse(startRaw, FLEXIBLE_TIME_FORMAT);
-            }
-            if (!isEndOfDayToken(endRaw)) {
-                LocalTime.parse(endRaw, FLEXIBLE_TIME_FORMAT);
-            }
-            return true;
-        } catch (Exception e) {
-            return false;
-        }
-    }
-
-    private static boolean isEndOfDayToken(String raw) {
-        return "24:00".equals(raw) || "24:00:00".equals(raw);
+        return TimeWindowUtils.isValidActiveHoursWindow(hours);
     }
 
     static boolean isRetiredGeminiModel(String rawModel) {
@@ -707,19 +777,19 @@ public class AiConfig {
     // --- Dynamic Precise Timing Calculations ---
 
     public long getTypingDelayTicks() {
-        return Range.parse(typingDelayStr, 1.0, 3.0).getRandomTicks();
+        return Range.parse(typingDelayStr, 2.0, 5.0).getRandomTicks();
     }
 
     public long getCooldownReceiverMs() {
-        return Range.parse(cooldownReceiverStr, 15.0, 30.0).getRandomMillis();
+        return Range.parse(cooldownReceiverStr, 20.0, 45.0).getRandomMillis();
     }
 
     public long getCooldownSenderMs() {
-        return Range.parse(cooldownSenderStr, 20.0, 40.0).getRandomMillis();
+        return Range.parse(cooldownSenderStr, 30.0, 60.0).getRandomMillis();
     }
 
     public long getConversationExpiryMs() {
-        return Range.parse(conversationExpiryStr, 60.0, 90.0).getRandomMillis();
+        return Range.parse(conversationExpiryStr, 90.0, 150.0).getRandomMillis();
     }
 
     public int getMaxResponsesPerSession() {
@@ -736,20 +806,20 @@ public class AiConfig {
     }
 
     public Range getGeneralChatStaggerDelay() {
-        return Range.parse(generalChatStaggerDelayStr, 2.0, 5.0);
+        return Range.parse(generalChatStaggerDelayStr, 3.0, 7.0);
     }
 
     public long getGeneralChatCooldownMs() {
-        Range r = Range.parse(generalChatCooldownStr, 4.0, 8.0);
+        Range r = Range.parse(generalChatCooldownStr, 12.0, 25.0);
         return Math.max(0L, r.getRandomIntInclusive() * 1000L);
     }
 
     public Range getAiToAiIntervalSeconds() {
-        return Range.parse(aiToAiIntervalSecondsStr, 45.0, 90.0);
+        return Range.parse(aiToAiIntervalSecondsStr, 90.0, 180.0);
     }
 
     public int getAiToAiConcurrentGroups() {
-        Range r = Range.parse(aiToAiConcurrentGroupsStr, 1.0, 2.0);
+        Range r = Range.parse(aiToAiConcurrentGroupsStr, 1.0, 1.0);
         return Math.max(1, r.getRandomIntInclusive());
     }
 
@@ -759,24 +829,60 @@ public class AiConfig {
     }
 
     public int getAiToAiMessagesPerGroup() {
-        Range r = Range.parse(aiToAiMessagesPerGroupStr, 3.0, 6.0);
+        Range r = Range.parse(aiToAiMessagesPerGroupStr, 2.0, 4.0);
         return Math.max(1, r.getRandomIntInclusive());
     }
 
     public Range getAiToAiLineDelaySeconds() {
-        return Range.parse(aiToAiLineDelaySecondsStr, 3.0, 8.0);
+        return Range.parse(aiToAiLineDelaySecondsStr, 4.0, 10.0);
     }
 
-    // Getters
-    public String getModelProvider() { return modelProvider; }
-    public String getApiKey() { return apiKey; }
-    public String getLangMode() { return langMode != null ? langMode : "auto"; }
-    public String getDefaultLanguage() { return defaultLanguage != null ? defaultLanguage : "en"; }
+    // Language delegation (config.yml -> chat-system.translation-target & fallback-language)
+    public String getLangMode() {
+        ChatConfig chatConfig = (configManager != null) ? configManager.getChatConfig() : null;
+        if (legacyLanguageSettingsPresent && (chatConfig == null || !chatConfig.hasExplicitTranslationTarget())) {
+            return langMode != null ? langMode : "auto";
+        }
+        if (chatConfig != null) {
+            if (chatConfig.isTranslationAutoMode()) {
+                return "auto";
+            }
+            if (chatConfig.isTranslationDisabled()) {
+                return "none";
+            }
+            return "fixed";
+        }
+        return langMode != null ? langMode : "auto";
+    }
+
+    public String getDefaultLanguage() {
+        ChatConfig chatConfig = (configManager != null) ? configManager.getChatConfig() : null;
+        if (legacyLanguageSettingsPresent && (chatConfig == null || !chatConfig.hasExplicitTranslationTarget())) {
+            return defaultLanguage != null ? defaultLanguage : "en";
+        }
+        if (chatConfig != null) {
+            if (!chatConfig.isTranslationAutoMode() && !chatConfig.isTranslationDisabled()) {
+                return chatConfig.getTranslationTarget().trim().toLowerCase(Locale.ROOT);
+            }
+            return chatConfig.getFallbackLanguage();
+        }
+        return defaultLanguage != null ? defaultLanguage : "en";
+    }
+
     public String getLanguageHint(String lang) {
         Map<String, String> hints = this.languageHints;
-        if (hints == null || hints.isEmpty()) return "Use casual gamer slang.";
-        String normalizedLang = (lang != null) ? lang.trim().toLowerCase(Locale.ROOT) : "";
-        return hints.getOrDefault(normalizedLang, hints.getOrDefault("en", "Use casual gamer slang."));
+        if (hints != null && !hints.isEmpty()) {
+            String normalizedLang = (lang != null) ? lang.trim().toLowerCase(Locale.ROOT) : "";
+            String legacyHint = hints.get(normalizedLang);
+            if (legacyHint != null && !legacyHint.isBlank()) {
+                return legacyHint;
+            }
+            String fallbackLegacy = hints.get("en");
+            if (fallbackLegacy != null && !fallbackLegacy.isBlank()) {
+                return fallbackLegacy;
+            }
+        }
+        return AiLanguageService.defaultSlangHint(lang);
     }
 
     public boolean isForceLowercase() { return forceLowercase; }
@@ -786,8 +892,26 @@ public class AiConfig {
     public String getNonAsciiHandling() { return nonAsciiHandling; }
     public String getTimeoutMessage() { return timeoutMessage; }
 
-    public String getChatFormatMethod() { return chatFormatMethod; }
-    public String getChatFormat() { return chatFormat; }
+    public String getChatFormatMethod() {
+        if (legacyChatMethodPresent) {
+            return chatFormatMethod;
+        }
+        if (configManager != null) {
+            return configManager.isMessageFormatEnable() ? "custom" : "normal";
+        }
+        return chatFormatMethod;
+    }
+
+    public String getChatFormat() {
+        if (legacyChatFormatPresent) {
+            return chatFormat;
+        }
+        if (configManager != null && configManager.getChatFormat() != null) {
+            return configManager.getChatFormat();
+        }
+        return chatFormat;
+    }
+
     public String getPmIncomingFormat() { return pmIncomingFormat; }
     public String getPmOutgoingFormat() { return pmOutgoingFormat; }
 
@@ -817,22 +941,99 @@ public class AiConfig {
     public String getSystemRule() { return systemRule; }
     public boolean isAnswerInSameWorld() { return answerInSameWorld; }
     public int getMaxHearingDistance() { return maxHearingDistance; }
-    public String getTimeZone() { return timeZone; }
+
+    public String getTimeZone() {
+        if (legacyTimeZonePresent) {
+            return timeZone;
+        }
+        if (configManager != null && configManager.getTimezone() != null && !configManager.getTimezone().isBlank()) {
+            return configManager.getTimezone();
+        }
+        return timeZone;
+    }
+
     public String getActiveHours() { return activeHours; }
     public boolean isCloseOnNewPlayerMention() { return closeOnNewPlayerMention; }
 
-    public ProviderConfig getGptConfig() { return gptConfig; }
-    public ProviderConfig getGeminiConfig() { return geminiConfig; }
-    public CustomProviderConfig getCustomConfig() { return customConfig; }
+    public ProviderConfig getGptConfig() {
+        if (shouldUseBehaviorConfigCredentials() && isOpenAiProvider(getModelProvider())) {
+            String modelName = getActiveModelName();
+            return new ProviderConfig(
+                    (modelName != null && !modelName.isBlank()) ? modelName : DEFAULT_GPT_MODEL,
+                    behaviorConfig.getMaxTokens(),
+                    behaviorConfig.getTemperature(),
+                    gptConfig != null ? gptConfig.presencePenalty() : 1.2,
+                    gptConfig != null ? gptConfig.frequencyPenalty() : 1.5
+            );
+        }
+        return gptConfig;
+    }
+
+    public ProviderConfig getGeminiConfig() {
+        if (shouldUseBehaviorConfigCredentials() && isGeminiProvider(getModelProvider())) {
+            String modelName = getActiveModelName();
+            return new ProviderConfig(
+                    (modelName != null && !modelName.isBlank()) ? modelName : DEFAULT_GEMINI_MODEL,
+                    behaviorConfig.getMaxTokens(),
+                    behaviorConfig.getTemperature(),
+                    0.0, 0.0
+            );
+        }
+        return geminiConfig;
+    }
+
+    public CustomProviderConfig getCustomConfig() {
+        if (shouldUseBehaviorConfigCredentials() && isCustomProvider(getModelProvider())) {
+            String ep = getCustomEndpoint();
+            String modelName = getActiveModelName();
+            return new CustomProviderConfig(
+                    (ep != null && !ep.isBlank()) ? ep : DEFAULT_CUSTOM_URL,
+                    (modelName != null && !modelName.isBlank()) ? modelName : DEFAULT_CUSTOM_MODEL,
+                    behaviorConfig.getMaxTokens(),
+                    behaviorConfig.getTemperature()
+            );
+        }
+        return customConfig;
+    }
 
     public boolean isAbortApiOnViolation() { return abortApiOnViolation; }
     public int getMaxInputLength() { return maxInputLength; }
     public int getRateLimitMaxPerMin() { return rateLimitMaxPerMin; }
-    public int getPlayerBurstCapacity() { return playerBurstCapacity; }
-    public int getPlayerRefillPerMinute() { return playerRefillPerMinute; }
-    public int getGlobalMaxRequestsPerMinute() { return globalMaxRequestsPerMinute; }
-    public int getMaxConcurrentRequests() { return maxConcurrentRequests; }
-    public int getMaxQueuedRequests() { return maxQueuedRequests; }
+
+    public int getPlayerBurstCapacity() {
+        if (behaviorConfig != null && !legacyRateLimitsPresent) {
+            return behaviorConfig.getPlayerBurstCapacity();
+        }
+        return playerBurstCapacity;
+    }
+
+    public int getPlayerRefillPerMinute() {
+        if (behaviorConfig != null && !legacyRateLimitsPresent) {
+            return behaviorConfig.getPlayerRefillPerMinute();
+        }
+        return playerRefillPerMinute;
+    }
+
+    public int getGlobalMaxRequestsPerMinute() {
+        if (behaviorConfig != null && !legacyRateLimitsPresent) {
+            return behaviorConfig.getGlobalMaxRequestsPerMinute();
+        }
+        return globalMaxRequestsPerMinute;
+    }
+
+    public int getMaxConcurrentRequests() {
+        if (behaviorConfig != null && !legacyRateLimitsPresent) {
+            return behaviorConfig.getMaxConcurrentRequests();
+        }
+        return maxConcurrentRequests;
+    }
+
+    public int getMaxQueuedRequests() {
+        if (behaviorConfig != null && !legacyRateLimitsPresent) {
+            return behaviorConfig.getMaxQueuedRequests();
+        }
+        return maxQueuedRequests;
+    }
 
     public boolean isRateLimitWarnEnabled() { return rateLimitWarnEnabled; }
     public String getRateLimitWarnMessage() { return rateLimitWarnMessage; }

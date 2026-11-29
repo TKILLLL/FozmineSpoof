@@ -6,6 +6,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.phantam.fozminespoofcore.ai.config.AiBehaviorConfig;
 
 import java.io.InputStream;
 import java.nio.file.Files;
@@ -59,51 +60,61 @@ class AiConfigTest {
     }
 
     @Test
-    @DisplayName("Bundled chats/ai-chat-bot.yml loads modern Gemini default, 256 max-tokens, 200 max-input-length, silent timeout default, AI Chat v2 defaults, and safe sensitive words")
-    void testBundledResourceDefaults() {
-        AiConfig aiConfig = new AiConfig(plugin, configManager);
+    @DisplayName("Bundled deduplicated chats/ai-chat-bot.yml delegates credentials, rate limits, language, format, and timezone cleanly")
+    void testBundledResourceDefaults() throws Exception {
+        try (InputStream in = getClass().getClassLoader().getResourceAsStream("ai-config.yml")) {
+            assertNotNull(in, "Bundled ai-config.yml resource must exist on test classpath");
+            Files.copy(in, tempDir.resolve("ai-config.yml"));
+        }
+        rootConfig.set("Plugin-settings.timezone", "Asia/Ho_Chi_Minh");
+        rootConfig.set("chat-system.translation-target", "auto");
+        rootConfig.set("chat-system.fallback-language", "en");
+        configManager.reloadAllConfigs();
 
-        assertEquals("GPT", aiConfig.getModelProvider());
+        AiBehaviorConfig behaviorConfig = new AiBehaviorConfig(plugin);
+        AiConfig aiConfig = new AiConfig(plugin, configManager, behaviorConfig);
+
+        assertEquals("GEMINI", aiConfig.getModelProvider());
         assertFalse(aiConfig.hasConfiguredApiKey(), "Placeholder API key must not count as configured");
-        assertEquals("gpt-4o-mini", aiConfig.getGptConfig().modelName());
-        assertEquals(256, aiConfig.getGptConfig().maxTokens());
-        assertEquals("gemini-3.1-flash-lite", aiConfig.getGeminiConfig().modelName());
-        assertEquals(256, aiConfig.getGeminiConfig().maxTokens());
-        assertEquals(256, aiConfig.getCustomConfig().maxTokens());
+        assertEquals("gemini-2.5-flash-lite", aiConfig.getActiveModelName());
+        assertEquals(1024, aiConfig.getMaxTokens());
+        assertEquals(0.45, aiConfig.getTemperature(), 1e-6);
+        assertEquals("auto", aiConfig.getLangMode());
+        assertEquals("en", aiConfig.getDefaultLanguage());
         assertEquals(200, aiConfig.getMaxInputLength());
-        assertEquals("System", aiConfig.getTimeZone());
+        assertEquals("Asia/Ho_Chi_Minh", aiConfig.getTimeZone());
         assertEquals("00:00-24:00", aiConfig.getActiveHours());
-        assertEquals(0.85, aiConfig.getPlayerToAiChance(), 1e-6);
-        assertEquals(0.95, aiConfig.getDirectMentionResponseChance(), 1e-6);
+        assertEquals("normal", aiConfig.getChatFormatMethod());
+        assertEquals(0.75, aiConfig.getPlayerToAiChance(), 1e-6);
+        assertEquals(0.92, aiConfig.getDirectMentionResponseChance(), 1e-6);
         assertTrue(aiConfig.isGeneralChatEnabled());
-        assertEquals(0.75, aiConfig.getGeneralChatResponseChance(), 1e-6);
-        assertEquals(0.95, aiConfig.getGeneralChatQuestionChance(), 1e-6);
+        assertEquals(0.45, aiConfig.getGeneralChatResponseChance(), 1e-6);
+        assertEquals(0.80, aiConfig.getGeneralChatQuestionChance(), 1e-6);
         int responders = aiConfig.getGeneralChatRespondersCount();
         assertTrue(responders >= 1 && responders <= 2);
-        assertEquals(2.0, aiConfig.getGeneralChatStaggerDelay().getMin(), 1e-6);
-        assertEquals(5.0, aiConfig.getGeneralChatStaggerDelay().getMax(), 1e-6);
+        assertEquals(3.0, aiConfig.getGeneralChatStaggerDelay().getMin(), 1e-6);
+        assertEquals(7.0, aiConfig.getGeneralChatStaggerDelay().getMax(), 1e-6);
         long generalCooldown = aiConfig.getGeneralChatCooldownMs();
-        assertTrue(generalCooldown >= 4_000L && generalCooldown <= 8_000L);
+        assertTrue(generalCooldown >= 12_000L && generalCooldown <= 25_000L);
 
-        assertEquals(0.75, aiConfig.getAiToAiInitiateChance(), 1e-6);
-        assertEquals(45.0, aiConfig.getAiToAiIntervalSeconds().getMin(), 1e-6);
-        assertEquals(90.0, aiConfig.getAiToAiIntervalSeconds().getMax(), 1e-6);
-        int groups = aiConfig.getAiToAiConcurrentGroups();
-        assertTrue(groups >= 1 && groups <= 2);
+        assertEquals(0.55, aiConfig.getAiToAiInitiateChance(), 1e-6);
+        assertEquals(90.0, aiConfig.getAiToAiIntervalSeconds().getMin(), 1e-6);
+        assertEquals(180.0, aiConfig.getAiToAiIntervalSeconds().getMax(), 1e-6);
+        assertEquals(1, aiConfig.getAiToAiConcurrentGroups());
         int participants = aiConfig.getAiToAiParticipantsPerGroup();
         assertTrue(participants >= 2 && participants <= 3);
         int msgsPerGroup = aiConfig.getAiToAiMessagesPerGroup();
-        assertTrue(msgsPerGroup >= 3 && msgsPerGroup <= 6);
-        assertEquals(3.0, aiConfig.getAiToAiLineDelaySeconds().getMin(), 1e-6);
-        assertEquals(8.0, aiConfig.getAiToAiLineDelaySeconds().getMax(), 1e-6);
+        assertTrue(msgsPerGroup >= 2 && msgsPerGroup <= 4);
+        assertEquals(4.0, aiConfig.getAiToAiLineDelaySeconds().getMin(), 1e-6);
+        assertEquals(10.0, aiConfig.getAiToAiLineDelaySeconds().getMax(), 1e-6);
         assertTrue(aiConfig.isAiToAiContextAware());
 
-        assertEquals(6, aiConfig.getPlayerBurstCapacity());
-        assertEquals(12, aiConfig.getPlayerRefillPerMinute());
-        assertEquals(20, aiConfig.getGlobalMaxRequestsPerMinute());
-        assertEquals(3, aiConfig.getMaxConcurrentRequests());
+        assertEquals(3, aiConfig.getPlayerBurstCapacity());
+        assertEquals(4, aiConfig.getPlayerRefillPerMinute());
+        assertEquals(12, aiConfig.getGlobalMaxRequestsPerMinute());
+        assertEquals(2, aiConfig.getMaxConcurrentRequests());
         assertEquals(12, aiConfig.getMaxQueuedRequests());
-        assertEquals(1200L, aiConfig.getMessageCoalesceMs());
+        assertEquals(1500L, aiConfig.getMessageCoalesceMs());
         assertEquals(6, aiConfig.getMaxHistoryTurns());
         assertEquals(300, aiConfig.getHelpCacheTtlSeconds());
 
@@ -115,6 +126,69 @@ class AiConfigTest {
                 "Default block-sensitive-words must not contain bare 'assistant' which collides with ai-help prompt");
         assertTrue(aiConfig.getBlockSensitiveWords().contains("ai assistant"));
         assertTrue(aiConfig.getAiHelpServerKnowledgeBase().containsKey("store"));
+
+        // Verify fixed translation-target delegation from config.yml
+        rootConfig.set("chat-system.translation-target", "vi");
+        configManager.reloadAllConfigs();
+        assertEquals("fixed", aiConfig.getLangMode());
+        assertEquals("vi", aiConfig.getDefaultLanguage());
+    }
+
+    @Test
+    @DisplayName("3-arg AiConfig delegates provider/credentials/endpoint/rate-limits to ai-config.yml and falls back to legacy ai-chat-bot.yml")
+    void testDelegationToAiBehaviorConfigAndLegacyFallback() throws Exception {
+        Files.writeString(tempDir.resolve("ai-config.yml"), """
+                enabled: true
+                api:
+                  provider: "CUSTOM"
+                  api-key: ""
+                  endpoint: "http://localhost:11434/v1/chat/completions"
+                  model: "qwen2.5:7b"
+                  max-tokens: 512
+                  temperature: 0.6
+                  rate-limiting:
+                    global-max-requests-per-minute: 30
+                    max-concurrent-requests: 4
+                    max-queued-requests: 16
+                    player-burst-capacity: 5
+                    player-refill-per-minute: 8
+                """);
+
+        AiBehaviorConfig behaviorConfig = new AiBehaviorConfig(plugin);
+        AiConfig delegated = new AiConfig(plugin, configManager, behaviorConfig);
+
+        assertEquals("CUSTOM", delegated.getModelProvider());
+        assertEquals("qwen2.5:7b", delegated.getActiveModelName());
+        assertEquals("http://localhost:11434/v1/chat/completions", delegated.getCustomEndpoint());
+        assertEquals(512, delegated.getMaxTokens());
+        assertEquals(0.6, delegated.getTemperature(), 1e-6);
+        assertEquals(30, delegated.getGlobalMaxRequestsPerMinute());
+        assertEquals(4, delegated.getMaxConcurrentRequests());
+        assertEquals(16, delegated.getMaxQueuedRequests());
+        assertEquals(5, delegated.getPlayerBurstCapacity());
+        assertEquals(8, delegated.getPlayerRefillPerMinute());
+
+        // Legacy fallback when ai-config.yml has placeholder key but chats/ai-chat-bot.yml still has a valid key
+        Files.writeString(tempDir.resolve("ai-config.yml"), """
+                enabled: false
+                api:
+                  provider: "GEMINI"
+                  api-key: "YOUR_API_KEY_HERE"
+                """);
+        Files.writeString(aiConfigFile, """
+                ai-settings:
+                  model: "GPT"
+                  api-key: "sk-legacy-chat-key-999"
+                  providers:
+                    gpt:
+                      model-name: "gpt-4o-mini"
+                """);
+        behaviorConfig.reload();
+        delegated.reload();
+        assertEquals("GPT", delegated.getModelProvider());
+        assertEquals("sk-legacy-chat-key-999", delegated.getApiKey());
+        assertTrue(delegated.hasConfiguredApiKey());
+        assertEquals("gpt-4o-mini", delegated.getActiveModelName());
     }
 
     @Test
@@ -139,9 +213,9 @@ class AiConfigTest {
         assertEquals(20, aiConfig.getGlobalMaxRequestsPerMinute());
         assertEquals(3, aiConfig.getMaxConcurrentRequests());
         assertEquals(12, aiConfig.getMaxQueuedRequests());
-        assertEquals(1200L, aiConfig.getMessageCoalesceMs());
+        assertEquals(1500L, aiConfig.getMessageCoalesceMs());
         assertEquals(300, aiConfig.getHelpCacheTtlSeconds());
-        assertEquals(0.95, aiConfig.getDirectMentionResponseChance(), 1e-6);
+        assertEquals(0.92, aiConfig.getDirectMentionResponseChance(), 1e-6);
         assertTrue(aiConfig.isGeneralChatEnabled());
         assertTrue(aiConfig.isAiToAiContextAware());
         assertEquals("gemini-3.1-flash-lite", aiConfig.getGeminiConfig().modelName());

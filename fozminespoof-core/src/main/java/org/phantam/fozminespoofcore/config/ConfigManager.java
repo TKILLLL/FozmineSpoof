@@ -4,9 +4,10 @@ import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.phantam.fozminespoofapi.utils.DebugLogger;
+import org.phantam.fozminespoofcore.ai.debug.AiDebugTracer;
 import org.phantam.fozminespoofcore.utils.Range;
+import org.phantam.fozminespoofcore.utils.TimeWindowUtils;
 
-import java.time.LocalTime;
 import java.time.ZoneId;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -21,6 +22,8 @@ public class ConfigManager {
 
     private static final String DEBUG = "debug";
     private static final String BOT_WORLD = "Plugin-settings.botworld";
+    private static final String TIMEZONE = "Plugin-settings.timezone";
+    private static final String DEFAULT_TIMEZONE = "Asia/Ho_Chi_Minh";
     private static final String JOIN_LEAVE_ENABLE = "Fakeplayer-setting.join-leave-message-enable";
     private static final String JOIN_MESSAGE = "Fakeplayer-setting.join-message";
     private static final String LEAVE_MESSAGE = "Fakeplayer-setting.leave-message";
@@ -54,6 +57,7 @@ public class ConfigManager {
     private volatile Map<String, Integer> rankWeights = Map.of("default", 50);
 
     private volatile String botWorldName = "botworld";
+    private volatile String timezone = DEFAULT_TIMEZONE;
     private volatile boolean joinLeaveMessageEnable = true;
     private volatile String joinMessage = "%fakeplayer_name% join the game";
     private volatile String leaveMessage = "%fakeplayer_name% left the game";
@@ -74,8 +78,8 @@ public class ConfigManager {
     private volatile List<String> consoleJoinCommands = List.of();
     private volatile String joinLeaveFormat = "normal";
 
-    private volatile String joinQuitInterval = "1-5";
-    private volatile String lifetimeInterval = "1800-3600";
+    private volatile String joinQuitInterval = "6-18";
+    private volatile String lifetimeInterval = "2400-5400";
     private volatile int baseAmount = 10;
     private volatile int percentRate = 10;
 
@@ -117,6 +121,8 @@ public class ConfigManager {
             messageManager.reload();
 
             botWorldName = config.getString(BOT_WORLD, "botworld");
+            String rawTimezone = config.getString(TIMEZONE, DEFAULT_TIMEZONE);
+            timezone = (rawTimezone != null && !rawTimezone.isBlank()) ? rawTimezone.trim() : DEFAULT_TIMEZONE;
             joinLeaveMessageEnable = config.getBoolean(JOIN_LEAVE_ENABLE, true);
             joinMessage = config.getString(JOIN_MESSAGE, "%fakeplayer_name% join the game");
             leaveMessage = config.getString(LEAVE_MESSAGE, "%fakeplayer_name% left the game");
@@ -168,13 +174,14 @@ public class ConfigManager {
             consoleJoinCommandsEnabled = config.getBoolean(JOIN_ACTIONS_CONSOLE_ENABLED, false);
             consoleJoinCommands = List.copyOf(config.getStringList(JOIN_ACTIONS_CONSOLE_COMMANDS));
 
-            joinQuitInterval = config.getString(JOIN_QUIT_INTERVAL, "1-5");
-            lifetimeInterval = config.getString(LIFETIME_INTERVAL, "1800-3600");
+            joinQuitInterval = config.getString(JOIN_QUIT_INTERVAL, "6-18");
+            lifetimeInterval = config.getString(LIFETIME_INTERVAL, "2400-5400");
             baseAmount = Math.max(0, config.getInt(BASE_AMOUNT, 10));
             percentRate = Math.max(0, config.getInt(PERCENT_RATE, 10));
 
             fluctuationEnabled = config.getBoolean("fluctuations.enable", false);
-            fluctuationTimezone = config.getString("fluctuations.timezone", "Asia/Ho_Chi_Minh");
+            String rawFluctTz = config.getString("fluctuations.timezone", timezone);
+            fluctuationTimezone = (rawFluctTz != null && !rawFluctTz.isBlank()) ? rawFluctTz.trim() : timezone;
             fluctuationActiveHours = List.copyOf(config.getStringList("fluctuations.active-hours"));
             fluctuationBaseAmount = Math.max(0, config.getInt("fluctuations.base-amount", 10));
             fluctuationPercentRate = Math.max(0, config.getInt("fluctuations.percent-rate", 50));
@@ -192,6 +199,10 @@ public class ConfigManager {
 
             if (debug) {
                 DebugLogger.log(plugin.getLogger(), "ConfigManager: reload complete.");
+                AiDebugTracer.trace(AiDebugTracer.Category.CONFIG, plugin.getLogger(),
+                        "ConfigManager reloaded (timezone=%s, chatEnabled=%s, chatMode=%s, translationTarget=%s, fallbackLang=%s)",
+                        timezone, chatConfig.isEnabled(), chatConfig.getMode(),
+                        chatConfig.getTranslationTarget(), chatConfig.getFallbackLanguage());
             }
 
         } catch (Exception e) {
@@ -208,57 +219,12 @@ public class ConfigManager {
         if (!fluctuationEnabled || hours == null || hours.isEmpty()) {
             return false;
         }
-        ZoneId zoneId = parseZoneId(fluctuationTimezone);
-        LocalTime now = LocalTime.now(zoneId);
-
-        for (String rangeStr : hours) {
-            if (rangeStr == null || !rangeStr.contains("-")) continue;
-            try {
-                String[] parts = rangeStr.split("-");
-                if (parts.length != 2) continue;
-                LocalTime start = LocalTime.parse(parts[0].trim());
-                LocalTime end = LocalTime.parse(parts[1].trim());
-
-                if (start.isBefore(end)) {
-                    if (!now.isBefore(start) && now.isBefore(end)) {
-                        return true;
-                    }
-                } else {
-                    if (!now.isBefore(start) || now.isBefore(end)) {
-                        return true;
-                    }
-                }
-            } catch (Exception e) {
-                if (debug) {
-                    DebugLogger.log(plugin.getLogger(), "ConfigManager: error checking fluctuation hour '%s': %s", rangeStr, e.getMessage());
-                }
-            }
-        }
-        return false;
-    }
-
-    private ZoneId parseZoneId(String zoneStr) {
-        if (zoneStr == null || zoneStr.isBlank()) return ZoneId.of("Asia/Ho_Chi_Minh");
-        String normalized = zoneStr.trim();
-        if (normalized.equalsIgnoreCase("System")) {
-            return ZoneId.systemDefault();
-        }
-        if (normalized.equalsIgnoreCase("Vietnam") || normalized.equalsIgnoreCase("VN")) {
-            return ZoneId.of("Asia/Ho_Chi_Minh");
-        }
-        try {
-            return ZoneId.of(normalized);
-        } catch (Exception e) {
-            try {
-                return ZoneId.of("GMT" + (normalized.startsWith("+") || normalized.startsWith("-") ? normalized : "+" + normalized));
-            } catch (Exception ex) {
-                return ZoneId.systemDefault();
-            }
-        }
+        ZoneId zoneId = TimeWindowUtils.parseZoneId(fluctuationTimezone, ZoneId.of(DEFAULT_TIMEZONE), plugin.getLogger());
+        return TimeWindowUtils.isWithinActiveHours(hours, zoneId, null);
     }
 
     public ZoneId getConfiguredZoneId() {
-        return parseZoneId(fluctuationTimezone);
+        return TimeWindowUtils.parseZoneId(fluctuationTimezone, ZoneId.of(DEFAULT_TIMEZONE), plugin.getLogger());
     }
 
     public int getEffectiveBaseAmount() {
@@ -276,11 +242,11 @@ public class ConfigManager {
     }
 
     public long getJoinQuitIntervalTicks() {
-        return Range.parse(joinQuitInterval, 1.0, 5.0).getRandomTicks();
+        return Range.parse(joinQuitInterval, 6.0, 18.0).getRandomTicks();
     }
 
     public long getLifetimeIntervalMillis() {
-        return Range.parse(lifetimeInterval, 1800.0, 3600.0).getRandomMillis();
+        return Range.parse(lifetimeInterval, 2400.0, 5400.0).getRandomMillis();
     }
 
     /**
@@ -294,6 +260,7 @@ public class ConfigManager {
     public boolean isDebug() { return debug; }
     public MessageManager getMessages() { return messageManager; }
     public String getBotWorldName() { return botWorldName; }
+    public String getTimezone() { return timezone; }
     public boolean isJoinLeaveMessageEnable() { return joinLeaveMessageEnable; }
     public String getJoinMessage() { return joinMessage; }
     public String getLeaveMessage() { return leaveMessage; }

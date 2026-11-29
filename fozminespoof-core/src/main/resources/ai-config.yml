@@ -1,0 +1,160 @@
+# ==================================================================================== #
+#                 FOZMINE SPOOF - UNIFIED AI ENGINE CONFIGURATION                      #
+# ==================================================================================== #
+# Single source of truth for AI credentials, rate-limiting, autonomous behavior,
+# world distribution, survival rules, equipment management, and motion learning.
+# Disabled by default so existing installations are unaffected until opted in.
+# ==================================================================================== #
+
+enabled: false
+
+# ------------------------------------------------------------------------------------ #
+# 1. AI PROVIDER & TRAFFIC RATE-LIMITING (Shared across AI Chat & AI Behavior)         #
+# ------------------------------------------------------------------------------------ #
+api:
+  # Supported providers: GEMINI, OPENAI, GROQ, CUSTOM
+  provider: "GEMINI"
+  # Enter your API key (AIza... / sk-... / gsk_...), or leave "" for local CUSTOM endpoints.
+  api-key: "YOUR_API_KEY_HERE"
+  # Custom OpenAI-compatible or override endpoint URL (e.g., "http://localhost:11434/v1/chat/completions")
+  endpoint: ""
+  # Active model name (e.g., "gemini-2.5-flash-lite", "gpt-4o-mini", or local model ID)
+  model: "gemini-2.5-flash-lite"
+  timeout-seconds: 15
+  max-tokens: 1024
+  temperature: 0.45
+  rate-limiting:
+    # Global outbound AI requests per minute across chat & behavior engines
+    global-max-requests-per-minute: 12
+    # Maximum concurrent in-flight HTTP calls to the AI provider
+    max-concurrent-requests: 2
+    # Bounded priority-queue depth (HELP > PLAYER > BEHAVIOR_BATCH > AMBIENT > PROFILE_LEARN)
+    max-queued-requests: 12
+    # Per-player token bucket burst capacity & continuous refill per minute
+    player-burst-capacity: 3
+    player-refill-per-minute: 4
+
+# ------------------------------------------------------------------------------------ #
+# 2. WORLD PLACEMENT & CHUNK SAFETY                                                    #
+# ------------------------------------------------------------------------------------ #
+worlds:
+  # Automatically distribute active bots from botworld into real survival worlds
+  auto-distribute: true
+  # Worlds bots should never be placed into automatically
+  world-blacklist:
+    - "botworld"
+    - "world_the_end"
+  # Optional whitelist of worlds (empty = all non-blacklisted loaded worlds)
+  active-worlds: []
+  # Never synchronously load chunks during placement or perception
+  require-loaded-chunks: true
+  stay-inside-loaded-chunks: true
+  # Prefer placing bots near real players within [min, max] block radius
+  prefer-near-real-players: true
+  min-player-distance: 24
+  max-player-distance: 110
+  placement-batch-size: 2
+  placement-batch-interval-ticks: 20
+  max-location-probes-per-tick: 8
+  min-tps-threshold: 18.0
+  rebalance-on-reload: false
+
+# ------------------------------------------------------------------------------------ #
+# 3. SURVIVAL & RESPAWN RULES                                                          #
+# ------------------------------------------------------------------------------------ #
+survival:
+  # Note: When ai-config.yml enabled=false, legacy botworld god-mode compatibility applies.
+  god-mode: false
+  enable-hunger: true
+  enable-fall-damage: true
+  enable-mob-targeting: true
+  auto-respawn-on-death: true
+  respawn-delay-seconds: "4-9"
+
+# ------------------------------------------------------------------------------------ #
+# 4. EQUIPMENT & HOTBAR AUTOMATION                                                     #
+# ------------------------------------------------------------------------------------ #
+equipment:
+  auto-equip-armor: true
+  auto-equip-offhand-shield: true
+  auto-select-weapon: true
+  auto-select-tool: true
+  auto-select-food: true
+  armor-check-interval-ticks: 40
+  min-slot-switch-cooldown-ticks: 10
+
+# ------------------------------------------------------------------------------------ #
+# 5. STRATEGIC BEHAVIOR WEIGHTS                                                        #
+# ------------------------------------------------------------------------------------ #
+behavior-weights:
+  combat: 1.0
+  gather: 1.0
+  wander: 1.2
+  socialize: 0.8
+  flee: 1.0
+  idle: 1.0
+
+# ------------------------------------------------------------------------------------ #
+# 6. CHAT ENGINE INTEGRATION (Human-Paced Behavior Commentary)                         #
+# ------------------------------------------------------------------------------------ #
+chat-integration:
+  allow-behavior-chat: true
+  delegate-to-chat-engine: true
+  behavior-chat-chance: 0.12
+  min-global-chat-gap-seconds: 25
+  per-bot-chat-cooldown-seconds: 90
+
+# ------------------------------------------------------------------------------------ #
+# 7. PASSIVE HUMAN MOTION COLLECTOR                                                    #
+# ------------------------------------------------------------------------------------ #
+collector:
+  enabled: true
+  sample-interval-ticks: 2
+  afk-threshold-ms: 3000
+  max-ping-ms: 200
+  # Clamped to [5000, 10000]
+  bank-capacity: 8000
+  # Clamped to [10, 20]
+  motion-clip-ticks: 15
+  flush-interval-seconds: 60
+  data-directory: "data"
+
+# ------------------------------------------------------------------------------------ #
+# 8. PERIODIC PROFILE LEARNER                                                          #
+# ------------------------------------------------------------------------------------ #
+learning:
+  enabled: true
+  interval-seconds: 240
+  min-new-samples: 150
+  max-chat-samples-per-batch: 40
+  max-command-samples-per-batch: 30
+
+# ------------------------------------------------------------------------------------ #
+# 9. MULTI-BOT STRATEGIC DISPATCHER                                                    #
+# ------------------------------------------------------------------------------------ #
+dispatcher:
+  enabled: true
+  # Clamped to [10, 20]
+  flush-interval-ticks: 20
+  max-bots-per-batch: 12
+  min-decision-cooldown-ticks: 100
+  periodic-refresh-ticks: 400
+  cold-start-fallback-enabled: true
+
+# ------------------------------------------------------------------------------------ #
+# 10. TICK-LEVEL MOTION & ACTION EXECUTOR                                              #
+# ------------------------------------------------------------------------------------ #
+executor:
+  reflex-interval-ticks: 1
+  max-yaw-step-degrees: 15.0
+  max-pitch-step-degrees: 10.0
+  walk-speed-blocks-per-tick: 0.215
+  sprint-speed-blocks-per-tick: 0.28
+  allow-block-break: false
+  allow-combat-damage: true
+  allow-commands: false
+  allowed-commands:
+    - "/spawn"
+    - "/is"
+    - "/home"
+  avoid-botworld-gravity: true

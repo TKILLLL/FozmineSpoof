@@ -29,6 +29,7 @@ import org.phantam.fozminespoofcore.ai.executor.BotMotionHumanizer;
 import org.phantam.fozminespoofcore.ai.executor.BotReflexMonitor;
 import org.phantam.fozminespoofcore.ai.model.ContextVector;
 import org.phantam.fozminespoofcore.ai.model.ServerBehaviorProfile;
+import org.phantam.fozminespoofcore.ai.perception.BotPerceptionService;
 import org.phantam.fozminespoofcore.manager.FakePlayerManager;
 
 import java.io.IOException;
@@ -289,79 +290,7 @@ public class AiBehaviorManager {
      * Computes a live normalized {@link ContextVector} snapshot for diagnostics/inspection commands.
      */
     public ContextVector buildBotContext(Player bot) {
-        if (bot == null) {
-            return new ContextVector(1.0, 1.0, 1.0, 0.0, 0.0, 0.0);
-        }
-        double health = 20.0;
-        double maxHealth = 20.0;
-        int food = 20;
-        try {
-            health = bot.getHealth();
-            AttributeInstance maxAttr = bot.getAttribute(Attribute.GENERIC_MAX_HEALTH);
-            if (maxAttr != null && maxAttr.getValue() > 0.0) {
-                maxHealth = maxAttr.getValue();
-            }
-            food = bot.getFoodLevel();
-        } catch (Throwable ignored) {
-        }
-
-        double nearestDist = CONTEXT_ENTITY_SCAN_RADIUS;
-        double nearestType = 0.0;
-        boolean frontBlocked = false;
-        Material heldMaterial = Material.AIR;
-
-        try {
-            Location loc = bot.getLocation();
-            if (loc != null && loc.getWorld() != null) {
-                Vector dir = loc.getDirection();
-                if (dir != null) {
-                    Vector horiz = dir.clone().setY(0);
-                    if (horiz.lengthSquared() > 1e-6) {
-                        horiz.normalize();
-                        Location ahead = loc.clone().add(horiz);
-                        Block feet = ahead.getBlock();
-                        Block head = ahead.clone().add(0, 1, 0).getBlock();
-                        frontBlocked = (feet != null && feet.getType().isSolid())
-                                || (head != null && head.getType().isSolid());
-                    }
-                }
-
-                List<Entity> nearby = bot.getNearbyEntities(CONTEXT_ENTITY_SCAN_RADIUS, 8.0, CONTEXT_ENTITY_SCAN_RADIUS);
-                double bestDistSq = CONTEXT_ENTITY_SCAN_RADIUS * CONTEXT_ENTITY_SCAN_RADIUS;
-                Entity closest = null;
-                for (Entity entity : nearby) {
-                    if (entity == null || entity.equals(bot) || !(entity instanceof LivingEntity)) {
-                        continue;
-                    }
-                    double dSq = loc.distanceSquared(entity.getLocation());
-                    if (dSq < bestDistSq) {
-                        bestDistSq = dSq;
-                        closest = entity;
-                    }
-                }
-                if (closest != null) {
-                    nearestDist = Math.sqrt(bestDistSq);
-                    nearestType = PlayerBehaviorCollector.classifyEntityType(closest);
-                }
-            }
-            EntityEquipment equipment = bot.getEquipment();
-            ItemStack mainHand = equipment != null ? equipment.getItemInMainHand() : null;
-            if (mainHand != null) {
-                heldMaterial = mainHand.getType();
-            }
-        } catch (Throwable ignored) {
-        }
-
-        return PlayerBehaviorCollector.buildContextVector(
-                health,
-                maxHealth,
-                food,
-                nearestDist,
-                CONTEXT_ENTITY_SCAN_RADIUS,
-                nearestType,
-                frontBlocked,
-                heldMaterial
-        );
+        return BotPerceptionService.buildContextVector(bot, CONTEXT_ENTITY_SCAN_RADIUS, 8.0);
     }
 
     public List<Player> getOnlineActiveBots() {

@@ -53,6 +53,11 @@ Plugin-settings:
   # Keeps bot entities loaded in an isolated void environment to preserve main world TPS.
   botworld: "botworld"
 
+  # Global Server Timezone Reference:
+  # Used across peak-hour fluctuations, AI active-hours, and scheduling.
+  # Supported: "Asia/Ho_Chi_Minh", "America/New_York", "Europe/London", "UTC", "System"
+  timezone: "Asia/Ho_Chi_Minh"
+
   # Plugin Interceptor Brand Masking:
   # Spoofs /plugins, /pl, and server query outputs to mask this plugin from players.
   fake-plugin-infomation:
@@ -89,13 +94,13 @@ Fakeplayer-setting:
 
   # Join/Quit Cadence Interval (in Seconds):
   # Jitter delay between consecutive bot connections/disconnections to mimic human logins.
-  # Supports exact decimal values or ranges (e.g., "0.5-2.5" or "1-5").
-  join-quit-interval: "1-5"
+  # Supports exact decimal values or ranges (e.g., "4-12" or "6-18").
+  join-quit-interval: "6-18"
 
   # Bot Session Lifetime Duration (in Seconds):
   # Simulates active human session lengths before logging out naturally.
-  # Default: "1800-3600" (30 to 60 minutes session duration per bot).
-  lifetime-interval: "1800-3600"
+  # Default: "2400-5400" (40 to 90 minutes session duration per bot).
+  lifetime-interval: "2400-5400"
 
   # Baseline Active Bot Count:
   # The guaranteed minimum baseline of simulated players online at all times.
@@ -175,10 +180,14 @@ chat-system:
   # Minimum REAL online human players required before bots initiate public chatter
   min-real-players: 1
 
-  # Real-Time Translation Target Engine:
-  # Use standard ISO 639-1 language codes ("en" = English, "es" = Spanish, "de" = German).
-  # Set to "none" to disable translation processing.
-  translation-target: "en"
+  # Real-Time Translation & Language Target Engine:
+  #   - "auto"  : Automatically matches each player's detected language (falls back to fallback-language).
+  #   - ISO code: Fixed language code such as "vi", "en", "es", "zh", or "de".
+  #   - "none"  : Disables translation processing.
+  translation-target: "auto"
+
+  # Fallback ISO 639-1 language code used when "auto" detection has low confidence
+  fallback-language: "en"
 
   # Translation API Provider:
   #   - "google" : Free public Google Translate endpoint (No API key required).
@@ -193,14 +202,14 @@ chat-system:
   # Chat Discussion Cycle Frequency (in Minutes):
   # Interval range between autonomous simulated conversation threads.
   # Note: In "ai" mode, this interval also controls how often ai-to-ai banter rolls initiate-chance.
-  interval-minutes: "5-15"
+  interval-minutes: "6-14"
 
   # Active Bot Speaker Count per Chat Cycle
   bots-per-interval: "1-2"
 
   # Inter-Bot Response Delay (in Seconds):
   # Staggers consecutive messages in a thread to create natural human typing delays.
-  delay-between-bots-seconds: "2-5"
+  delay-between-bots-seconds: "4-9"
 
   # Chat Interception & Rendering Override:
   message-format:

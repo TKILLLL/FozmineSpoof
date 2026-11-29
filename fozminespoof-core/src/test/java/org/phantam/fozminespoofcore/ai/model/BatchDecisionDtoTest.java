@@ -55,6 +55,40 @@ class BatchDecisionDtoTest {
         assertEquals(StrategicState.WANDER, decoded.bots().get(0).currentState());
         assertEquals(ReflexState.NONE, decoded.bots().get(0).activeReflex());
         assertEquals(ctx, decoded.bots().get(0).context());
+        assertEquals("", decoded.bots().get(0).botName());
+    }
+
+    @Test
+    @DisplayName("BotSnapshot preserves botName, personality, speakingStyle, and equipmentSummary across Gson round-trip")
+    void testBotSnapshotPersonaAndEquipmentRoundTrip() {
+        ContextVector ctx = new ContextVector(0.85, 0.75, 0.5, 0.5, 0.0, 0.66);
+        BatchDecisionRequest.BotSnapshot snapshot = new BatchDecisionRequest.BotSnapshot(
+                "00000000-0000-0000-0000-000000000001",
+                "SteveMiner",
+                "chill diamond hunter",
+                "lowercase casual gamer",
+                "hand=IRON_SWORD, offhand=SHIELD, armor=IRON_CHESTPLATE",
+                StrategicState.MINE,
+                ReflexState.NONE,
+                "PERIODIC_REFRESH",
+                ctx,
+                "survival",
+                12.5,
+                40.0,
+                -18.0,
+                "DEEPSLATE_CAVES",
+                "Zombie",
+                "Player1: any diamonds?"
+        );
+
+        BatchDecisionRequest decoded = BatchDecisionRequest.fromJson(
+                new BatchDecisionRequest(ServerBehaviorProfile.coldStartDefault(), 100L, "NIGHT", List.of(snapshot)).toJson()
+        );
+        BatchDecisionRequest.BotSnapshot roundTripped = decoded.bots().get(0);
+        assertEquals("SteveMiner", roundTripped.botName());
+        assertEquals("chill diamond hunter", roundTripped.personality());
+        assertEquals("lowercase casual gamer", roundTripped.speakingStyle());
+        assertEquals("hand=IRON_SWORD, offhand=SHIELD, armor=IRON_CHESTPLATE", roundTripped.equipmentSummary());
     }
 
     @Test

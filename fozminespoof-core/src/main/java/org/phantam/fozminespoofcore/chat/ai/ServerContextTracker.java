@@ -60,9 +60,9 @@ public class ServerContextTracker {
             "lenh", "nao", "nhe", "nha", "nhi", "ne", "xin", "chao", "khoang",
             "cuop", "kham", "pha", "duoc", "nhieu", "vay", "chu", "nguoi",
             "choi", "cua", "kia", "luon", "chua", "biet", "khac", "khg", "ko",
-            "moi", "hom", "vcl", "vl", "vkl", "ae", "mng", "thoi", "thay",
+            "moi", "hom", "vcl", "vl", "vkl", "ae", "mn", "mng", "thoi", "thay",
             "nhung", "cung", "nua", "bua", "chac", "toan", "ranh", "ngon",
-            "phai", "kiem", "cuu", "muon", "xai", "chuc"
+            "phai", "kiem", "cuu", "muon", "xai", "chuc", "roi", "thi"
     );
 
     // Multi-word unaccented Vietnamese gaming/chat bigrams & phrases (matched on word boundaries).
@@ -72,18 +72,26 @@ public class ServerContextTracker {
             "ong oi", "bro oi", "ban oi", "anh oi", "em oi", "cho tui", "cho toi", "cho minh", "cho hoi", "xin hoi",
             "ban len", "mua len", "ban do", "mua do", "co ban", "co mua", "co len", "co dc", "co ko", "co k", "co khong",
             "dc ko", "dc k", "dc khong", "duoc k", "duoc ko", "duoc khong", "ko co", "k co", "khong co",
+            "khong dc", "ko dc", "k dc",
             "ko biet", "k biet", "ko thay", "k thay", "ranh k", "ranh ko", "ranh khong",
-            "cai gi", "cai nao", "lam gi", "co gi", "di dau", "di mine", "di farm", "di nether",
-            "qua day", "ben nay", "ben kia", "het roi", "xong roi", "ve nha", "len shop", "vao shop",
+            "cai gi", "cai nao", "lam gi", "lam dc", "lam ko", "lam on", "co gi",
+            "di dau", "di mine", "di farm", "di nether", "di dao", "di choi", "di lam", "di tim", "di san", "di ngu",
+            "dao da", "dao sat", "dao vang", "dao kim cuong", "dao khoang",
+            "tan cong", "may h", "may gio",
+            "hay qua", "dep qua", "dong qua", "lag qua", "manh qua", "ngon qua", "lau qua", "ghe qua", "met qua", "vui qua", "nhieu qua",
+            "qua day", "ben nay", "ben kia", "het roi", "xong roi", "chet roi", "ve roi", "co roi", "biet roi",
+            "roi ne", "roi nha", "roi a", "roi do",
+            "ve nha", "len shop", "vao shop",
             "cach lam", "cach mua", "huong dan", "bao nhieu", "moi nguoi", "anh em", "cac ban", "ca nha",
-            "kho chiu", "to tieng", "tham gia", "choi chung", "mine chung", "farm chung"
+            "kho chiu", "to tieng", "tham gia", "choi chung", "mine chung", "farm chung",
+            "bro o dau", "bro di dau", "bro co", "bro choi", "bro giup", "bro mua", "bro ban", "bro lam", "bro sao", "bro ko", "bro dc"
     );
 
     // Contextual unaccented Vietnamese words that may appear in other languages (e.g., "ban", "dc", "dang"):
     // trigger Vietnamese only when >= 2 distinct words match OR alongside a trailing Vietnamese particle ("k", "z", "v").
     private static final Set<String> VIETNAMESE_CONTEXTUAL_WORDS = Set.of(
             "co", "ai", "ban", "len", "dc", "di", "oi", "gi", "vao", "nay",
-            "dang", "ong", "anh", "cai", "het", "xong", "roi", "qua",
+            "dang", "ong", "anh", "cai", "het", "xong", "qua", "dao",
             "nho", "nhanh", "cham", "chan", "deu"
     );
 
