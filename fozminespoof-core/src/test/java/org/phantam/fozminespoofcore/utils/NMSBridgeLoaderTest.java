@@ -22,12 +22,21 @@ class NMSBridgeLoaderTest {
             "1.20.6, 1_20_6",
             "1.21, 1_21_1",
             "1.21.1, 1_21_1",
+            "1.21.2, 1_21_3",
+            "1.21.3, 1_21_3",
             "1.21.4, 1_21_4",
+            "1.21.5, 1_21_5",
+            "1.21.6, 1_21_8",
+            "1.21.7, 1_21_8",
+            "1.21.8, 1_21_8",
+            "1.21.9, 1_21_10",
+            "1.21.10, 1_21_10",
             "1.21.11, 1_21_11",
             "26.1, 26_1_1",
             "26.1.1, 26_1_1",
             "26.1.2, 26_1_1",
-            "26.2, 26_2"
+            "26.2, 26_2",
+            "26.3, 26_3"
     })
     @DisplayName("Should resolve exact Minecraft version strings to correct bridge keys")
     void testExactVersionResolution(String inputVersion, String expectedKey) {
@@ -39,7 +48,10 @@ class NMSBridgeLoaderTest {
             "1.21.1-R0.1-SNAPSHOT, 1_21_1",
             "1.20.4-git-Paper-497, 1_20_4",
             "1.19.4-482, 1_19_4",
+            "1.21.8-R0.1-SNAPSHOT, 1_21_8",
+            "1.21.10-git-Paper-100, 1_21_10",
             "26.1.1+build.42, 26_1_1",
+            "26.3+build.1, 26_3",
             "'1.21.4 (MC: 1.21.4)', 1_21_4"
     })
     @DisplayName("Should parse complex version strings with suffixes and build metadata")
@@ -51,9 +63,9 @@ class NMSBridgeLoaderTest {
     @ValueSource(strings = {
             "1.18.2",
             "1.16.5",
-            "1.21.10",
-            "1.21.2",
-            "26.3",
+            "1.19.3",
+            "1.21.12",
+            "26.4",
             "unknown",
             "foo.bar"
     })

@@ -27,6 +27,7 @@ import org.spigotmc.event.player.PlayerSpawnLocationEvent;
 import org.phantam.fozminespoofapi.FozminespoofApi;
 import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofv1_21_1.factory.FakePlayerFactory;
+import org.phantam.fozminespoofv1_21_1.factory.FakeServerPlayer;
 import org.phantam.fozminespoofv1_21_1.network.FakeNetworkManager;
 import org.phantam.fozminespoofv1_21_1.network.FakePlayerPacketSender;
 
@@ -271,6 +272,7 @@ public class NMSBridge_v1_21_1 implements FozminespoofApi {
             return null;
         }
 
+        boolean wasMortal = isBotMortalMode(uuid);
         MinecraftServer server = ((CraftServer) Bukkit.getServer()).getServer();
         ServerLevel level = oldPlayer.serverLevel();
         Location currentLoc = oldPlayer.getBukkitEntity().getLocation();
@@ -310,6 +312,9 @@ public class NMSBridge_v1_21_1 implements FozminespoofApi {
             }
 
             setConnectionLatency(newPlayer, preservedLatency);
+            if (wasMortal) {
+                setBotMortalMode(uuid, true);
+            }
             packetSender.sendSpawnPackets(newPlayer, name, hideTab);
 
             Bukkit.getLogger().log(Level.INFO, "[NMSBridge] Updated skin for player '" + name + "'");
@@ -429,6 +434,34 @@ public class NMSBridge_v1_21_1 implements FozminespoofApi {
         boolean isFake = uuid != null && activeFakePlayers.containsKey(uuid);
         DebugLogger.logFine(Bukkit.getLogger(), "NMSBridge_v1_21_1: isFakePlayer(%s) = %b", uuid, isFake);
         return isFake;
+    }
+
+    @Override
+    public void setBotMortalMode(UUID uuid, boolean mortal) {
+        if (uuid == null) return;
+        ServerPlayer fakePlayer = activeFakePlayers.get(uuid);
+        if (fakePlayer == null) return;
+
+        if (fakePlayer instanceof FakeServerPlayer fsp) {
+            fsp.setMortalMode(mortal);
+        } else {
+            fakePlayer.setInvulnerable(!mortal);
+        }
+
+        Player bukkitPlayer = fakePlayer.getBukkitEntity();
+        if (bukkitPlayer != null) {
+            bukkitPlayer.setInvulnerable(!mortal);
+            if (mortal && bukkitPlayer.getGameMode() != org.bukkit.GameMode.SURVIVAL) {
+                bukkitPlayer.setGameMode(org.bukkit.GameMode.SURVIVAL);
+            }
+        }
+    }
+
+    @Override
+    public boolean isBotMortalMode(UUID uuid) {
+        if (uuid == null) return false;
+        ServerPlayer fakePlayer = activeFakePlayers.get(uuid);
+        return fakePlayer instanceof FakeServerPlayer fsp && fsp.isMortalMode();
     }
 
     private void cleanupFakePlayer(MinecraftServer server, ServerPlayer fakePlayer) {

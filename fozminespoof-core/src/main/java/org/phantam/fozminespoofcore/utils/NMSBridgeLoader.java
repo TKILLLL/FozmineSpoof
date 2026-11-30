@@ -32,12 +32,21 @@ public final class NMSBridgeLoader {
         map.put("1.20.6", "1_20_6");
         map.put("1.21", "1_21_1");
         map.put("1.21.1", "1_21_1");
+        map.put("1.21.2", "1_21_3");
+        map.put("1.21.3", "1_21_3");
         map.put("1.21.4", "1_21_4");
+        map.put("1.21.5", "1_21_5");
+        map.put("1.21.6", "1_21_8");
+        map.put("1.21.7", "1_21_8");
+        map.put("1.21.8", "1_21_8");
+        map.put("1.21.9", "1_21_10");
+        map.put("1.21.10", "1_21_10");
         map.put("1.21.11", "1_21_11");
         map.put("26.1", "26_1_1");
         map.put("26.1.1", "26_1_1");
         map.put("26.1.2", "26_1_1");
         map.put("26.2", "26_2");
+        map.put("26.3", "26_3");
         VERSION_MAP = Collections.unmodifiableMap(map);
     }
 

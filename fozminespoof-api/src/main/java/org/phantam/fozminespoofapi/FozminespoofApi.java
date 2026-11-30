@@ -147,4 +147,24 @@ public interface FozminespoofApi {
      * @param latency the new ping value in milliseconds
      */
     void updatePlayerLatency(UUID uuid, int latency);
+
+    /**
+     * Toggles mortal (survival) mode for an active fake player.
+     * When disabled (default), the bot remains in passive god-mode.
+     *
+     * @param uuid   the UUID of the fake player
+     * @param mortal true to enable mortal survival mode, false to restore god-mode
+     */
+    default void setBotMortalMode(UUID uuid, boolean mortal) {
+    }
+
+    /**
+     * Checks whether an active fake player is currently in mortal (survival) mode.
+     *
+     * @param uuid the UUID of the fake player
+     * @return true if mortal mode is enabled, false otherwise
+     */
+    default boolean isBotMortalMode(UUID uuid) {
+        return false;
+    }
 }

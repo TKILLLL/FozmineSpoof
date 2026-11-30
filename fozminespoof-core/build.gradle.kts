@@ -29,12 +29,17 @@ dependencies {
     runtimeOnly(project(path = ":fozminespoof-v1_20_4", configuration = "reobf"))
     runtimeOnly(project(path = ":fozminespoof-v1_20_6", configuration = "reobf"))
     runtimeOnly(project(path = ":fozminespoof-v1_21_1", configuration = "reobf"))
+    runtimeOnly(project(path = ":fozminespoof-v1_21_3", configuration = "reobf"))
     runtimeOnly(project(path = ":fozminespoof-v1_21_4", configuration = "reobf"))
+    runtimeOnly(project(path = ":fozminespoof-v1_21_5", configuration = "reobf"))
+    runtimeOnly(project(path = ":fozminespoof-v1_21_8", configuration = "reobf"))
+    runtimeOnly(project(path = ":fozminespoof-v1_21_10", configuration = "reobf"))
     runtimeOnly(project(path = ":fozminespoof-v1_21_11", configuration = "reobf"))
 
     // Modern 26.x Mojang-mapped modules (unobfuscated jar via explicit consumable configuration)
     runtimeOnly(project(path = ":fozminespoof-v26_1_1", configuration = "mojangJar"))
     runtimeOnly(project(path = ":fozminespoof-v26_2", configuration = "mojangJar"))
+    runtimeOnly(project(path = ":fozminespoof-v26_3", configuration = "mojangJar"))
 
     testImplementation("io.papermc.paper:paper-api:1.19.4-R0.1-SNAPSHOT")
     testImplementation("com.google.code.gson:gson:2.11.0")
