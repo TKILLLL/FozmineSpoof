@@ -67,8 +67,18 @@ public class BotSurvivalLifecycleHandler implements Listener {
                                        Predicate<UUID> isBot,
                                        Plugin plugin,
                                        Logger logger) {
+        this(config, worldDistributor, mortalModeController, isBot, plugin, null, logger);
+    }
+
+    public BotSurvivalLifecycleHandler(AiBehaviorConfig config,
+                                       BotWorldDistributor worldDistributor,
+                                       MortalModeController mortalModeController,
+                                       Predicate<UUID> isBot,
+                                       Plugin plugin,
+                                       Consumer<UUID> clearMovementCallback,
+                                       Logger logger) {
         this(config, worldDistributor, mortalModeController, isBot,
-                defaultScheduler(plugin), null, logger);
+                defaultScheduler(plugin), clearMovementCallback, logger);
     }
 
     public BotSurvivalLifecycleHandler(AiBehaviorConfig config,

@@ -47,10 +47,14 @@ public class BotJoinQuitListener implements Listener {
             recordContextEvent(name + " joined");
 
             ChatConfig chatConfig = plugin.getConfigManager().getChatConfig();
-            if (chatConfig != null && chatConfig.isEnabled() && "ai".equalsIgnoreCase(chatConfig.getMode())) {
-                if (plugin.getAiPersonalityManager() != null) {
-                    plugin.getAiPersonalityManager().assignProfile(name);
-                }
+            boolean chatAiActive = chatConfig != null && chatConfig.isEnabled() && "ai".equalsIgnoreCase(chatConfig.getMode());
+            boolean behaviorAiActive = plugin.getAiBehaviorManager() != null
+                    && plugin.getAiBehaviorManager().isRuntimeEnabled();
+            if ((chatAiActive || behaviorAiActive) && plugin.getAiPersonalityManager() != null) {
+                plugin.getAiPersonalityManager().assignProfile(player.getUniqueId(), name);
+            }
+            if (behaviorAiActive) {
+                plugin.getAiBehaviorManager().onBotSpawn(player);
             }
 
             if (plugin.getJoinChatProcessor() != null && isChatNormalMode(chatConfig)) {
@@ -94,6 +98,7 @@ public class BotJoinQuitListener implements Listener {
             recordContextEvent(player.getName() + " left");
 
             if (plugin.getAiPersonalityManager() != null) {
+                plugin.getAiPersonalityManager().removeProfile(player.getUniqueId());
                 plugin.getAiPersonalityManager().removeProfile(player.getName());
             }
 

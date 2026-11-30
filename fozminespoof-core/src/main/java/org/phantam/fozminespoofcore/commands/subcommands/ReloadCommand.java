@@ -4,6 +4,7 @@ import org.bukkit.command.CommandSender;
 import org.bukkit.command.ConsoleCommandSender;
 import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofcore.FozmineSpoofCore;
+import org.phantam.fozminespoofcore.ai.debug.AiDebugTracer;
 import org.phantam.fozminespoofcore.config.AiConfig;
 import org.phantam.fozminespoofcore.config.ChatConfig;
 import org.phantam.fozminespoofcore.config.ConfigManager;
@@ -58,8 +59,9 @@ public class ReloadCommand implements SubCommand {
         sender.sendMessage(prefix + "§eReloading system configuration...");
 
         try {
-            // 1. Reload config.yml & messages.yml
+            // 1. Reload config.yml & messages.yml and sync DebugLogger immediately
             config.reloadAllConfigs();
+            DebugLogger.setDebugEnabled(config.isDebug());
             prefix = config.getMessages().getOnlyMessage("system.prefix");
             DebugLogger.log(plugin.getLogger(), "ReloadCommand: config reloaded");
 
@@ -80,6 +82,11 @@ public class ReloadCommand implements SubCommand {
             if (plugin.getInteractiveMessageConfig() != null) {
                 plugin.getInteractiveMessageConfig().reload();
                 DebugLogger.log(plugin.getLogger(), "ReloadCommand: interactive messages reloaded");
+            }
+
+            if (plugin.getAiBehaviorConfig() != null) {
+                plugin.getAiBehaviorConfig().reload();
+                DebugLogger.log(plugin.getLogger(), "ReloadCommand: AI behavior config reloaded");
             }
 
             if (plugin.getAiConfig() != null) {
@@ -145,6 +152,14 @@ public class ReloadCommand implements SubCommand {
 
             sender.sendMessage(normalizePrefixedMessage(config.getMessages().getMessage("system.reload-success"), prefix));
             reportChatStatusAndDiagnostics(sender, prefix, config.getChatConfig(), plugin.getAiConfig());
+            AiDebugTracer.trace(AiDebugTracer.Category.CONFIG, plugin.getLogger(),
+                    "Reload summary: debug=%s, chatMode=%s, provider=%s, model=%s, keyConfigured=%s, aiBehaviorEnabled=%s",
+                    config.isDebug(),
+                    config.getChatConfig() != null ? config.getChatConfig().getMode() : "normal",
+                    plugin.getAiConfig() != null ? plugin.getAiConfig().getModelProvider() : "N/A",
+                    plugin.getAiConfig() != null ? plugin.getAiConfig().getActiveModelName() : "N/A",
+                    plugin.getAiConfig() != null && plugin.getAiConfig().hasConfiguredApiKey(),
+                    plugin.getAiBehaviorManager() != null && plugin.getAiBehaviorManager().isRuntimeEnabled());
             DebugLogger.log(plugin.getLogger(), "ReloadCommand: reload completed successfully");
 
         } catch (Exception e) {

@@ -3,12 +3,15 @@ package org.phantam.fozminespoofcore.ai.command;
 import org.bukkit.Location;
 import org.bukkit.World;
 import org.bukkit.command.CommandSender;
+import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.phantam.fozminespoofapi.model.FakePlayerData;
+import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofcore.FozmineSpoofCore;
 import org.phantam.fozminespoofcore.ai.AiBehaviorManager;
 import org.phantam.fozminespoofcore.ai.client.MultiBotAiDispatcher;
@@ -16,15 +19,23 @@ import org.phantam.fozminespoofcore.ai.client.ProfileLearnerService;
 import org.phantam.fozminespoofcore.ai.collector.LocalBehaviorBank;
 import org.phantam.fozminespoofcore.ai.config.AiBehaviorConfig;
 import org.phantam.fozminespoofcore.ai.executor.BotActionExecutor;
+import org.phantam.fozminespoofcore.ai.executor.equipment.BotEquipmentManager;
 import org.phantam.fozminespoofcore.ai.model.BatchDecisionResponse;
 import org.phantam.fozminespoofcore.ai.model.ContextVector;
 import org.phantam.fozminespoofcore.ai.model.ReflexState;
 import org.phantam.fozminespoofcore.ai.model.ServerBehaviorProfile;
 import org.phantam.fozminespoofcore.ai.model.StrategicState;
+import org.phantam.fozminespoofcore.ai.world.BotWorldDistributor;
+import org.phantam.fozminespoofcore.ai.world.StaggeredWorldPlacementQueue;
+import org.phantam.fozminespoofcore.chat.ai.AiPersonalityManager;
+import org.phantam.fozminespoofcore.chat.ai.AiTrafficController;
+import org.phantam.fozminespoofcore.chat.ai.BehaviorTraitProfile;
+import org.phantam.fozminespoofcore.config.ChatConfig;
 import org.phantam.fozminespoofcore.config.ConfigManager;
 import org.phantam.fozminespoofcore.config.MessageManager;
 import org.phantam.fozminespoofcore.manager.FakePlayerManager;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -49,19 +60,38 @@ class AiDebugCommandTest {
     private MultiBotAiDispatcher dispatcher;
     private BotActionExecutor executor;
     private FakePlayerManager fakePlayerManager;
+    private BotWorldDistributor worldDistributor;
+    private StaggeredWorldPlacementQueue placementQueue;
+    private BotEquipmentManager equipmentManager;
+    private AiTrafficController trafficController;
+    private AiPersonalityManager personalityManager;
     private AiDebugCommand command;
 
     @BeforeEach
-    void setUp() {
+    void setUp() throws Exception {
+        DebugLogger.setDebugEnabled(false);
         Logger logger = Logger.getLogger("AiDebugCommandTest-" + UUID.randomUUID());
         logger.setUseParentHandlers(false);
+
+        Files.writeString(tempDir.resolve("ai-config.yml"), """
+                enabled: false
+                api:
+                  provider: "GEMINI"
+                  api-key: "AIzaSecretNeverExposeInCommand"
+                  model: "gemini-2.5-flash-lite"
+                """);
 
         plugin = mock(FozmineSpoofCore.class);
         ConfigManager configManager = mock(ConfigManager.class);
         MessageManager messageManager = mock(MessageManager.class);
+        YamlConfiguration chatYaml = new YamlConfiguration();
+        chatYaml.set("chat-system.translation-target", "auto");
+        chatYaml.set("chat-system.fallback-language", "en");
+        ChatConfig chatConfig = new ChatConfig(chatYaml);
         when(messageManager.getOnlyMessage("system.prefix")).thenReturn("[Prefix] ");
         when(messageManager.getMessage("system.only-player")).thenReturn("[Prefix] Players only!");
         when(configManager.getMessages()).thenReturn(messageManager);
+        when(configManager.getChatConfig()).thenReturn(chatConfig);
         when(plugin.getConfigManager()).thenReturn(configManager);
 
         config = new AiBehaviorConfig(tempDir.toFile(), logger, null);
@@ -70,6 +100,15 @@ class AiDebugCommandTest {
         dispatcher = mock(MultiBotAiDispatcher.class);
         executor = mock(BotActionExecutor.class);
         fakePlayerManager = mock(FakePlayerManager.class);
+        worldDistributor = mock(BotWorldDistributor.class);
+        placementQueue = mock(StaggeredWorldPlacementQueue.class);
+        equipmentManager = mock(BotEquipmentManager.class);
+        trafficController = mock(AiTrafficController.class);
+        personalityManager = mock(AiPersonalityManager.class);
+
+        when(worldDistributor.getEligibleWorldNames()).thenReturn(List.of("world", "world_nether"));
+        when(placementQueue.getPendingCount()).thenReturn(1);
+        when(placementQueue.getPlacedCount()).thenReturn(4L);
 
         manager = mock(AiBehaviorManager.class);
         when(manager.getConfig()).thenReturn(config);
@@ -77,13 +116,23 @@ class AiDebugCommandTest {
         when(manager.getLearner()).thenReturn(learner);
         when(manager.getDispatcher()).thenReturn(dispatcher);
         when(manager.getExecutor()).thenReturn(executor);
+        when(manager.getWorldDistributor()).thenReturn(worldDistributor);
+        when(manager.getPlacementQueue()).thenReturn(placementQueue);
+        when(manager.getEquipmentManager()).thenReturn(equipmentManager);
         when(manager.getOnlineActiveBots()).thenReturn(List.of());
         when(learner.getCurrentProfile()).thenReturn(ServerBehaviorProfile.coldStartDefault());
 
         when(plugin.getAiBehaviorManager()).thenReturn(manager);
         when(plugin.getFakePlayerManager()).thenReturn(fakePlayerManager);
+        when(plugin.getAiTrafficController()).thenReturn(trafficController);
+        when(plugin.getAiPersonalityManager()).thenReturn(personalityManager);
 
         command = new AiDebugCommand(plugin);
+    }
+
+    @AfterEach
+    void tearDown() {
+        DebugLogger.setDebugEnabled(false);
     }
 
     @Test
@@ -104,10 +153,18 @@ class AiDebugCommandTest {
             return null;
         }).when(sender).sendMessage(anyString());
 
+        DebugLogger.setDebugEnabled(true);
         when(manager.isRuntimeEnabled()).thenReturn(false);
         command.execute(sender, new String[]{"ai", "status"});
         assertTrue(messages.stream().anyMatch(m -> m.contains("AI Behavior Status")));
+        assertTrue(messages.stream().anyMatch(m -> m.contains("ai-config.yml") && m.contains("debug=ON")));
+        assertTrue(messages.stream().anyMatch(m -> m.contains("target=auto") && m.contains("fallback=en")));
+        assertTrue(messages.stream().anyMatch(m -> m.contains("eligibleWorlds=[world, world_nether]")));
+        assertTrue(messages.stream().anyMatch(m -> m.contains("pending=1") && m.contains("placed=4")));
+        assertTrue(messages.stream().anyMatch(m -> m.contains("Shared Traffic Limiter")));
         assertTrue(messages.stream().anyMatch(m -> m.contains("SURVIVAL")));
+        assertTrue(messages.stream().noneMatch(m -> m.contains("AIzaSecretNeverExposeInCommand")),
+                "Status output must NEVER expose raw API keys");
 
         messages.clear();
         command.execute(sender, new String[]{"ai", "profile"});
@@ -116,8 +173,10 @@ class AiDebugCommandTest {
         command.execute(sender, new String[]{"ai", "toggle", "on"});
         verify(manager).setRuntimeEnabled(true);
 
+        messages.clear();
         command.execute(sender, new String[]{"ai", "reload"});
         verify(manager).reload();
+        assertTrue(messages.stream().anyMatch(m -> m.contains("Reloaded ai-config.yml")));
 
         when(learner.triggerLearnNowAsync()).thenReturn(CompletableFuture.completedFuture(ServerBehaviorProfile.coldStartDefault()));
         command.execute(sender, new String[]{"ai", "learn"});
@@ -136,16 +195,28 @@ class AiDebugCommandTest {
     @DisplayName("state and summon resolve online bots, enforce player-only summon, and inspect/teleport")
     void testStateAndSummonAndTabComplete() {
         UUID botId = UUID.randomUUID();
+        World survival = mock(World.class);
+        when(survival.getName()).thenReturn("survival");
         Player bot = mock(Player.class);
         when(bot.getUniqueId()).thenReturn(botId);
         when(bot.getName()).thenReturn("AlexBot");
         when(bot.isOnline()).thenReturn(true);
+        when(bot.getWorld()).thenReturn(survival);
+        when(bot.getLocation()).thenReturn(new Location(survival, 12.5, 64.0, -8.5));
+        when(bot.getHealth()).thenReturn(16.0);
+        when(bot.getFoodLevel()).thenReturn(18);
 
         when(fakePlayerManager.getOnlineBotEntity("AlexBot")).thenReturn(bot);
         when(executor.getCurrentStrategicState(botId)).thenReturn(StrategicState.WANDER);
         when(executor.getCurrentReflexState(botId)).thenReturn(ReflexState.STEP_JUMP);
         when(executor.isActionCompleted(botId)).thenReturn(false);
+        when(manager.isMortalMode(botId)).thenReturn(true);
         when(manager.buildBotContext(bot)).thenReturn(new ContextVector(0.8, 0.9, 0.5, 0.5, 0.0, 0.33));
+        when(equipmentManager.summarizeEquipped(bot)).thenReturn("weapon=IRON_SWORD, armor=2/4, offhand=SHIELD");
+        when(personalityManager.getProfile(botId, "AlexBot"))
+                .thenReturn(new AiPersonalityManager.BotProfile("diamond miner", "lowercase casual", "mining"));
+        when(personalityManager.getBehaviorTraitProfile(botId, "AlexBot"))
+                .thenReturn(BehaviorTraitProfile.fromArchetype("diamond miner", "lowercase casual"));
 
         CommandSender console = mock(CommandSender.class);
         List<String> consoleMsgs = new ArrayList<>();
@@ -155,8 +226,12 @@ class AiDebugCommandTest {
         }).when(console).sendMessage(anyString());
 
         command.execute(console, new String[]{"ai", "state", "AlexBot"});
+        assertTrue(consoleMsgs.stream().anyMatch(m -> m.contains("survival") && m.contains("MORTAL")));
+        assertTrue(consoleMsgs.stream().anyMatch(m -> m.contains("16.0/20.0 HP") && m.contains("18/20 food")));
         assertTrue(consoleMsgs.stream().anyMatch(m -> m.contains("WANDER")));
         assertTrue(consoleMsgs.stream().anyMatch(m -> m.contains("STEP_JUMP")));
+        assertTrue(consoleMsgs.stream().anyMatch(m -> m.contains("diamond miner") && m.contains("lowercase casual")));
+        assertTrue(consoleMsgs.stream().anyMatch(m -> m.contains("weapon=IRON_SWORD, armor=2/4, offhand=SHIELD")));
 
         consoleMsgs.clear();
         command.execute(console, new String[]{"ai", "summon", "AlexBot"});

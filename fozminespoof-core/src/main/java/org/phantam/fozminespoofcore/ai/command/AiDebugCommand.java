@@ -1,16 +1,27 @@
 package org.phantam.fozminespoofcore.ai.command;
 
+import org.bukkit.Location;
+import org.bukkit.World;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 import org.phantam.fozminespoofapi.model.FakePlayerData;
 import org.phantam.fozminespoofcore.FozmineSpoofCore;
 import org.phantam.fozminespoofcore.ai.AiBehaviorManager;
 import org.phantam.fozminespoofcore.ai.config.AiBehaviorConfig;
+import org.phantam.fozminespoofcore.ai.debug.AiDebugTracer;
+import org.phantam.fozminespoofcore.ai.executor.equipment.BotEquipmentManager;
 import org.phantam.fozminespoofcore.ai.model.ContextVector;
 import org.phantam.fozminespoofcore.ai.model.ReflexState;
 import org.phantam.fozminespoofcore.ai.model.ServerBehaviorProfile;
 import org.phantam.fozminespoofcore.ai.model.StrategicState;
+import org.phantam.fozminespoofcore.ai.perception.BotPerceptionService;
+import org.phantam.fozminespoofcore.ai.world.BotWorldDistributor;
+import org.phantam.fozminespoofcore.ai.world.StaggeredWorldPlacementQueue;
+import org.phantam.fozminespoofcore.chat.ai.AiPersonalityManager;
+import org.phantam.fozminespoofcore.chat.ai.AiTrafficController;
+import org.phantam.fozminespoofcore.chat.ai.BehaviorTraitProfile;
 import org.phantam.fozminespoofcore.commands.subcommands.SubCommand;
+import org.phantam.fozminespoofcore.config.ChatConfig;
 import org.phantam.fozminespoofcore.config.ConfigManager;
 import org.phantam.fozminespoofcore.config.MessageManager;
 import org.phantam.fozminespoofcore.manager.FakePlayerManager;
@@ -20,6 +31,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.stream.Collectors;
 
 /**
@@ -92,17 +104,48 @@ public class AiDebugCommand implements SubCommand {
         String style = profile != null ? profile.getDetectedGamemodeStyle() : "SURVIVAL";
         boolean active = manager.isRuntimeEnabled();
 
+        ConfigManager cm = plugin.getConfigManager();
+        ChatConfig chatConfig = (cm != null) ? cm.getChatConfig() : null;
+        String translationTarget = (chatConfig != null) ? chatConfig.getTranslationTarget() : "auto";
+        String fallbackLang = (chatConfig != null) ? chatConfig.getFallbackLanguage() : "en";
+
+        BotWorldDistributor distributor = manager.getWorldDistributor();
+        StaggeredWorldPlacementQueue placementQueue = manager.getPlacementQueue();
+        List<String> eligibleWorlds = (distributor != null) ? distributor.getEligibleWorldNames() : cfg.getActiveWorlds();
+        int pendingPlacement = (placementQueue != null) ? placementQueue.getPendingCount() : 0;
+        long placedCount = (placementQueue != null) ? placementQueue.getPlacedCount() : 0L;
+        long pausedTps = (placementQueue != null) ? placementQueue.getPausedByTpsCount() : 0L;
+        long deferredCount = (placementQueue != null) ? placementQueue.getDeferredCount() : 0L;
+
+        AiTrafficController traffic = plugin.getAiTrafficController();
+        String trafficSummary = (traffic != null)
+                ? String.format(Locale.ROOT, "inFlight=%d, queued=%d, inBackoff=%s, backoffMs=%d",
+                        traffic.getInFlightCount(), traffic.getPendingQueueSize(),
+                        traffic.isInGlobalBackoff(), traffic.getBackoffRemainingMs())
+                : "unavailable";
+
+        String modelName = cfg.getEffectiveModel();
+        String modelSuffix = (modelName != null && !modelName.isBlank()) ? ", model=" + modelName : "";
+
         sender.sendMessage(prefix + "§6AI Behavior Status:");
         sender.sendMessage(" §7• Runtime Enabled: " + (active ? "§aON" : "§cOFF")
-                + " §8(config=" + cfg.isEnabled() + ", started=" + manager.isStarted() + ")");
+                + " §8(source=" + cfg.getActiveSourceName() + ", config=" + cfg.isEnabled()
+                + ", started=" + manager.isStarted() + ", debug=" + (AiDebugTracer.isEnabled() ? "ON" : "OFF") + ")");
+        sender.sendMessage(" §7• API Provider: §b" + cfg.getEffectiveProvider()
+                + " §8(" + "keyConfigured=" + cfg.hasConfiguredApiKey() + modelSuffix + ")");
+        sender.sendMessage(" §7• Language: §btarget=" + translationTarget
+                + " §8(fallback=" + fallbackLang + ")");
+        sender.sendMessage(" §7• Survival & Worlds: §b" + (cfg.isGodMode() ? "GOD" : "MORTAL")
+                + " §8(eligibleWorlds=" + eligibleWorlds + ")");
+        sender.sendMessage(" §7• Placement Queue: §bpending=" + pendingPlacement
+                + ", placed=" + placedCount + " §8(pausedByTps=" + pausedTps + ", deferred=" + deferredCount + ")");
         sender.sendMessage(" §7• Active Online Bots: §b" + manager.getOnlineActiveBots().size());
         sender.sendMessage(" §7• Behavior Bank: §b" + manager.getBank().size() + " clips"
                 + " §8(newSinceLearn=" + manager.getBank().getNewSamplesSinceLastLearn() + ")");
         sender.sendMessage(" §7• Dirty Queue Size: §b" + manager.getDispatcher().getPendingDirtyCount());
         sender.sendMessage(" §7• Gamemode Style: §b" + style
                 + " §8(profileSamples=" + (profile != null ? profile.getSampleCount() : 0) + ")");
-        sender.sendMessage(" §7• API Provider: §b" + cfg.getEffectiveProvider()
-                + " §8(keyConfigured=" + cfg.hasConfiguredApiKey() + ")");
+        sender.sendMessage(" §7• Shared Traffic Limiter: §b" + trafficSummary);
 
         List<String> diagnostics = cfg.collectDiagnostics();
         if (diagnostics.isEmpty()) {
@@ -172,14 +215,51 @@ public class AiDebugCommand implements SubCommand {
             sender.sendMessage(prefix + "§cBot '§e" + args[2] + "§c' is not currently online.");
             return;
         }
-        StrategicState strategic = manager.getExecutor().getCurrentStrategicState(bot.getUniqueId());
-        ReflexState reflex = manager.getExecutor().getCurrentReflexState(bot.getUniqueId());
-        boolean completed = manager.getExecutor().isActionCompleted(bot.getUniqueId());
+        UUID botId = bot.getUniqueId();
+        StrategicState strategic = manager.getExecutor().getCurrentStrategicState(botId);
+        ReflexState reflex = manager.getExecutor().getCurrentReflexState(botId);
+        boolean completed = manager.getExecutor().isActionCompleted(botId);
         ContextVector ctx = manager.buildBotContext(bot);
 
+        Location loc = safeLocation(bot);
+        World world = loc != null ? loc.getWorld() : safeWorld(bot);
+        String worldName = (world != null && world.getName() != null) ? world.getName() : "unknown";
+        String coords = (loc != null)
+                ? String.format(Locale.ROOT, "%.1f, %.1f, %.1f", loc.getX(), loc.getY(), loc.getZ())
+                : "unknown";
+
+        boolean mortal = manager.isMortalMode(botId);
+        double health = safeHealth(bot);
+        double maxHealth = BotPerceptionService.resolveMaxHealth(bot);
+        int food = safeFood(bot);
+
+        BotEquipmentManager equipManager = manager.getEquipmentManager();
+        String equipmentSummary = (equipManager != null)
+                ? equipManager.summarizeEquipped(bot)
+                : BotPerceptionService.summarizeEquipment(bot);
+
+        String personaLine = "unassigned";
+        AiPersonalityManager pm = plugin.getAiPersonalityManager();
+        if (pm != null) {
+            AiPersonalityManager.BotProfile persona = pm.getProfile(botId, bot.getName());
+            BehaviorTraitProfile traits = pm.getBehaviorTraitProfile(botId, bot.getName());
+            personaLine = String.format(Locale.ROOT,
+                    "%s §8(style=%s, combat=%.2f, gather=%.2f, wander=%.2f, socialize=%.2f, flee=%.2f, chatFreq=%.2f)",
+                    persona.personality(), persona.speakingStyle(),
+                    traits.combatWeight(), traits.gatherWeight(), traits.wanderWeight(),
+                    traits.socializeWeight(), traits.fleeWeight(), traits.chatFrequencyMultiplier());
+        }
+
         sender.sendMessage(prefix + "§6Bot AI State for §b" + bot.getName() + "§6:");
+        sender.sendMessage(" §7• World & Coords: §b" + worldName + " §8(" + coords + ")"
+                + " §7| Mode: §b" + (mortal ? "MORTAL" : "GOD"));
+        sender.sendMessage(String.format(Locale.ROOT,
+                " §7• Health & Food: §b%.1f/%.1f HP §8| §b%d/20 food",
+                health, maxHealth, food));
         sender.sendMessage(" §7• StrategicState: §b" + strategic + " §8(completed=" + completed + ")");
         sender.sendMessage(" §7• ReflexState: §b" + reflex);
+        sender.sendMessage(" §7• Persona & Traits: §b" + personaLine);
+        sender.sendMessage(" §7• Equipment: §b" + equipmentSummary);
         sender.sendMessage(String.format(Locale.ROOT,
                 " §7• ContextVector: §fhealth=%.2f, food=%.2f, entityDist=%.2f, entityType=%.2f, frontBlocked=%.0f, held=%.2f",
                 ctx.getHealthRatio(), ctx.getFoodRatio(), ctx.getNearestEntityDist(),
@@ -227,7 +307,7 @@ public class AiDebugCommand implements SubCommand {
     private void handleReload(CommandSender sender, String prefix, AiBehaviorManager manager) {
         manager.reload();
         AiBehaviorConfig cfg = manager.getConfig();
-        sender.sendMessage(prefix + "§aReloaded ai-behavior.yml §8(enabled=" + manager.isRuntimeEnabled()
+        sender.sendMessage(prefix + "§aReloaded " + cfg.getActiveSourceName() + " §8(enabled=" + manager.isRuntimeEnabled()
                 + ", provider=" + cfg.getEffectiveProvider() + ")");
         for (String warning : cfg.collectDiagnostics()) {
             sender.sendMessage(prefix + "§e⚠ " + warning);
@@ -276,6 +356,38 @@ public class AiDebugCommand implements SubCommand {
             }
         }
         return prefix + "§cThis command can only be executed by in-game players!";
+    }
+
+    private static Location safeLocation(Player bot) {
+        try {
+            return bot.getLocation();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static World safeWorld(Player bot) {
+        try {
+            return bot.getWorld();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static double safeHealth(Player bot) {
+        try {
+            return bot.getHealth();
+        } catch (Throwable ignored) {
+            return 20.0;
+        }
+    }
+
+    private static int safeFood(Player bot) {
+        try {
+            return bot.getFoodLevel();
+        } catch (Throwable ignored) {
+            return 20;
+        }
     }
 
     @Override

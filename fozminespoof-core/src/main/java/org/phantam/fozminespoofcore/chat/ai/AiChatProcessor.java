@@ -507,6 +507,49 @@ public class AiChatProcessor {
         return latest != null ? latest.botName() : null;
     }
 
+    public boolean dispatchBehaviorChat(Player bot, String rawMessage) {
+        if (bot == null || rawMessage == null || rawMessage.isBlank() || !isBotActive(bot)) {
+            return false;
+        }
+        String botName = bot.getName();
+        String safe = sanitizeForPublicBotChat(rawMessage);
+        if (safe == null || safe.isBlank()) {
+            return false;
+        }
+
+        if (languageService != null) {
+            ServerContextTracker tracker = getContextTracker();
+            String recentLang = (tracker != null && tracker.getSnapshot() != null)
+                    ? tracker.getSnapshot().inferredLanguage()
+                    : "";
+            String targetLang = languageService.resolveTargetLanguage(null, recentLang);
+            String enforced = languageService.ensureTargetLanguage(safe, targetLang);
+            if (enforced != null && !enforced.isBlank()) {
+                safe = sanitizeForPublicBotChat(enforced);
+            }
+            if (safe == null || safe.isBlank()) {
+                return false;
+            }
+        }
+
+        AiAntiRepetitionMemory.CheckResult rep = antiRepetitionMemory.checkAndRecord(botName, safe);
+        if (rep.repetitive()) {
+            AiDebugTracer.trace(AiDebugTracer.Category.BEHAVIOR, logger,
+                    "AiChatProcessor suppressed repetitive behavior chat for %s (reason=%s)",
+                    botName, rep.reason());
+            return false;
+        }
+
+        broadcastBotMessage(bot, safe);
+        ServerContextTracker tracker = getContextTracker();
+        if (tracker != null) {
+            tracker.recordChat(botName, true, safe);
+        }
+        AiDebugTracer.trace(AiDebugTracer.Category.CHAT_GENERAL, logger,
+                "Dispatched behavior chat for %s: %s", botName, AiDebugTracer.truncate(safe, 80));
+        return true;
+    }
+
     // =========================================================================
     // MODE A1: DIRECT PLAYER-TO-AI, PM & AI-HELP CHAT
     // =========================================================================

@@ -1,10 +1,15 @@
 package org.phantam.fozminespoofcore.ai;
 
+import org.bukkit.Location;
+import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.entity.Player;
+import org.bukkit.inventory.PlayerInventory;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofcore.FozmineSpoofCore;
 import org.phantam.fozminespoofcore.ai.client.AiApiClient;
 import org.phantam.fozminespoofcore.ai.client.MultiBotAiDispatcher;
@@ -16,6 +21,15 @@ import org.phantam.fozminespoofcore.ai.executor.BotActionExecutor;
 import org.phantam.fozminespoofcore.ai.executor.BotMotionHumanizer;
 import org.phantam.fozminespoofcore.ai.executor.BotReflexMonitor;
 import org.phantam.fozminespoofcore.ai.model.ContextVector;
+import org.phantam.fozminespoofcore.ai.model.StrategicState;
+import org.phantam.fozminespoofcore.ai.world.BotSurvivalLifecycleHandler;
+import org.phantam.fozminespoofcore.ai.world.BotWorldDistributor;
+import org.phantam.fozminespoofcore.ai.world.LoadedChunkSafeLocator;
+import org.phantam.fozminespoofcore.ai.world.StaggeredWorldPlacementQueue;
+import org.phantam.fozminespoofcore.chat.ai.AiChatProcessor;
+import org.phantam.fozminespoofcore.chat.ai.AiLanguageService;
+import org.phantam.fozminespoofcore.chat.ai.AiPersonalityManager;
+import org.phantam.fozminespoofcore.chat.ai.ServerContextTracker;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -24,12 +38,18 @@ import java.util.UUID;
 import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 class AiBehaviorManagerTest {
 
     @TempDir
     Path tempDir;
+
+    @AfterEach
+    void tearDown() {
+        DebugLogger.setDebugEnabled(false);
+    }
 
     private Logger silentLogger() {
         Logger logger = Logger.getLogger("AiBehaviorManagerTest-" + UUID.randomUUID());
@@ -47,7 +67,7 @@ class AiBehaviorManagerTest {
                                             BotActionExecutor executor,
                                             BotReflexMonitor reflexMonitor,
                                             AiApiClient apiClient) throws Exception {
-        Path cfgFile = tempDir.resolve("ai-behavior.yml");
+        Path cfgFile = tempDir.resolve("ai-config.yml");
         StringBuilder worldsYaml = new StringBuilder();
         if (activeWorlds == null || activeWorlds.isEmpty()) {
             worldsYaml.append("[]");
@@ -59,10 +79,10 @@ class AiBehaviorManagerTest {
         }
         Files.writeString(cfgFile, """
                 enabled: %s
+                worlds:
+                  active-worlds: %s
                 collector:
                   data-directory: "data"
-                executor:
-                  active-worlds: %s
                 """.formatted(enabledInConfig, worldsYaml.toString()));
 
         Logger logger = silentLogger();
@@ -125,6 +145,175 @@ class AiBehaviorManagerTest {
         verify(collector, times(1)).stop();
         verify(learner, times(1)).stop();
         verify(dispatcher, times(1)).stop();
+    }
+
+    @Test
+    @DisplayName("Wave 4 lifecycle toggles mortal mode, distributes bots on enable, and returns bots to botworld on disable")
+    void testWave4WorldDistributionMortalModeAndSpawnHooks() throws Exception {
+        Path cfgFile = tempDir.resolve("ai-config.yml");
+        Files.writeString(cfgFile, """
+                enabled: false
+                worlds:
+                  auto-distribute: true
+                  rebalance-on-reload: true
+                survival:
+                  god-mode: false
+                """);
+
+        Logger logger = silentLogger();
+        AiBehaviorConfig config = new AiBehaviorConfig(tempDir.toFile(), logger);
+        LocalBehaviorBank bank = new LocalBehaviorBank(config, logger);
+
+        UUID botId = UUID.randomUUID();
+        Player bot = mock(Player.class);
+        when(bot.getUniqueId()).thenReturn(botId);
+        when(bot.getName()).thenReturn("SurvivalBot");
+        when(bot.isOnline()).thenReturn(true);
+
+        PlayerBehaviorCollector collector = mock(PlayerBehaviorCollector.class);
+        ProfileLearnerService learner = mock(ProfileLearnerService.class);
+        MultiBotAiDispatcher dispatcher = mock(MultiBotAiDispatcher.class);
+        BotMotionHumanizer humanizer = mock(BotMotionHumanizer.class);
+        BotActionExecutor executor = mock(BotActionExecutor.class);
+        BotReflexMonitor reflexMonitor = mock(BotReflexMonitor.class);
+        AiApiClient apiClient = mock(AiApiClient.class);
+        LoadedChunkSafeLocator locator = mock(LoadedChunkSafeLocator.class);
+        StaggeredWorldPlacementQueue placementQueue = mock(StaggeredWorldPlacementQueue.class);
+        BotWorldDistributor distributor = mock(BotWorldDistributor.class);
+        BotSurvivalLifecycleHandler survivalHandler = mock(BotSurvivalLifecycleHandler.class);
+        AiPersonalityManager personalityManager = new AiPersonalityManager(
+                tempDir.toFile(), logger, List.of("diamond miner"), List.of("lowercase casual"));
+        AiLanguageService languageService = mock(AiLanguageService.class);
+        AiChatProcessor chatProcessor = mock(AiChatProcessor.class);
+
+        FozmineSpoofCore plugin = mock(FozmineSpoofCore.class);
+        when(plugin.getLogger()).thenReturn(logger);
+        when(plugin.isEnabled()).thenReturn(false);
+
+        AiBehaviorManager manager = new AiBehaviorManager(
+                plugin,
+                config,
+                bank,
+                collector,
+                apiClient,
+                learner,
+                dispatcher,
+                humanizer,
+                executor,
+                reflexMonitor,
+                locator,
+                placementQueue,
+                distributor,
+                survivalHandler,
+                personalityManager,
+                languageService,
+                chatProcessor,
+                () -> List.of(bot)
+        );
+
+        // Toggle ON -> assigns persona, applies survival mode, distributes bots
+        manager.setRuntimeEnabled(true);
+        assertTrue(personalityManager.hasProfile(botId, "SurvivalBot"));
+        verify(survivalHandler).applySurvivalMode(bot);
+        verify(distributor).distributeOnlineBots(argThat(c -> c.size() == 1 && c.contains(bot)));
+
+        // New bot spawn while active -> persona + survival + placement + dirty
+        UUID spawnedId = UUID.randomUUID();
+        Player spawned = mock(Player.class);
+        when(spawned.getUniqueId()).thenReturn(spawnedId);
+        when(spawned.getName()).thenReturn("NewBot");
+        manager.onBotSpawn(spawned);
+        assertTrue(personalityManager.hasProfile(spawnedId, "NewBot"));
+        verify(survivalHandler).applySurvivalMode(spawned);
+        verify(distributor).enqueueBotPlacement(spawned);
+        verify(dispatcher).markDirty(spawned, "SPAWN");
+
+        // Toggle OFF -> stops subsystems and returns bots to botworld
+        manager.setRuntimeEnabled(false);
+        verify(distributor).stop();
+        verify(distributor).returnBotsToBotWorld(argThat(c -> c.size() == 1 && c.contains(bot)));
+    }
+
+    @Test
+    @DisplayName("Behavior chat enforces target language via AiLanguageService and delegates to AiChatProcessor")
+    void testBehaviorChatLanguageEnforcementAndLiveSituation() throws Exception {
+        Path cfgFile = tempDir.resolve("ai-config.yml");
+        Files.writeString(cfgFile, """
+                enabled: true
+                chat-integration:
+                  allow-behavior-chat: true
+                  delegate-to-chat-engine: true
+                """);
+        Logger logger = silentLogger();
+        AiBehaviorConfig config = new AiBehaviorConfig(tempDir.toFile(), logger);
+        LocalBehaviorBank bank = new LocalBehaviorBank(config, logger);
+
+        UUID botId = UUID.randomUUID();
+        World world = mock(World.class);
+        when(world.getName()).thenReturn("survival");
+        when(world.getTime()).thenReturn(6000L);
+        when(world.isChunkLoaded(anyInt(), anyInt())).thenReturn(false);
+
+        Player bot = mock(Player.class);
+        when(bot.getUniqueId()).thenReturn(botId);
+        when(bot.getName()).thenReturn("MinerBot");
+        when(bot.isOnline()).thenReturn(true);
+        when(bot.getWorld()).thenReturn(world);
+        when(bot.getLocation()).thenReturn(new Location(world, 10, 64, 10));
+        when(bot.getHealth()).thenReturn(18.0);
+        when(bot.getFoodLevel()).thenReturn(17);
+        PlayerInventory inv = mock(PlayerInventory.class);
+        when(inv.getItemInMainHand()).thenReturn(new org.bukkit.inventory.ItemStack(Material.IRON_PICKAXE));
+        when(bot.getInventory()).thenReturn(inv);
+
+        ServerContextTracker tracker = mock(ServerContextTracker.class);
+        when(tracker.getSnapshot()).thenReturn(new ServerContextTracker.ServerContextSnapshot(
+                0L, "survival", "Noon", "Clear", 2, 1, List.of("MinerBot"), List.of(), List.of(), "vi"));
+
+        FozmineSpoofCore plugin = mock(FozmineSpoofCore.class);
+        when(plugin.getLogger()).thenReturn(logger);
+        when(plugin.isEnabled()).thenReturn(false);
+        when(plugin.getServerContextTracker()).thenReturn(tracker);
+
+        AiLanguageService languageService = mock(AiLanguageService.class);
+        when(languageService.resolveTargetLanguage(isNull(), eq("vi"))).thenReturn("vi");
+        when(languageService.ensureTargetLanguage("going mining now", "vi")).thenReturn("di dao khoang ne");
+
+        AiChatProcessor chatProcessor = mock(AiChatProcessor.class);
+        when(chatProcessor.dispatchBehaviorChat(bot, "di dao khoang ne")).thenReturn(true);
+
+        BotActionExecutor executor = mock(BotActionExecutor.class);
+        when(executor.getCurrentStrategicState(botId)).thenReturn(StrategicState.MINE);
+
+        AiPersonalityManager pm = new AiPersonalityManager(
+                tempDir.toFile(), logger, List.of("caver"), List.of("casual"));
+
+        AiBehaviorManager manager = new AiBehaviorManager(
+                plugin,
+                config,
+                bank,
+                mock(PlayerBehaviorCollector.class),
+                mock(AiApiClient.class),
+                mock(ProfileLearnerService.class),
+                mock(MultiBotAiDispatcher.class),
+                mock(BotMotionHumanizer.class),
+                executor,
+                mock(BotReflexMonitor.class),
+                null, null, null, null,
+                pm,
+                languageService,
+                chatProcessor,
+                () -> List.of(bot)
+        );
+
+        assertTrue(manager.handleBehaviorChat(bot, "going mining now"));
+        verify(languageService).ensureTargetLanguage("going mining now", "vi");
+        verify(chatProcessor).dispatchBehaviorChat(bot, "di dao khoang ne");
+
+        // Live situation enrichment pulls world/health/held-item + strategic action
+        AiPersonalityManager.BotProfile enriched = pm.getProfile(botId, "MinerBot");
+        assertTrue(enriched.currentSituation().contains("World: survival"));
+        assertTrue(enriched.currentSituation().contains("Action: MINE"));
     }
 
     @Test

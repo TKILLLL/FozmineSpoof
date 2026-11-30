@@ -179,6 +179,18 @@ public class AiPersonalityManager {
         return enrichWithLiveSituation(uuid, botName, profile);
     }
 
+    public boolean hasProfile(UUID uuid, String botName) {
+        if (uuid != null && profilesByUuid.containsKey(uuid)) {
+            return true;
+        }
+        String nameLower = normalizeName(botName);
+        return nameLower != null && botProfiles.containsKey(nameLower);
+    }
+
+    public BotProfile assignProfileIfMissing(UUID uuid, String botName) {
+        return getProfile(uuid, botName);
+    }
+
     public BotProfile getProfile(String botName) {
         return getProfile(null, botName);
     }

@@ -8,8 +8,11 @@ import org.phantam.fozminespoofapi.FozminespoofApi;
 import org.phantam.fozminespoofapi.database.IFakePlayerDatabase;
 import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofcore.ai.AiBehaviorManager;
+import org.phantam.fozminespoofcore.ai.config.AiBehaviorConfig;
+import org.phantam.fozminespoofcore.ai.debug.AiDebugTracer;
 import org.phantam.fozminespoofcore.chat.*;
 import org.phantam.fozminespoofcore.chat.ai.AiChatProcessor;
+import org.phantam.fozminespoofcore.chat.ai.AiLanguageService;
 import org.phantam.fozminespoofcore.chat.ai.AiPersonalityManager;
 import org.phantam.fozminespoofcore.chat.ai.AiTrafficController;
 import org.phantam.fozminespoofcore.chat.ai.ServerContextTracker;
@@ -52,7 +55,9 @@ public class FozmineSpoofCore extends JavaPlugin {
     private JoinMessageConfig joinMessageConfig;
     private JoinChatProcessor joinChatProcessor;
     private InteractiveMessageConfig interactiveMessageConfig;
+    private AiBehaviorConfig aiBehaviorConfig;
     private AiConfig aiConfig;
+    private AiLanguageService aiLanguageService;
     private AiTrafficController aiTrafficController;
     private ServerContextTracker serverContextTracker;
     private AiPersonalityManager aiPersonalityManager;
@@ -124,6 +129,7 @@ public class FozmineSpoofCore extends JavaPlugin {
             this.aiBehaviorManager.start();
             registerExternalExtensions();
             logChatEngineStatus();
+            emitStartupAiDebugSummary();
 
             logConsole("&#00F2FE[7/8] &#3B82F6Starting KeepAlive, Ping Jitter, Simulator and Proxy Schedulers...");
             startKeepAliveTask();
@@ -289,12 +295,15 @@ public class FozmineSpoofCore extends JavaPlugin {
         this.joinMessageConfig = new JoinMessageConfig(this);
         this.interactiveMessageConfig = new InteractiveMessageConfig(this);
 
-        this.aiConfig = new AiConfig(this, this.configManager);
+        TranslatorService translator = new TranslatorService();
+        this.aiBehaviorConfig = new AiBehaviorConfig(this, null);
+        this.aiConfig = new AiConfig(this, this.configManager, this.aiBehaviorConfig);
+        this.aiLanguageService = new AiLanguageService(this.configManager, translator, getLogger());
         this.aiTrafficController = new AiTrafficController(this.aiConfig, getLogger());
         this.serverContextTracker = new ServerContextTracker(this);
         this.serverContextTracker.start();
         this.aiPersonalityManager = new AiPersonalityManager(this);
-        this.aiChatProcessor = new AiChatProcessor(this, this.aiConfig, this.aiPersonalityManager);
+        this.aiChatProcessor = new AiChatProcessor(this, this.aiConfig, this.aiPersonalityManager, this.aiLanguageService);
 
         // Initial helper bot spawn is deferred until BotLifecycleManager finishes loading the DB cache
         this.aiHelperBotManager = new AiHelperBotManager(this, aiConfig);
@@ -313,7 +322,6 @@ public class FozmineSpoofCore extends JavaPlugin {
                 new BotChatProcessor(this, this.fakePlayerManager, this.configManager)
         );
 
-        TranslatorService translator = new TranslatorService();
         InteractiveChatListener interactiveListener = new InteractiveChatListener(
                 this,
                 new BotSelector(this.fakePlayerManager, getLogger()),
@@ -457,6 +465,27 @@ public class FozmineSpoofCore extends JavaPlugin {
         Bukkit.getConsoleSender().sendMessage(ColorUtils.colorize("&#00F2FE[FozmineSpoof] " + message));
     }
 
+    private void emitStartupAiDebugSummary() {
+        ChatConfig chatConfig = (this.configManager != null) ? this.configManager.getChatConfig() : null;
+        String translationTarget = (chatConfig != null) ? chatConfig.getTranslationTarget() : "auto";
+        String fallbackLang = (chatConfig != null) ? chatConfig.getFallbackLanguage() : "en";
+        String provider = (this.aiConfig != null) ? this.aiConfig.getModelProvider() : "GEMINI";
+        String model = (this.aiConfig != null) ? this.aiConfig.getActiveModelName() : "";
+        boolean keyConfigured = (this.aiConfig != null) && this.aiConfig.hasConfiguredApiKey();
+        boolean behaviorEnabled = (this.aiBehaviorConfig != null) && this.aiBehaviorConfig.isEnabled();
+
+        AiDebugTracer.trace(AiDebugTracer.Category.CONFIG, getLogger(),
+                "Startup summary: debug=%s, chatMode=%s, translationTarget=%s, fallbackLang=%s, provider=%s, model=%s, keyConfigured=%s, aiBehaviorEnabled=%s",
+                this.configManager != null && this.configManager.isDebug(),
+                chatConfig != null ? chatConfig.getMode() : "normal",
+                translationTarget,
+                fallbackLang,
+                provider,
+                model,
+                keyConfigured,
+                behaviorEnabled);
+    }
+
     public FozminespoofApi getBridge() { return this.bridge; }
     public ConfigManager getConfigManager() { return this.configManager; }
     public IFakePlayerDatabase getFakePlayerDatabase() { return this.database; }
@@ -468,7 +497,9 @@ public class FozmineSpoofCore extends JavaPlugin {
     public JoinMessageConfig getJoinMessageConfig() { return joinMessageConfig; }
     public JoinChatProcessor getJoinChatProcessor() { return joinChatProcessor; }
     public InteractiveMessageConfig getInteractiveMessageConfig() { return interactiveMessageConfig; }
+    public AiBehaviorConfig getAiBehaviorConfig() { return aiBehaviorConfig; }
     public AiConfig getAiConfig() { return aiConfig; }
+    public AiLanguageService getAiLanguageService() { return aiLanguageService; }
     public AiTrafficController getAiTrafficController() { return aiTrafficController; }
     public ServerContextTracker getServerContextTracker() { return serverContextTracker; }
     public AiPersonalityManager getAiPersonalityManager() { return aiPersonalityManager; }
