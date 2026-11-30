@@ -1,21 +1,20 @@
 package org.phantam.fozminespoofcore.chat.ai;
 
-import com.google.gson.JsonArray;
-import com.google.gson.JsonElement;
-import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
 import net.md_5.bungee.api.ChatMessageType;
 import net.md_5.bungee.api.chat.TextComponent;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
+import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.permissions.PermissionAttachment;
 import org.bukkit.plugin.IllegalPluginAccessException;
 import org.bukkit.scheduler.BukkitTask;
 import org.phantam.fozminespoofapi.model.FakePlayerData;
-import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofcore.FozmineSpoofCore;
+import org.phantam.fozminespoofcore.ai.debug.AiDebugTracer;
+import org.phantam.fozminespoofcore.chat.TranslatorService;
 import org.phantam.fozminespoofcore.config.AiConfig;
+import org.phantam.fozminespoofcore.config.ChatConfig;
 import org.phantam.fozminespoofcore.manager.FakePlayerManager;
 import org.phantam.fozminespoofcore.utils.ColorUtils;
 import org.phantam.fozminespoofcore.utils.Range;
@@ -28,7 +27,6 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -45,32 +43,28 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
-import java.util.regex.Matcher;
+import java.util.logging.Logger;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
 /**
- * Core processor for AI-driven chat interactions between players and simulated bots.
- * Supports smooth unlimited multi-turn conversations with rolling sliding-window history,
- * priority-queued traffic shaping, rapid message coalescing, open/general player chat reactions,
- * context-aware multi-pair/group AI-to-AI conversations, and command-safe output sanitization.
+ * Core orchestrator for AI-driven chat interactions between players and simulated bots.
+ * Delegates prompt construction ({@link AiPromptBuilder}), output sanitization ({@link AiOutputSanitizer}),
+ * dialogue parsing ({@link AiDialogueParser}), anti-repetition filtering ({@link AiAntiRepetitionMemory}),
+ * and dual-mode language enforcement ({@link AiLanguageService}).
  */
 public class AiChatProcessor {
 
-    private static final int MAX_CHAT_LENGTH = 256;
+    private static final int MAX_CHAT_LENGTH = AiOutputSanitizer.MAX_CHAT_LENGTH;
     static final int AI_HELP_MIN_MAX_INPUT_LENGTH = 300;
     private static final long IN_FLIGHT_STALE_MS = 45_000L;
     private static final long AI_TO_AI_BUSY_STALE_MS = 120_000L;
     private static final int GENERAL_CHAT_MIN_OUTPUT_TOKENS = 320;
     private static final int AI_TO_AI_MIN_OUTPUT_TOKENS = 450;
-    private static final int MAX_KB_CONTEXT_CHARS = 600;
     static final int RECENT_AI_TO_AI_TOPICS_MEMORY = 6;
     private static final int MAX_RECENT_AI_TO_AI_SPEAKERS = 16;
 
-    static final String NATURAL_STYLE_DIRECTIVE =
-            "Adapt your speaking style naturally to the conversation's language — "
-            + "NEVER paste English catchphrases (like 'deadass', 'ngl', 'smh', 'oof') verbatim into non-English sentences, "
-            + "and avoid writing entire replies in ALL CAPS.";
+    static final String NATURAL_STYLE_DIRECTIVE = AiPromptBuilder.NATURAL_STYLE_DIRECTIVE;
 
     // Diverse 16-topic rotation pool for ambient AI-to-AI conversations (last 6 topics excluded to prevent loops).
     static final List<String> AI_TO_AI_TOPICS = List.of(
@@ -92,15 +86,7 @@ public class AiChatProcessor {
             "friendly PvP duel banter, parkour challenges, or showing off builds near spawn"
     );
 
-    private static final Pattern LEGACY_SECTION_CODE_PATTERN = Pattern.compile("(?i)\\u00A7[0-9a-fk-orx]");
-    private static final Pattern CONTROL_CHARS_PATTERN = Pattern.compile("[\\p{Cntrl}]+");
     private static final Pattern MULTI_SPACE_PATTERN = Pattern.compile("\\s+");
-    private static final Pattern HORIZONTAL_SPACE_PATTERN = Pattern.compile("[ \\t]+");
-    private static final Pattern TEMPLATE_PLACEHOLDER_PATTERN = Pattern.compile(
-            "\\{bot}|\\{name}|%fakeplayer_name%|\\{message}|%fakeplayer_message%|\\{prefix}"
-    );
-    private static final Pattern MARKDOWN_FENCE_PATTERN = Pattern.compile("```[a-zA-Z0-9_-]*\\s*([\\s\\S]*?)```");
-    private static final Pattern LEADING_LIST_MARKER_PATTERN = Pattern.compile("^\\s*(?:[-*•]|\\d+[.)])\\s*");
     private static final Pattern TRAILING_PUNCTUATION_PATTERN = Pattern.compile("[?!.,;:]+$");
 
     // Unaccented multi-word phrases indicating a question or open inquiry in Vietnamese or English.
@@ -117,27 +103,29 @@ public class AiChatProcessor {
             "anyone know", "anybody know"
     );
 
-    // Standalone question tokens (checked on unaccented cleaned words).
     private static final Set<String> QUESTION_SINGLE_TOKENS_UNACCENTED = Set.of(
             "sao", "anyone", "anybody"
     );
 
-    // Standalone accented Vietnamese question tokens (checked on original lowercased text).
     private static final Set<String> QUESTION_SINGLE_TOKENS_ACCENTED = Set.of(
             "đâu", "nào", "gì", "sao", "mấy"
     );
 
-    // English sentence-opening interrogatives (checked as leading word).
     private static final Set<String> ENGLISH_LEADING_QUESTION_WORDS = Set.of(
             "how", "what", "where", "who", "why", "when", "which"
     );
 
     private final FozmineSpoofCore plugin;
+    private final Logger logger;
     private final AiConfig aiConfig;
     private final AiPersonalityManager personalityManager;
     private final AiProviderService providerService;
     private final AiTrafficController trafficControllerOverride;
     private final ServerContextTracker contextTrackerOverride;
+    private final AiLanguageService languageService;
+    private final AiPromptBuilder promptBuilder;
+    private final AiOutputSanitizer outputSanitizer;
+    private final AiAntiRepetitionMemory antiRepetitionMemory;
     private final MessageCoalescer messageCoalescer;
     private final BukkitTask cleanupTask;
 
@@ -145,19 +133,14 @@ public class AiChatProcessor {
     private final Map<UUID, Deque<Long>> rateLimits = new ConcurrentHashMap<>();
     private final Map<UUID, Long> lastRateLimitWarnTime = new ConcurrentHashMap<>();
 
-    // Prevents duplicate provider calls while a response for the same player/bot pair is pending: key -> startEpochMs.
     private final Map<String, Long> inFlightRequests = new ConcurrentHashMap<>();
-    // Prevents overlapping AI-to-AI conversations involving the same bot: botNameLower -> acquireEpochMs.
     private final Map<String, Long> busyAiToAiBots = new ConcurrentHashMap<>();
-    // Ring buffers keeping recent AI-to-AI topic indices and speaker names so dialogues stay fresh & rotated.
     private final Deque<Integer> recentAiToAiTopicIndices = new ArrayDeque<>(RECENT_AI_TO_AI_TOPICS_MEMORY);
     private final Deque<String> recentAiToAiSpeakers = new ArrayDeque<>();
 
-    // General open-chat gentle pacing
     private final AtomicLong generalChatCooldownUntil = new AtomicLong(0L);
     private final AtomicLong generalChatInFlightSince = new AtomicLong(0L);
 
-    // Active multi-turn conversation sessions: Key format "PlayerUUID:botname"
     final Map<String, ConversationSession> activeSessions = new ConcurrentHashMap<>();
 
     public record ConversationSession(
@@ -172,8 +155,7 @@ public class AiChatProcessor {
     ) {
         /**
          * Appends a new user/assistant turn pair while keeping a rolling sliding window of at most
-         * {@code maxTurns} turn pairs ({@code maxTurns * 2} messages), automatically dropping the
-         * oldest turn pair when full so conversations can continue indefinitely without blocking.
+         * {@code maxTurns} turn pairs ({@code maxTurns * 2} messages).
          */
         public ConversationSession withNewTurn(String userMsg, String botReply, long timestamp) {
             int maxHistoryMessages = Math.max(2, this.maxTurns * 2);
@@ -203,8 +185,7 @@ public class AiChatProcessor {
     record DialogueTurn(String speakerName, String content, long timestamp) {}
 
     /**
-     * Lightweight debounce coalescer combining rapid consecutive player messages within a short window
-     * into a single newline-joined prompt before invoking the AI pipeline.
+     * Lightweight debounce coalescer combining rapid consecutive player messages within a short window.
      */
     static final class MessageCoalescer {
         private static final int MAX_COALESCED_MESSAGES = 5;
@@ -362,24 +343,48 @@ public class AiChatProcessor {
     public AiChatProcessor(FozmineSpoofCore plugin, AiConfig aiConfig, AiPersonalityManager personalityManager) {
         this(plugin, aiConfig, personalityManager,
                 new AiProviderService(plugin.getLogger(), plugin.getAiTrafficController()),
-                null, null, null, true);
+                null, null, null, null, true);
+    }
+
+    public AiChatProcessor(FozmineSpoofCore plugin, AiConfig aiConfig, AiPersonalityManager personalityManager,
+                           AiLanguageService languageService) {
+        this(plugin, aiConfig, personalityManager,
+                new AiProviderService(plugin.getLogger(), plugin.getAiTrafficController()),
+                null, null, languageService, null, true);
     }
 
     AiChatProcessor(FozmineSpoofCore plugin, AiConfig aiConfig, AiPersonalityManager personalityManager,
                     AiProviderService providerService, boolean startCleanupTask) {
-        this(plugin, aiConfig, personalityManager, providerService, null, null, null, startCleanupTask);
+        this(plugin, aiConfig, personalityManager, providerService, null, null, null, null, startCleanupTask);
     }
 
     AiChatProcessor(FozmineSpoofCore plugin, AiConfig aiConfig, AiPersonalityManager personalityManager,
                     AiProviderService providerService, AiTrafficController trafficControllerOverride,
                     ServerContextTracker contextTrackerOverride, ScheduledExecutorService coalesceExecutor,
                     boolean startCleanupTask) {
+        this(plugin, aiConfig, personalityManager, providerService, trafficControllerOverride,
+                contextTrackerOverride, null, coalesceExecutor, startCleanupTask);
+    }
+
+    AiChatProcessor(FozmineSpoofCore plugin, AiConfig aiConfig, AiPersonalityManager personalityManager,
+                    AiProviderService providerService, AiTrafficController trafficControllerOverride,
+                    ServerContextTracker contextTrackerOverride, AiLanguageService languageServiceOverride,
+                    ScheduledExecutorService coalesceExecutor, boolean startCleanupTask) {
         this.plugin = plugin;
+        this.logger = (plugin != null && plugin.getLogger() != null)
+                ? plugin.getLogger()
+                : Logger.getLogger(AiChatProcessor.class.getName());
         this.aiConfig = aiConfig;
         this.personalityManager = personalityManager;
         this.providerService = providerService;
         this.trafficControllerOverride = trafficControllerOverride;
         this.contextTrackerOverride = contextTrackerOverride;
+        this.languageService = (languageServiceOverride != null)
+                ? languageServiceOverride
+                : createDefaultLanguageService(plugin, aiConfig, this.logger);
+        this.promptBuilder = new AiPromptBuilder(aiConfig, personalityManager, this.languageService);
+        this.outputSanitizer = new AiOutputSanitizer();
+        this.antiRepetitionMemory = new AiAntiRepetitionMemory();
         this.messageCoalescer = (coalesceExecutor != null)
                 ? new MessageCoalescer(coalesceExecutor, false)
                 : new MessageCoalescer();
@@ -389,6 +394,37 @@ public class AiChatProcessor {
         this.cleanupTask = startCleanupTask
                 ? Bukkit.getScheduler().runTaskTimerAsynchronously(plugin, this::cleanExpiredSessionsAndLimits, 1200L, 1200L)
                 : null;
+    }
+
+    private static AiLanguageService createDefaultLanguageService(FozmineSpoofCore plugin, AiConfig aiConfig, Logger logger) {
+        Supplier<ChatConfig> chatConfigSupplier = () -> {
+            if (plugin != null && plugin.getConfigManager() != null && plugin.getConfigManager().getChatConfig() != null) {
+                return plugin.getConfigManager().getChatConfig();
+            }
+            return buildFallbackChatConfig(aiConfig);
+        };
+        return new AiLanguageService(chatConfigSupplier, new TranslatorService(), logger);
+    }
+
+    private static ChatConfig buildFallbackChatConfig(AiConfig aiConfig) {
+        if (aiConfig == null) {
+            return null;
+        }
+        YamlConfiguration yaml = new YamlConfiguration();
+        String mode = aiConfig.getLangMode();
+        String defLang = (aiConfig.getDefaultLanguage() != null && !aiConfig.getDefaultLanguage().isBlank())
+                ? aiConfig.getDefaultLanguage().trim().toLowerCase(Locale.ROOT)
+                : "en";
+        if ("fixed".equalsIgnoreCase(mode)) {
+            yaml.set("chat-system.translation-target", defLang);
+        } else if ("none".equalsIgnoreCase(mode)) {
+            yaml.set("chat-system.translation-target", "none");
+        } else {
+            yaml.set("chat-system.translation-target", "auto");
+        }
+        yaml.set("chat-system.fallback-language", defLang);
+        yaml.set("chat-system.translation-provider", "none");
+        return new ChatConfig(yaml);
     }
 
     private AiTrafficController getTrafficController() {
@@ -401,9 +437,14 @@ public class AiChatProcessor {
         return (plugin != null) ? plugin.getServerContextTracker() : null;
     }
 
-    /**
-     * Clears transient sessions, coalescing buffers, cooldowns, and in-flight locks safely on {@code /fp reload}.
-     */
+    AiLanguageService getLanguageService() {
+        return languageService;
+    }
+
+    AiAntiRepetitionMemory getAntiRepetitionMemory() {
+        return antiRepetitionMemory;
+    }
+
     public void resetRuntimeState() {
         messageCoalescer.clear();
         inFlightRequests.clear();
@@ -417,11 +458,10 @@ public class AiChatProcessor {
         activeSessions.clear();
         rateLimits.clear();
         lastRateLimitWarnTime.clear();
+        antiRepetitionMemory.clear();
         generalChatCooldownUntil.set(0L);
         generalChatInFlightSince.set(0L);
-        if (plugin != null && plugin.getLogger() != null) {
-            DebugLogger.log(plugin.getLogger(), "AiChatProcessor: runtime state cleared.");
-        }
+        AiDebugTracer.trace(AiDebugTracer.Category.CONFIG, logger, "AiChatProcessor: runtime state cleared.");
     }
 
     public void shutdown() {
@@ -435,17 +475,12 @@ public class AiChatProcessor {
         resetRuntimeState();
     }
 
-    /**
-     * Finds the most recently active non-help conversation bot (or pending coalesced direct-mention bot)
-     * for a player so follow-up messages continue smoothly without repeating the bot's name.
-     */
     public String findActiveSessionBotForPlayer(UUID playerUuid) {
         if (playerUuid == null) return null;
         String helpBotLower = (aiConfig != null && aiConfig.isAiHelpEnabled() && aiConfig.getAiHelpBotName() != null)
                 ? aiConfig.getAiHelpBotName().toLowerCase(Locale.ROOT)
                 : null;
 
-        // Check if the player just directly mentioned a bot within the coalesce window (e.g. "này AirSteve" + "sao bữa k thấy chơi v")
         String pendingDirectBot = messageCoalescer.findPendingDirectBot(playerUuid);
         if (pendingDirectBot != null
                 && (helpBotLower == null || !helpBotLower.equalsIgnoreCase(pendingDirectBot))
@@ -473,54 +508,48 @@ public class AiChatProcessor {
     }
 
     // =========================================================================
-    // MODE A1: DIRECT PLAYER-TO-AI & AI-HELP CHAT
+    // MODE A1: DIRECT PLAYER-TO-AI, PM & AI-HELP CHAT
     // =========================================================================
 
     public void processPlayerToAiChatAsync(Player sender, Player bot, String rawMessage, boolean isHelpMode, boolean isPrivateMsg) {
         if (sender == null || bot == null || rawMessage == null || rawMessage.isBlank() || !plugin.isEnabled()) {
             return;
         }
+        AiDebugTracer.Category category = resolveChatCategory(isHelpMode, isPrivateMsg);
 
-        // 1. Operating status checks (thread-safe); AI Help is a 24/7 support desk exempt from active-hours.
         if (!aiConfig.isEnabled()) {
-            DebugLogger.log(plugin.getLogger(), "AiChatProcessor: Skipped chat from %s to %s (AI mode disabled).",
+            AiDebugTracer.trace(category, logger, "Skipped chat %s -> %s (AI mode disabled).",
                     sender.getName(), bot.getName());
             return;
         }
         if (!isHelpMode && !aiConfig.isInActiveHours()) {
-            DebugLogger.log(plugin.getLogger(), "AiChatProcessor: Skipped chat from %s to %s (outside active hours).",
+            AiDebugTracer.trace(category, logger, "Skipped chat %s -> %s (outside active hours).",
                     sender.getName(), bot.getName());
             return;
         }
 
-        // 2. Clean bot mention BEFORE length & blacklist validation so "@FozmineBot " doesn't eat character budget.
         String cleanedSingle = cleanBotMention(rawMessage, bot.getName(), aiConfig.getAiHelpTagPrefix());
         int effectiveMaxInputLength = resolveEffectiveMaxInputLength(isHelpMode);
         String effectiveRawMessage = rawMessage;
         if (cleanedSingle.length() > effectiveMaxInputLength) {
             if (isHelpMode || isPrivateMsg) {
-                DebugLogger.log(plugin.getLogger(),
-                        "AiChatProcessor: Truncated %s prompt from %s to %s (%d -> %d chars).",
-                        isHelpMode ? "ai-help" : "PM", sender.getName(), bot.getName(),
-                        cleanedSingle.length(), effectiveMaxInputLength);
+                AiDebugTracer.trace(category, logger, "Truncated prompt from %s to %s (%d -> %d chars).",
+                        sender.getName(), bot.getName(), cleanedSingle.length(), effectiveMaxInputLength);
                 cleanedSingle = truncateInputGracefully(cleanedSingle, effectiveMaxInputLength);
                 effectiveRawMessage = cleanedSingle;
             } else {
-                DebugLogger.log(plugin.getLogger(),
-                        "AiChatProcessor: Skipped chat from %s to %s (prompt length %d > max-input-length %d).",
+                AiDebugTracer.trace(category, logger, "Skipped chat %s -> %s (prompt length %d > max %d).",
                         sender.getName(), bot.getName(), cleanedSingle.length(), effectiveMaxInputLength);
                 return;
             }
         }
 
-        // 3. Blacklist verification (honors abort-api-on-violation)
         if (aiConfig.isAbortApiOnViolation() && isInputBlocked(cleanedSingle, sender)) {
-            DebugLogger.log(plugin.getLogger(), "AiChatProcessor: Blocked chat from %s to %s (matched input-blacklist).",
+            AiDebugTracer.trace(category, logger, "Blocked chat %s -> %s (matched input-blacklist).",
                     sender.getName(), bot.getName());
             return;
         }
 
-        // 4. Coalesce rapid consecutive non-help player messages to the same bot into a single API call
         String botName = bot.getName();
         long coalesceMs = aiConfig.getMessageCoalesceMs();
         if (!isHelpMode && coalesceMs > 0L) {
@@ -573,7 +602,6 @@ public class AiChatProcessor {
         }
 
         final String finalPrompt = cleanedUserPrompt;
-        // Spatial checks require main-thread access to World/Location; exempt help mode and private messages.
         boolean needsSpatialCheck = !isHelpMode && !isPrivateMsg
                 && (aiConfig.isAnswerInSameWorld() || aiConfig.getMaxHearingDistance() > 0);
         if (needsSpatialCheck && !Bukkit.isPrimaryThread()) {
@@ -586,8 +614,9 @@ public class AiChatProcessor {
 
     private void evaluateAndDispatchPlayerChat(Player sender, Player bot, String cleanedUserPrompt,
                                                boolean isHelpMode, boolean isPrivateMsg, boolean checkSpatial) {
+        AiDebugTracer.Category category = resolveChatCategory(isHelpMode, isPrivateMsg);
         if (!plugin.isEnabled() || !sender.isOnline() || !isBotActive(bot)) {
-            DebugLogger.log(plugin.getLogger(), "AiChatProcessor: Skipped dispatch (plugin/sender/bot inactive for %s -> %s).",
+            AiDebugTracer.trace(category, logger, "Skipped dispatch (inactive plugin/sender/bot for %s -> %s).",
                     sender.getName(), bot.getName());
             return;
         }
@@ -598,15 +627,10 @@ public class AiChatProcessor {
         UUID senderUuid = sender.getUniqueId();
         String sessionKey = senderUuid + ":" + botNameLower;
 
-        DebugLogger.log(plugin.getLogger(), "AiChatProcessor: Evaluating chat from %s to %s (PM=%b, Help=%b)",
-                sender.getName(), botName, isPrivateMsg, isHelpMode);
-
-        // 5. Spatial boundaries (only evaluated on main thread, never for help mode or PMs)
         if (checkSpatial && !passesSpatialCheck(sender, bot)) {
             return;
         }
 
-        // 6. Smooth unlimited session lookup (rolling sliding window; no hard 3-turn lockout wall!)
         ConversationSession existing = activeSessions.get(sessionKey);
         boolean isExistingSession = (existing != null && !existing.isExpired(now));
         ConversationSession session;
@@ -617,14 +641,14 @@ public class AiChatProcessor {
             if (isHelpMode) {
                 double helpChance = aiConfig.getAiHelpResponseChance();
                 if (helpChance <= 0.0 || (helpChance < 1.0 && ThreadLocalRandom.current().nextDouble() > helpChance)) {
-                    DebugLogger.log(plugin.getLogger(), "AiChatProcessor: Skipped help query %s -> %s (response-chance=%.2f roll failed).",
+                    AiDebugTracer.trace(category, logger, "Skipped help query %s -> %s (chance=%.2f).",
                             sender.getName(), botName, helpChance);
                     return;
                 }
             } else if (!isPrivateMsg) {
                 double directChance = aiConfig.getDirectMentionResponseChance();
                 if (directChance <= 0.0 || (directChance < 1.0 && ThreadLocalRandom.current().nextDouble() > directChance)) {
-                    DebugLogger.log(plugin.getLogger(), "AiChatProcessor: Skipped direct mention %s -> %s (direct-mention-chance=%.2f roll failed).",
+                    AiDebugTracer.trace(category, logger, "Skipped direct mention %s -> %s (chance=%.2f).",
                             sender.getName(), botName, directChance);
                     return;
                 }
@@ -632,19 +656,23 @@ public class AiChatProcessor {
             session = createFreshSession(senderUuid, botNameLower, now);
         }
 
-        String detectedLang = resolveLanguage(cleanedUserPrompt);
+        String targetLang = resolveLanguage(cleanedUserPrompt);
+        AiDebugTracer.trace(AiDebugTracer.Category.LANG, logger,
+                "mode=%s bot=%s sender=%s resolved targetLang=%s",
+                category.name(), botName, sender.getName(), targetLang);
+
         List<AiProviderService.ChatMessage> history = getCompressedHistory(session);
         AiTrafficController trafficController = getTrafficController();
 
-        // 7. Instant 0-API-cost FAQ cache lookup for single-turn help queries
         String helpCacheKey = (isHelpMode && history.isEmpty())
-                ? normalizeHelpCacheKey(cleanedUserPrompt, detectedLang)
+                ? normalizeHelpCacheKey(cleanedUserPrompt, targetLang)
                 : null;
         if (helpCacheKey != null && trafficController != null) {
             String cachedReply = trafficController.getCachedHelpResponse(helpCacheKey);
             if (cachedReply != null && !cachedReply.isBlank()) {
-                DebugLogger.log(plugin.getLogger(), "AiChatProcessor: Served cached AI Help reply for %s (key=%s).",
-                        sender.getName(), helpCacheKey);
+                AiDebugTracer.trace(category, logger,
+                        "Cache hit for %s -> %s (lang=%s, key=%s, preview='%s')",
+                        sender.getName(), botName, targetLang, helpCacheKey, AiDebugTracer.truncate(cachedReply, 80));
                 activeSessions.put(sessionKey, session.withNewTurn(cleanedUserPrompt, cachedReply, now));
                 long fastDelayTicks = Math.min(20L, calculateTypingDelayTicks(cachedReply));
                 runLaterOnMainThread(() -> {
@@ -661,9 +689,8 @@ public class AiChatProcessor {
             }
         }
 
-        // 8. Acquire in-flight lock AFTER all early-return checks
         if (inFlightRequests.putIfAbsent(sessionKey, now) != null) {
-            DebugLogger.log(plugin.getLogger(), "AiChatProcessor: Skipped %s -> %s (request already in-flight).",
+            AiDebugTracer.trace(category, logger, "Skipped %s -> %s (request already in-flight).",
                     sender.getName(), botName);
             return;
         }
@@ -675,20 +702,30 @@ public class AiChatProcessor {
                 activeSessions.keySet().removeIf(k -> k.endsWith(suffix) && !k.equals(sessionKey));
             }
 
-            // 9. Multi-language detection & dynamic prompt construction with live ServerContextTracker + compact KB
-            String langHint = aiConfig.getLanguageHint(detectedLang);
-            String systemPrompt = buildPlayerToAiSystemPrompt(botName, sender.getName(), detectedLang, langHint, isHelpMode);
+            AiPersonalityManager.BotProfile profile = getPersonaProfile(bot.getUniqueId(), botName);
+            String langHint = aiConfig.getLanguageHint(targetLang);
+            String systemPrompt = buildPlayerToAiSystemPrompt(
+                    botName, sender.getName(), targetLang, langHint, isHelpMode, isPrivateMsg);
+
+            AiDebugTracer.trace(category, logger,
+                    "Submitting request bot=%s sender=%s persona=[%s] style=[%s] targetLang=%s promptSummary='%s'",
+                    botName, sender.getName(),
+                    profile != null ? profile.personality() : "none",
+                    profile != null ? profile.speakingStyle() : "none",
+                    targetLang,
+                    AiDebugTracer.truncate(cleanedUserPrompt, 80));
 
             final ConversationSession currentSession = session;
             final String finalSystemPrompt = systemPrompt;
+            final String finalTargetLang = targetLang;
+            final String finalSpeakingStyle = (profile != null) ? profile.speakingStyle() : "";
             final String finalHelpCacheKey = helpCacheKey;
 
             Supplier<CompletableFuture<?>> asyncWork = () -> executePlayerChatProviderCall(
                     sender, botName, sessionKey, currentSession, finalSystemPrompt, history,
-                    cleanedUserPrompt, isHelpMode, isPrivateMsg, finalHelpCacheKey
+                    cleanedUserPrompt, isHelpMode, isPrivateMsg, finalTargetLang, finalSpeakingStyle, finalHelpCacheKey
             );
 
-            // 10. Submit through AiTrafficController (smooth per-player token bucket + priority queue + global RPM)
             if (trafficController != null) {
                 AiTrafficController.Priority priority = isHelpMode
                         ? AiTrafficController.Priority.HELP
@@ -698,19 +735,19 @@ public class AiChatProcessor {
                     case ACCEPTED, QUEUED -> dispatched = true;
                     case PLAYER_THROTTLED -> {
                         int retrySec = Math.max(1, decision.retryAfterSeconds());
-                        DebugLogger.log(plugin.getLogger(), "AiChatProcessor: Throttled %s (retry in %ds).",
+                        AiDebugTracer.trace(category, logger, "Throttled %s (retry in %ds).",
                                 sender.getName(), retrySec);
                         handleRateLimit(sender, retrySec);
                     }
-                    case QUEUE_FULL -> DebugLogger.log(plugin.getLogger(),
-                            "AiChatProcessor: Dropped %s -> %s (AI traffic queue full).", sender.getName(), botName);
-                    case GLOBAL_BACKOFF -> DebugLogger.log(plugin.getLogger(),
-                            "AiChatProcessor: Dropped %s -> %s (upstream global backoff active).", sender.getName(), botName);
+                    case QUEUE_FULL -> AiDebugTracer.trace(category, logger,
+                            "Dropped %s -> %s (AI traffic queue full).", sender.getName(), botName);
+                    case GLOBAL_BACKOFF -> AiDebugTracer.trace(category, logger,
+                            "Dropped %s -> %s (upstream global backoff active).", sender.getName(), botName);
                 }
             } else {
                 long retryAfterSeconds = checkRateLimitAndGetRetrySeconds(senderUuid, now, aiConfig.getRateLimitMaxPerMin());
                 if (retryAfterSeconds > 0L) {
-                    DebugLogger.log(plugin.getLogger(), "AiChatProcessor: Rate-limited %s (retry in %ds).",
+                    AiDebugTracer.trace(category, logger, "Rate-limited %s (retry in %ds).",
                             sender.getName(), retryAfterSeconds);
                     handleRateLimit(sender, retryAfterSeconds);
                     return;
@@ -727,58 +764,22 @@ public class AiChatProcessor {
 
     String buildPlayerToAiSystemPrompt(String botName, String senderName, String detectedLang,
                                        String langHint, boolean isHelpMode) {
-        String safeBot = (botName != null) ? botName : "";
-        String safeSender = (senderName != null) ? senderName : "";
-        String safeDetectedLang = (detectedLang != null && !detectedLang.isBlank()) ? detectedLang : "en";
-        String safeLangHint = (langHint != null) ? langHint : "";
-        String liveContext = formatLiveServerContext();
-        if (isHelpMode) {
-            String helpTemplate = aiConfig.getAiHelpServerPrompt() != null ? aiConfig.getAiHelpServerPrompt() : "";
-            String fullKb = aiConfig.getFormattedServerKnowledgeBase();
-            return helpTemplate
-                    .replace("{listener}", safeBot)
-                    .replace("{sender}", safeSender)
-                    .replace("{server.knowledge-base}", fullKb != null ? fullKb : "")
-                    .replace("{language_hint}", safeLangHint)
-                    .replace("{default_language}", safeDetectedLang)
-                    .replace("{server_context}", liveContext);
-        }
+        return buildPlayerToAiSystemPrompt(botName, senderName, detectedLang, langHint, isHelpMode, false);
+    }
 
-        var profile = personalityManager.getProfile(safeBot);
-        String personality = (profile != null && profile.personality() != null) ? profile.personality() : "";
-        String speakingStyle = (profile != null && profile.speakingStyle() != null) ? profile.speakingStyle() : "";
-        String situation = (profile != null && profile.currentSituation() != null) ? profile.currentSituation() : "";
-        String ruleTemplate = aiConfig.getSystemRule() != null ? aiConfig.getSystemRule() : "";
-        boolean hasContextPlaceholder = ruleTemplate.contains("{server_context}");
-        boolean hasKbPlaceholder = ruleTemplate.contains("{server.knowledge-base}");
-        String kb = getCompactKnowledgeBase();
-
-        String systemPrompt = ruleTemplate
-                .replace("{listener}", safeBot)
-                .replace("{sender}", safeSender)
-                .replace("{personality}", personality)
-                .replace("{speaking_style}", speakingStyle)
-                .replace("{description}", situation)
-                .replace("{language_hint}", safeLangHint)
-                .replace("{default_language}", safeDetectedLang)
-                .replace("{server_context}", liveContext)
-                .replace("{server.knowledge-base}", kb);
-
-        StringBuilder sb = new StringBuilder(systemPrompt);
-        if (!hasContextPlaceholder && !liveContext.isBlank()) {
-            sb.append("\n\n[LIVE SERVER CONTEXT]\n").append(liveContext);
-        }
-        if (!hasKbPlaceholder && !kb.isBlank()) {
-            sb.append("\n\n[SERVER FACTS (use naturally in casual gamer tone if asked about the server)]\n").append(kb);
-        }
-        sb.append("\n\n[STYLE ADAPTATION]\n- ").append(NATURAL_STYLE_DIRECTIVE);
-        return sb.toString();
+    String buildPlayerToAiSystemPrompt(String botName, String senderName, String detectedLang,
+                                       String langHint, boolean isHelpMode, boolean isPrivateMsg) {
+        return promptBuilder.buildPlayerToAiSystemPrompt(
+                botName, senderName, detectedLang, langHint, isHelpMode, isPrivateMsg,
+                formatLiveServerContext(),
+                isHelpMode ? Collections.emptyList() : antiRepetitionMemory.getRecentGlobalLines(5));
     }
 
     private CompletableFuture<?> executePlayerChatProviderCall(
             Player sender, String botName, String sessionKey, ConversationSession currentSession,
             String systemPrompt, List<AiProviderService.ChatMessage> history, String cleanedUserPrompt,
-            boolean isHelpMode, boolean isPrivateMsg, String helpCacheKey) {
+            boolean isHelpMode, boolean isPrivateMsg, String targetLang, String speakingStyle, String helpCacheKey) {
+        AiDebugTracer.Category category = resolveChatCategory(isHelpMode, isPrivateMsg);
         if (!plugin.isEnabled() || !sender.isOnline() || resolveLiveBot(botName) == null) {
             inFlightRequests.remove(sessionKey);
             return CompletableFuture.completedFuture(null);
@@ -788,52 +789,75 @@ public class AiChatProcessor {
             return providerService.fetchAiResponseAsync(aiConfig, systemPrompt, history, cleanedUserPrompt)
                     .thenAccept(response -> {
                         if (response == null || response.isBlank()) {
-                            DebugLogger.log(plugin.getLogger(),
-                                    "AiChatProcessor: Provider returned empty/null response for %s -> %s (Help=%b, PM=%b).",
-                                    sender.getName(), botName, isHelpMode, isPrivateMsg);
+                            AiDebugTracer.trace(category, logger,
+                                    "Provider returned empty/null response for %s -> %s.", sender.getName(), botName);
                             if (!isHelpMode) {
                                 sendTimeoutMessage(sender, botName, isPrivateMsg, false);
                             }
                             return;
                         }
 
-                        String sanitized = sanitizeOutput(response, isHelpMode);
-                        if (sanitized == null || sanitized.isBlank()) {
-                            DebugLogger.log(plugin.getLogger(),
-                                    "AiChatProcessor: Output filtered/dropped for %s -> %s (Help=%b); suppressing reply.",
-                                    botName, sender.getName(), isHelpMode);
+                        AiOutputSanitizer.SanitizationResult sanResult = outputSanitizer.sanitizeDetailed(
+                                response, aiConfig, botName, speakingStyle, isHelpMode);
+                        if (!sanResult.isAccepted()) {
+                            AiDebugTracer.trace(category, logger,
+                                    "Dropped output for %s -> %s: reason=%s rawLen=%d raw='%s'",
+                                    botName, sender.getName(), sanResult.dropReason(),
+                                    response.length(), AiDebugTracer.truncate(response, 80));
                             return;
                         }
 
-                        if (helpCacheKey != null) {
+                        String sanitized = sanResult.text();
+                        String finalReply = enforceLanguageOnSanitized(
+                                sanitized, targetLang, botName, speakingStyle, isHelpMode, category);
+                        if (finalReply == null || finalReply.isBlank()) {
+                            return;
+                        }
+
+                        AiDebugTracer.trace(category, logger,
+                                "Reply processed bot=%s targetLang=%s rawLen=%d finalLen=%d raw='%s' final='%s'",
+                                botName, targetLang, response.length(), finalReply.length(),
+                                AiDebugTracer.truncate(response, 60), AiDebugTracer.truncate(finalReply, 60));
+
+                        if (!isHelpMode) {
+                            AiAntiRepetitionMemory.CheckResult rep = antiRepetitionMemory.checkAndRecord(botName, finalReply);
+                            if (rep.repetitive()) {
+                                AiDebugTracer.trace(category, logger,
+                                        "Anti-repetition blocked reply bot=%s reason=%s matched='%s' candidate='%s'",
+                                        botName, rep.reason(), AiDebugTracer.truncate(rep.matchedEntry(), 50),
+                                        AiDebugTracer.truncate(finalReply, 50));
+                                return;
+                            }
+                        } else if (helpCacheKey != null) {
                             AiTrafficController tc = getTrafficController();
                             if (tc != null) {
-                                tc.cacheHelpResponse(helpCacheKey, sanitized);
+                                tc.cacheHelpResponse(helpCacheKey, finalReply);
                             }
                         }
 
                         long replyNow = System.currentTimeMillis();
-                        ConversationSession updatedSession = currentSession.withNewTurn(cleanedUserPrompt, sanitized, replyNow);
+                        ConversationSession updatedSession = currentSession.withNewTurn(cleanedUserPrompt, finalReply, replyNow);
                         activeSessions.put(sessionKey, updatedSession);
 
-                        long delayTicks = calculateTypingDelayTicks(sanitized);
+                        long delayTicks = calculateTypingDelayTicks(finalReply);
+                        final String replyToSend = finalReply;
 
                         runLaterOnMainThread(() -> {
                             Player liveBot = resolveLiveBot(botName);
                             if (!sender.isOnline() || liveBot == null) {
-                                DebugLogger.log(plugin.getLogger(),
-                                        "AiChatProcessor: Skipped dispatch for %s -> %s (sender or bot went offline during typing delay).",
+                                AiDebugTracer.trace(category, logger,
+                                        "Skipped dispatch %s -> %s (went offline during typing delay).",
                                         botName, sender.getName());
                                 return;
                             }
-                            dispatchBotReply(sender, liveBot, sanitized, isPrivateMsg, isHelpMode);
+                            dispatchBotReply(sender, liveBot, replyToSend, isPrivateMsg, isHelpMode);
                             if (!isPrivateMsg) {
-                                recordBotPublicChat(liveBot.getName(), sanitized);
+                                recordBotPublicChat(liveBot.getName(), replyToSend);
                             }
                         }, delayTicks);
                     })
                     .exceptionally(ex -> {
-                        DebugLogger.log(plugin.getLogger(), "AiChatProcessor: AI completion failed for %s: %s", botName, ex.getMessage());
+                        AiDebugTracer.trace(category, logger, "AI completion failed for %s: %s", botName, ex.getMessage());
                         if (!isHelpMode) {
                             sendTimeoutMessage(sender, botName, isPrivateMsg, false);
                         }
@@ -850,11 +874,6 @@ public class AiChatProcessor {
     // MODE A2: GENERAL / OPEN PLAYER CHAT REACTIONS (1-CALL STRUCTURED JSON)
     // =========================================================================
 
-    /**
-     * Evaluates an unmentioned open public chat message from a real player (e.g. "hôm nay mọi người thế nào",
-     * "sao để mua rank", "ai đi mine chung k?") and dispatches 1–k bots reacting naturally via a single
-     * structured JSON API call.
-     */
     public void processGeneralPlayerChatAsync(Player sender, String message) {
         if (sender == null || message == null || message.isBlank() || !plugin.isEnabled()) {
             return;
@@ -866,13 +885,14 @@ public class AiChatProcessor {
 
         String trimmed = message.trim();
         if (trimmed.length() > aiConfig.getMaxInputLength()) {
-            DebugLogger.log(plugin.getLogger(), "AiChatProcessor: Skipped general chat from %s (length %d > max %d).",
+            AiDebugTracer.trace(AiDebugTracer.Category.CHAT_GENERAL, logger,
+                    "Skipped general chat from %s (length %d > max %d).",
                     sender.getName(), trimmed.length(), aiConfig.getMaxInputLength());
             return;
         }
         if (aiConfig.isAbortApiOnViolation() && isInputBlocked(trimmed, sender)) {
-            DebugLogger.log(plugin.getLogger(), "AiChatProcessor: Blocked general chat from %s (matched input-blacklist).",
-                    sender.getName());
+            AiDebugTracer.trace(AiDebugTracer.Category.CHAT_GENERAL, logger,
+                    "Blocked general chat from %s (matched input-blacklist).", sender.getName());
             return;
         }
 
@@ -897,8 +917,6 @@ public class AiChatProcessor {
 
         long now = System.currentTimeMillis();
         if (now < generalChatCooldownUntil.get()) {
-            DebugLogger.logFine(plugin.getLogger(), "AiChatProcessor: Skipped general chat from %s (cooldown active).",
-                    sender.getName());
             return;
         }
 
@@ -925,8 +943,8 @@ public class AiChatProcessor {
                 ? aiConfig.getGeneralChatQuestionChance()
                 : aiConfig.getGeneralChatResponseChance();
         if (chance <= 0.0 || (chance < 1.0 && ThreadLocalRandom.current().nextDouble() > chance)) {
-            DebugLogger.log(plugin.getLogger(),
-                    "AiChatProcessor: Skipped general chat from %s (question=%b, chance=%.2f roll failed).",
+            AiDebugTracer.trace(AiDebugTracer.Category.CHAT_GENERAL, logger,
+                    "Skipped general chat from %s (question=%b, chance=%.2f roll failed).",
                     sender.getName(), question, chance);
             return;
         }
@@ -941,15 +959,17 @@ public class AiChatProcessor {
         List<String> selectedBots = new ArrayList<>(eligibleBots.subList(0, Math.min(respondersTarget, eligibleBots.size())));
 
         if (!acquireGeneralChatInFlight(now)) {
-            DebugLogger.logFine(plugin.getLogger(), "AiChatProcessor: Skipped general chat from %s (another general-chat call in-flight).",
-                    sender.getName());
             return;
         }
 
         boolean dispatched = false;
         try {
-            String detectedLang = resolveLanguage(combinedMessage);
-            String langHint = aiConfig.getLanguageHint(detectedLang);
+            String targetLang = resolveLanguage(combinedMessage);
+            AiDebugTracer.trace(AiDebugTracer.Category.LANG, logger,
+                    "mode=CHAT_GENERAL sender=%s bots=%s resolved targetLang=%s",
+                    sender.getName(), selectedBots, targetLang);
+
+            String langHint = aiConfig.getLanguageHint(targetLang);
             Range staggerRange = aiConfig.getGeneralChatStaggerDelay();
             if (staggerRange == null) {
                 staggerRange = new Range(2.0, 5.0);
@@ -957,12 +977,17 @@ public class AiChatProcessor {
             int minDelay = Math.max(1, (int) Math.floor(staggerRange.getMin()));
             int maxDelay = Math.max(minDelay, (int) Math.ceil(staggerRange.getMax()));
 
-            String systemPrompt = buildGeneralChatSystemPrompt(sender.getName(), selectedBots, detectedLang, langHint, minDelay, maxDelay);
+            String systemPrompt = buildGeneralChatSystemPrompt(sender.getName(), selectedBots, targetLang, langHint, minDelay, maxDelay);
             String userPrompt = buildGeneralChatUserPrompt(sender.getName(), combinedMessage);
+
+            AiDebugTracer.trace(AiDebugTracer.Category.CHAT_GENERAL, logger,
+                    "Submitting general chat sender=%s bots=%s targetLang=%s msgPreview='%s'",
+                    sender.getName(), selectedBots, targetLang, AiDebugTracer.truncate(combinedMessage, 80));
 
             UUID senderUuid = sender.getUniqueId();
             final int finalMinDelay = minDelay;
             final int finalMaxDelay = maxDelay;
+            final String finalTargetLang = targetLang;
 
             Supplier<CompletableFuture<?>> asyncWork = () -> {
                 if (!plugin.isEnabled() || !sender.isOnline()) {
@@ -975,18 +1000,20 @@ public class AiChatProcessor {
                             .thenAccept(raw -> {
                                 List<ScriptedLine> lines = parseScriptedDialogue(raw, selectedBots, finalMinDelay, finalMaxDelay);
                                 if (lines.isEmpty()) {
-                                    DebugLogger.log(plugin.getLogger(),
-                                            "AiChatProcessor: General chat returned no valid scripted lines for %s.",
-                                            sender.getName());
+                                    AiDebugTracer.trace(AiDebugTracer.Category.CHAT_GENERAL, logger,
+                                            "General chat returned no valid scripted lines for %s.", sender.getName());
                                     return;
                                 }
                                 int maxLines = Math.min(lines.size(), selectedBots.size());
-                                scheduleGeneralChatReplies(sender, senderUuid, combinedMessage, lines.subList(0, maxLines));
+                                List<ScriptedLine> readyLines = prepareValidatedScriptedLines(
+                                        lines.subList(0, maxLines), finalTargetLang, AiDebugTracer.Category.CHAT_GENERAL);
+                                if (!readyLines.isEmpty()) {
+                                    scheduleGeneralChatReplies(sender, senderUuid, combinedMessage, readyLines);
+                                }
                             })
                             .exceptionally(ex -> {
-                                DebugLogger.log(plugin.getLogger(),
-                                        "AiChatProcessor: General chat provider call failed for %s: %s",
-                                        sender.getName(), ex.getMessage());
+                                AiDebugTracer.trace(AiDebugTracer.Category.CHAT_GENERAL, logger,
+                                        "General chat provider call failed for %s: %s", sender.getName(), ex.getMessage());
                                 return null;
                             })
                             .whenComplete((ignored, error) -> generalChatInFlightSince.set(0L));
@@ -1006,9 +1033,8 @@ public class AiChatProcessor {
                     generalChatCooldownUntil.set(now + cooldownMs);
                     dispatched = true;
                 } else {
-                    DebugLogger.log(plugin.getLogger(),
-                            "AiChatProcessor: General chat skipped for %s (traffic result=%s).",
-                            sender.getName(), decision.result());
+                    AiDebugTracer.trace(AiDebugTracer.Category.CHAT_GENERAL, logger,
+                            "General chat skipped for %s (traffic result=%s).", sender.getName(), decision.result());
                 }
             } else {
                 long cooldownMs = Math.max(0L, aiConfig.getGeneralChatCooldownMs());
@@ -1041,7 +1067,7 @@ public class AiChatProcessor {
                 if (liveBot == null) {
                     return;
                 }
-                String safeMsg = sanitizeScriptedMessage(line.message());
+                String safeMsg = sanitizeForPublicBotChat(line.message());
                 if (safeMsg == null || safeMsg.isBlank()) {
                     return;
                 }
@@ -1049,7 +1075,6 @@ public class AiChatProcessor {
                 broadcastBotMessage(liveBot, safeMsg);
                 recordBotPublicChat(liveBot.getName(), safeMsg);
 
-                // Seed/update player's active session with the responder so natural follow-ups work immediately.
                 if (sender.isOnline()) {
                     long replyNow = System.currentTimeMillis();
                     String botLower = liveBot.getName().toLowerCase(Locale.ROOT);
@@ -1060,8 +1085,9 @@ public class AiChatProcessor {
                     }
                     activeSessions.put(sessionKey, base.withNewTurn(userMessage, safeMsg, replyNow));
                 }
-                DebugLogger.log(plugin.getLogger(), "AiChatProcessor: General chat reply from %s to %s: '%s'",
-                        liveBot.getName(), sender.getName(), safeMsg);
+                AiDebugTracer.trace(AiDebugTracer.Category.CHAT_GENERAL, logger,
+                        "Dispatched general reply bot=%s to=%s msg='%s'",
+                        liveBot.getName(), sender.getName(), AiDebugTracer.truncate(safeMsg, 80));
             }, scheduledTicks);
         }
     }
@@ -1069,53 +1095,13 @@ public class AiChatProcessor {
     String buildGeneralChatSystemPrompt(String senderName, List<String> selectedBots,
                                         String detectedLang, String langHint,
                                         int minDelaySec, int maxDelaySec) {
-        StringBuilder sb = new StringBuilder();
-        sb.append("[ROLE] You are directing ").append(selectedBots.size())
-                .append(" real human Minecraft players reacting casually in public server chat to ")
-                .append(senderName).append(".\n");
-
-        sb.append("[RESPONDERS]\n");
-        for (String botName : selectedBots) {
-            var profile = personalityManager.getProfile(botName);
-            sb.append("- ").append(botName)
-                    .append(" | vibe: ").append(profile.personality())
-                    .append(" | style: ").append(profile.speakingStyle())
-                    .append(" | doing: ").append(profile.currentSituation())
-                    .append('\n');
-        }
-
-        String liveContext = formatLiveServerContext();
-        if (!liveContext.isBlank()) {
-            sb.append("\n[BACKGROUND CHAT CONTEXT — DO NOT answer old topics]\n").append(liveContext).append('\n');
-        }
-
-        String kb = getCompactKnowledgeBase();
-        if (!kb.isBlank()) {
-            sb.append("\n[SERVER FACTS (use naturally in casual gamer slang if player asks about the server)]\n")
-                    .append(kb).append('\n');
-        }
-
-        sb.append("\n[LANGUAGE MANDATE]\n")
-                .append("- Reply ONLY to [CURRENT PLAYER MESSAGE TO REPLY TO NOW] in that exact message's language (detected: ")
-                .append(detectedLang).append(").\n")
-                .append("- Style hint: ").append(langHint).append('\n')
-                .append("- ").append(NATURAL_STYLE_DIRECTIVE).append('\n')
-                .append("\n[RULES]\n")
-                .append("- Focus strictly on [CURRENT PLAYER MESSAGE TO REPLY TO NOW] from ").append(senderName)
-                .append(" — do NOT reply to older messages or unrelated topics from [BACKGROUND CHAT CONTEXT — DO NOT answer old topics].\n")
-                .append("- 1 to ").append(selectedBots.size())
-                .append(" short authentic Minecraft chat lines (3-15 words each). Never admit being AI/bots.\n")
-                .append("- Use ONLY exact responder names listed above. Never start messages with '/' or color codes.\n")
-                .append("- Output ONLY a raw JSON array with NO explanation: ")
-                .append("[{\"bot\":\"<name>\",\"message\":\"<reply>\",\"delay\":<int ")
-                .append(minDelaySec).append("-").append(maxDelaySec).append(">}]");
-        return sb.toString();
+        return promptBuilder.buildGeneralChatSystemPrompt(
+                senderName, selectedBots, detectedLang, langHint, minDelaySec, maxDelaySec,
+                formatLiveServerContext(), antiRepetitionMemory.getRecentGlobalLines(5));
     }
 
     static String buildGeneralChatUserPrompt(String senderName, String combinedMessage) {
-        return "[CURRENT PLAYER MESSAGE TO REPLY TO NOW]\n"
-                + senderName + ": " + combinedMessage
-                + "\n\nReply ONLY to [CURRENT PLAYER MESSAGE TO REPLY TO NOW] in that exact message's language.";
+        return AiPromptBuilder.buildGeneralChatUserPrompt(senderName, combinedMessage);
     }
 
     private boolean acquireGeneralChatInFlight(long now) {
@@ -1134,21 +1120,18 @@ public class AiChatProcessor {
     // MODE B: CONTEXT-AWARE MULTI-PAIR / GROUP AI-TO-AI CONVERSATION DIRECTOR
     // =========================================================================
 
-    /**
-     * Triggers one or more concurrent ambient AI-to-AI group conversations using live server context
-     * and 1 structured JSON API call per group, routed through {@link AiTrafficController} at
-     * {@link AiTrafficController.Priority#AMBIENT}.
-     */
     public void triggerAiToAiConversations() {
         if (!plugin.isEnabled() || aiConfig == null || !aiConfig.isEnabled()
                 || !aiConfig.isAiToAiEnabled() || !aiConfig.isInActiveHours()) {
-            DebugLogger.log(plugin.getLogger(), "AiToAi: Skipped trigger (disabled or outside active hours).");
+            AiDebugTracer.trace(AiDebugTracer.Category.CHAT_BOT2BOT, logger,
+                    "Skipped trigger (disabled or outside active hours).");
             return;
         }
 
         List<String> eligible = collectEligibleOnlineBots(null);
         if (eligible.size() < 2) {
-            DebugLogger.log(plugin.getLogger(), "AiToAi: Skipped trigger (only %d available non-busy bots).", eligible.size());
+            AiDebugTracer.trace(AiDebugTracer.Category.CHAT_BOT2BOT, logger,
+                    "Skipped trigger (only %d available non-busy bots).", eligible.size());
             return;
         }
 
@@ -1164,7 +1147,6 @@ public class AiChatProcessor {
             }
             int targetParticipants = Math.max(2, aiConfig.getAiToAiParticipantsPerGroup());
             int count = Math.min(targetParticipants, remaining);
-            // Prevent stranding 1 leftover bot when another concurrent group is desired
             if (g + 1 < groupCount && remaining - count == 1 && count > 2) {
                 count = remaining - 2;
             }
@@ -1180,21 +1162,18 @@ public class AiChatProcessor {
         }
     }
 
-    /**
-     * Backwards-compatible entrypoint initiating an autonomous conversation between two specific bots.
-     * Delegates to the upgraded 1-call context-aware JSON dialogue engine.
-     */
     public void processAiToAiInitiationAsync(Player botA, Player botB) {
         if (!plugin.isEnabled() || !isBotActive(botA) || !isBotActive(botB)) {
             return;
         }
         if (!aiConfig.isEnabled() || !aiConfig.isInActiveHours() || !aiConfig.isAiToAiEnabled()) {
-            DebugLogger.log(plugin.getLogger(), "AiToAi: Skipped initiation (disabled or outside active hours).");
+            AiDebugTracer.trace(AiDebugTracer.Category.CHAT_BOT2BOT, logger,
+                    "Skipped initiation (disabled or outside active hours).");
             return;
         }
         if (aiConfig.isAnswerInSameWorld() && !botA.getWorld().equals(botB.getWorld())) {
-            DebugLogger.log(plugin.getLogger(), "AiToAi: Skipped initiation (%s and %s in different worlds).",
-                    botA.getName(), botB.getName());
+            AiDebugTracer.trace(AiDebugTracer.Category.CHAT_BOT2BOT, logger,
+                    "Skipped initiation (%s and %s in different worlds).", botA.getName(), botB.getName());
             return;
         }
 
@@ -1206,8 +1185,8 @@ public class AiChatProcessor {
 
         List<String> pair = List.of(botAName, botBName);
         if (!acquireAiToAiGroup(pair)) {
-            DebugLogger.log(plugin.getLogger(), "AiToAi: Skipped initiation (%s or %s already in an AI-to-AI dialogue).",
-                    botAName, botBName);
+            AiDebugTracer.trace(AiDebugTracer.Category.CHAT_BOT2BOT, logger,
+                    "Skipped initiation (%s or %s already in an AI-to-AI dialogue).", botAName, botBName);
             return;
         }
 
@@ -1233,6 +1212,9 @@ public class AiChatProcessor {
             ServerContextTracker tracker = getContextTracker();
             ServerContextTracker.ServerContextSnapshot snapshot = (tracker != null) ? tracker.getSnapshot() : null;
             String targetLang = resolveAmbientLanguage(snapshot);
+            AiDebugTracer.trace(AiDebugTracer.Category.LANG, logger,
+                    "mode=CHAT_BOT2BOT bots=%s resolved targetLang=%s", groupBots, targetLang);
+
             String langHint = aiConfig.getLanguageHint(targetLang);
             String contextBlock = (aiConfig.isAiToAiContextAware() && tracker != null && snapshot != null)
                     ? tracker.formatForPrompt(snapshot)
@@ -1247,6 +1229,7 @@ public class AiChatProcessor {
             final int finalMinDelay = minDelay;
             final int finalMaxDelay = maxDelay;
             final int finalMaxLines = Math.max(lineCount + 2, 6);
+            final String finalTargetLang = targetLang;
 
             Supplier<CompletableFuture<?>> asyncWork = () -> {
                 if (!plugin.isEnabled() || !aiConfig.isEnabled() || !aiConfig.isAiToAiEnabled() || !aiConfig.isInActiveHours()) {
@@ -1259,19 +1242,25 @@ public class AiChatProcessor {
                             .thenAccept(raw -> {
                                 List<ScriptedLine> lines = parseScriptedDialogue(raw, groupBots, finalMinDelay, finalMaxDelay);
                                 if (lines.isEmpty()) {
-                                    DebugLogger.log(plugin.getLogger(),
-                                            "AiToAi: Provider returned no valid dialogue lines for group %s.", groupBots);
+                                    AiDebugTracer.trace(AiDebugTracer.Category.CHAT_BOT2BOT, logger,
+                                            "Provider returned no valid dialogue lines for group %s.", groupBots);
                                     releaseAiToAiGroup(groupLower);
                                     return;
                                 }
                                 List<ScriptedLine> bounded = lines.size() > finalMaxLines
                                         ? lines.subList(0, finalMaxLines)
                                         : lines;
-                                scheduleAiToAiPlayback(bounded, groupLower, groupIndex);
+                                List<ScriptedLine> readyLines = prepareValidatedScriptedLines(
+                                        bounded, finalTargetLang, AiDebugTracer.Category.CHAT_BOT2BOT);
+                                if (readyLines.isEmpty()) {
+                                    releaseAiToAiGroup(groupLower);
+                                    return;
+                                }
+                                scheduleAiToAiPlayback(readyLines, groupLower, groupIndex);
                             })
                             .exceptionally(ex -> {
-                                DebugLogger.log(plugin.getLogger(),
-                                        "AiToAi: Group %s generation failed: %s", groupBots, ex.getMessage());
+                                AiDebugTracer.trace(AiDebugTracer.Category.CHAT_BOT2BOT, logger,
+                                        "Group %s generation failed: %s", groupBots, ex.getMessage());
                                 releaseAiToAiGroup(groupLower);
                                 return null;
                             });
@@ -1289,12 +1278,12 @@ public class AiChatProcessor {
                         || decision.result() == AiTrafficController.SubmitResult.QUEUED) {
                     dispatched = true;
                     recordAiToAiSpeakers(groupBots);
-                    DebugLogger.log(plugin.getLogger(),
-                            "AiToAi: Scheduled group %s (%d lines, lang=%s, status=%s).",
-                            groupBots, lineCount, targetLang, decision.result());
+                    AiDebugTracer.trace(AiDebugTracer.Category.CHAT_BOT2BOT, logger,
+                            "Scheduled group %s lines=%d lang=%s topic='%s' status=%s",
+                            groupBots, lineCount, targetLang, AiDebugTracer.truncate(topic, 50), decision.result());
                 } else {
-                    DebugLogger.log(plugin.getLogger(),
-                            "AiToAi: Skipped group %s (traffic result=%s).", groupBots, decision.result());
+                    AiDebugTracer.trace(AiDebugTracer.Category.CHAT_BOT2BOT, logger,
+                            "Skipped group %s (traffic result=%s).", groupBots, decision.result());
                 }
             } else {
                 recordAiToAiSpeakers(groupBots);
@@ -1332,13 +1321,14 @@ public class AiChatProcessor {
                     if (liveBot == null) {
                         return;
                     }
-                    String safeMsg = sanitizeScriptedMessage(line.message());
+                    String safeMsg = sanitizeForPublicBotChat(line.message());
                     if (safeMsg == null || safeMsg.isBlank()) {
                         return;
                     }
                     broadcastBotMessage(liveBot, safeMsg);
                     recordBotPublicChat(liveBot.getName(), safeMsg);
-                    DebugLogger.log(plugin.getLogger(), "AiToAi: %s said '%s'", liveBot.getName(), safeMsg);
+                    AiDebugTracer.trace(AiDebugTracer.Category.CHAT_BOT2BOT, logger,
+                            "Dispatched bot=%s msg='%s'", liveBot.getName(), AiDebugTracer.truncate(safeMsg, 80));
                 } finally {
                     if (remainingLines.decrementAndGet() <= 0) {
                         releaseAiToAiGroup(groupLower);
@@ -1352,6 +1342,78 @@ public class AiChatProcessor {
                 }
             }
         }
+    }
+
+    List<ScriptedLine> prepareValidatedScriptedLines(List<ScriptedLine> rawLines,
+                                                     String targetLang,
+                                                     AiDebugTracer.Category category) {
+        if (rawLines == null || rawLines.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<ScriptedLine> validated = new ArrayList<>(rawLines.size());
+        for (ScriptedLine line : rawLines) {
+            if (line == null || line.botName() == null || line.message() == null) {
+                continue;
+            }
+            AiPersonalityManager.BotProfile profile = getPersonaProfile(null, line.botName());
+            String style = (profile != null) ? profile.speakingStyle() : "";
+
+            AiOutputSanitizer.SanitizationResult san = outputSanitizer.sanitizeDetailed(
+                    line.message(), aiConfig, line.botName(), style, false);
+            if (!san.isAccepted()) {
+                AiDebugTracer.trace(category, logger,
+                        "Dropped scripted line bot=%s reason=%s raw='%s'",
+                        line.botName(), san.dropReason(), AiDebugTracer.truncate(line.message(), 60));
+                continue;
+            }
+
+            String enforced = enforceLanguageOnSanitized(
+                    san.text(), targetLang, line.botName(), style, false, category);
+            String publicSafe = sanitizeForPublicBotChat(enforced);
+            if (publicSafe == null || publicSafe.isBlank()) {
+                continue;
+            }
+
+            AiAntiRepetitionMemory.CheckResult rep = antiRepetitionMemory.checkAndRecord(line.botName(), publicSafe);
+            if (rep.repetitive()) {
+                AiDebugTracer.trace(category, logger,
+                        "Anti-repetition blocked scripted line bot=%s reason=%s matched='%s' candidate='%s'",
+                        line.botName(), rep.reason(), AiDebugTracer.truncate(rep.matchedEntry(), 50),
+                        AiDebugTracer.truncate(publicSafe, 50));
+                continue;
+            }
+
+            AiDebugTracer.trace(category, logger,
+                    "Accepted scripted line bot=%s targetLang=%s rawLen=%d finalLen=%d msg='%s'",
+                    line.botName(), targetLang, line.message().length(), publicSafe.length(),
+                    AiDebugTracer.truncate(publicSafe, 60));
+            validated.add(new ScriptedLine(line.botName(), publicSafe, line.delaySeconds()));
+        }
+        return validated;
+    }
+
+    private String enforceLanguageOnSanitized(String sanitized, String targetLang,
+                                              String botName, String speakingStyle,
+                                              boolean isHelpMode, AiDebugTracer.Category category) {
+        if (sanitized == null || sanitized.isBlank()) {
+            return null;
+        }
+        if (languageService == null || targetLang == null || targetLang.isBlank()) {
+            return sanitized;
+        }
+        String ensured = languageService.ensureTargetLanguage(sanitized, targetLang);
+        if (ensured == null || ensured.isBlank()) {
+            return sanitized;
+        }
+        if (!ensured.equals(sanitized)) {
+            AiDebugTracer.trace(AiDebugTracer.Category.LANG, logger,
+                    "mode=%s bot=%s enforced targetLang=%s '%s' -> '%s'",
+                    category.name(), botName, targetLang,
+                    AiDebugTracer.truncate(sanitized, 50), AiDebugTracer.truncate(ensured, 50));
+            String reSanitized = outputSanitizer.sanitizeOutput(ensured, aiConfig, botName, speakingStyle, isHelpMode);
+            return (reSanitized != null && !reSanitized.isBlank()) ? reSanitized : ensured;
+        }
+        return sanitized;
     }
 
     String selectNextAiToAiTopic() {
@@ -1422,53 +1484,16 @@ public class AiChatProcessor {
     String buildAiToAiDirectorPrompt(List<String> participants, int lineCount,
                                      String targetLang, String langHint, String contextBlock,
                                      String topic, int minDelaySec, int maxDelaySec) {
-        StringBuilder sb = new StringBuilder();
-        sb.append("[ROLE] You are directing an organic, casual Minecraft multiplayer chat between ")
-                .append(participants.size()).append(" real human players.\n");
-
-        sb.append("[PARTICIPANTS]\n");
-        for (String botName : participants) {
-            var profile = personalityManager.getProfile(botName);
-            sb.append("- ").append(botName)
-                    .append(" | vibe: ").append(profile.personality())
-                    .append(" | style: ").append(profile.speakingStyle())
-                    .append(" | doing: ").append(profile.currentSituation())
-                    .append('\n');
-        }
-
-        if (topic != null && !topic.isBlank()) {
-            sb.append("\n[SUGGESTED FRESH TOPIC]\n- ").append(topic).append('\n');
-        }
-
-        if (contextBlock != null && !contextBlock.isBlank()) {
-            sb.append("\n[AMBIENT SERVER CONTEXT — world/time/events only; do NOT recycle old bot chat topics]\n")
-                    .append(contextBlock).append('\n');
-        }
-
-        sb.append("\n[LANGUAGE DIRECTIVE]\n")
-                .append("- Language: ").append(targetLang).append('\n')
-                .append("- Slang hint: ").append(langHint).append('\n')
-                .append("- ").append(NATURAL_STYLE_DIRECTIVE).append('\n')
-                .append("\n[TASK & RULES]\n")
-                .append("- Write exactly ").append(lineCount)
-                .append(" short, natural back-and-forth public chat lines among ONLY the participants listed above.\n")
-                .append("- Start a FRESH conversation about this topic — do NOT repeat recent chat topics (like villager trading) unless directly reacting to a real player or brand-new advancement/death event!\n")
-                .append("- Each line should be 3-15 words, casual gamer typing, alternating speakers naturally.\n")
-                .append("- Never admit being AI/bots. Never start lines with '/' or Minecraft color codes.\n")
-                .append("- Output ONLY a raw JSON array with NO markdown or extra text: ")
-                .append("[{\"bot\":\"<exact name>\",\"message\":\"<chat line>\",\"delay\":<int ")
-                .append(minDelaySec).append("-").append(maxDelaySec).append(">}]");
-        return sb.toString();
+        return promptBuilder.buildAiToAiDirectorPrompt(
+                participants, lineCount, targetLang, langHint, contextBlock,
+                topic, minDelaySec, maxDelaySec, antiRepetitionMemory.getRecentGlobalLines(5));
     }
 
     String resolveAmbientLanguage(ServerContextTracker.ServerContextSnapshot snapshot) {
-        if ("auto".equalsIgnoreCase(aiConfig.getLangMode())
-                && snapshot != null
-                && snapshot.inferredLanguage() != null
-                && !snapshot.inferredLanguage().isBlank()) {
-            return snapshot.inferredLanguage().trim().toLowerCase(Locale.ROOT);
-        }
-        return aiConfig.getDefaultLanguage();
+        String recentContextLang = (snapshot != null && snapshot.inferredLanguage() != null)
+                ? snapshot.inferredLanguage()
+                : "";
+        return languageService.resolveTargetLanguage("", recentContextLang);
     }
 
     private List<String> collectEligibleOnlineBots(Player spatialAnchor) {
@@ -1505,21 +1530,24 @@ public class AiChatProcessor {
 
     private boolean passesSpatialCheck(Player sender, Player bot) {
         if (aiConfig.isAnswerInSameWorld() && !sender.getWorld().equals(bot.getWorld())) {
-            DebugLogger.log(plugin.getLogger(), "AiChatProcessor: Skipped %s -> %s (different worlds: %s vs %s).",
+            AiDebugTracer.trace(AiDebugTracer.Category.CHAT_PLAYER, logger,
+                    "Skipped %s -> %s (different worlds: %s vs %s).",
                     sender.getName(), bot.getName(), sender.getWorld().getName(), bot.getWorld().getName());
             return false;
         }
         int maxDistance = aiConfig.getMaxHearingDistance();
         if (maxDistance > 0) {
             if (!sender.getWorld().equals(bot.getWorld())) {
-                DebugLogger.log(plugin.getLogger(), "AiChatProcessor: Skipped %s -> %s (different worlds for hearing distance).",
+                AiDebugTracer.trace(AiDebugTracer.Category.CHAT_PLAYER, logger,
+                        "Skipped %s -> %s (different worlds for hearing distance).",
                         sender.getName(), bot.getName());
                 return false;
             }
             Location senderLoc = sender.getLocation();
             Location botLoc = bot.getLocation();
             if (senderLoc.distanceSquared(botLoc) > ((long) maxDistance * maxDistance)) {
-                DebugLogger.log(plugin.getLogger(), "AiChatProcessor: Skipped %s -> %s (exceeded max-hearing-distance=%d).",
+                AiDebugTracer.trace(AiDebugTracer.Category.CHAT_PLAYER, logger,
+                        "Skipped %s -> %s (exceeded max-hearing-distance=%d).",
                         sender.getName(), bot.getName(), maxDistance);
                 return false;
             }
@@ -1551,276 +1579,21 @@ public class AiChatProcessor {
     }
 
     // =========================================================================
-    // STRUCTURED SCRIPTED DIALOGUE PARSER & QUESTION CLASSIFIER
+    // DELEGATED PARSING, CLASSIFICATION & LANGUAGE RESOLUTION
     // =========================================================================
 
-    /**
-     * Parses structured multi-bot dialogue output from an LLM with high resilience:
-     * <ol>
-     *   <li>Extracts JSON array (even inside markdown fences, prose wrappers, or wrapper objects).</li>
-     *   <li>Recovers complete JSON objects if an array was truncated mid-stream.</li>
-     *   <li>Falls back to {@code BotName: message} plain-text lines.</li>
-     *   <li>Matches bot names case-insensitively to canonical allowed names, drops unknown bots,
-     *       and clamps all delays into {@code [minDelaySec, maxDelaySec]}.</li>
-     * </ol>
-     */
     static List<ScriptedLine> parseScriptedDialogue(String raw, List<String> allowedBots, int minDelaySec, int maxDelaySec) {
-        if (raw == null || raw.isBlank() || allowedBots == null || allowedBots.isEmpty()) {
+        List<AiDialogueParser.DialogueLine> parsed = AiDialogueParser.parse(raw, allowedBots, minDelaySec, maxDelaySec);
+        if (parsed.isEmpty()) {
             return Collections.emptyList();
         }
-
-        int minDelay = Math.max(0, Math.min(minDelaySec, maxDelaySec));
-        int maxDelay = Math.max(minDelay, Math.max(minDelaySec, maxDelaySec));
-
-        Map<String, String> canonicalBots = new LinkedHashMap<>();
-        for (String bot : allowedBots) {
-            if (bot != null && !bot.isBlank()) {
-                String trimmed = bot.trim();
-                canonicalBots.put(trimmed.toLowerCase(Locale.ROOT), trimmed);
-            }
+        List<ScriptedLine> mapped = new ArrayList<>(parsed.size());
+        for (AiDialogueParser.DialogueLine line : parsed) {
+            mapped.add(new ScriptedLine(line.botName(), line.message(), line.delaySeconds()));
         }
-        if (canonicalBots.isEmpty()) {
-            return Collections.emptyList();
-        }
-
-        String candidate = stripMarkdownFence(raw).trim();
-
-        // 1. Try JSON array / wrapper object parse
-        List<ScriptedLine> parsedJson = tryParseJsonDialogue(candidate, canonicalBots, minDelay, maxDelay);
-        if (!parsedJson.isEmpty()) {
-            return Collections.unmodifiableList(parsedJson);
-        }
-
-        // 2. Try recovering individual complete {...} JSON objects (handles truncated arrays)
-        List<ScriptedLine> recoveredObjects = tryRecoverJsonObjects(candidate, canonicalBots, minDelay, maxDelay);
-        if (!recoveredObjects.isEmpty()) {
-            return Collections.unmodifiableList(recoveredObjects);
-        }
-
-        // 3. Fallback to "BotName: message" lines
-        List<ScriptedLine> parsedLines = parseColonSeparatedLines(candidate, canonicalBots, minDelay, maxDelay);
-        return Collections.unmodifiableList(parsedLines);
+        return Collections.unmodifiableList(mapped);
     }
 
-    private static String stripMarkdownFence(String raw) {
-        Matcher matcher = MARKDOWN_FENCE_PATTERN.matcher(raw);
-        if (matcher.find()) {
-            return matcher.group(1);
-        }
-        return raw;
-    }
-
-    private static List<ScriptedLine> tryParseJsonDialogue(String text, Map<String, String> canonicalBots,
-                                                           int minDelay, int maxDelay) {
-        JsonArray array = extractJsonArray(text);
-        if (array == null || array.isEmpty()) {
-            return Collections.emptyList();
-        }
-
-        List<ScriptedLine> lines = new ArrayList<>(array.size());
-        for (JsonElement element : array) {
-            ScriptedLine line = parseJsonDialogueObject(element, canonicalBots, minDelay, maxDelay);
-            if (line != null) {
-                lines.add(line);
-            }
-        }
-        return lines;
-    }
-
-    private static JsonArray extractJsonArray(String text) {
-        // Direct parse first (handles raw array or wrapper object like {"dialogue":[...]})
-        try {
-            JsonElement root = JsonParser.parseString(text);
-            if (root.isJsonArray()) {
-                return root.getAsJsonArray();
-            }
-            if (root.isJsonObject()) {
-                JsonObject obj = root.getAsJsonObject();
-                for (Map.Entry<String, JsonElement> entry : obj.entrySet()) {
-                    if (entry.getValue() != null && entry.getValue().isJsonArray()) {
-                        return entry.getValue().getAsJsonArray();
-                    }
-                }
-            }
-        } catch (Exception ignored) {
-            // Fall through to bracket slicing
-        }
-
-        int firstBracket = text.indexOf('[');
-        int lastBracket = text.lastIndexOf(']');
-        if (firstBracket >= 0 && lastBracket > firstBracket) {
-            String slice = text.substring(firstBracket, lastBracket + 1);
-            try {
-                JsonElement sliced = JsonParser.parseString(slice);
-                if (sliced.isJsonArray()) {
-                    return sliced.getAsJsonArray();
-                }
-            } catch (Exception ignored) {
-                // Fall through to object recovery
-            }
-        }
-        return null;
-    }
-
-    private static List<ScriptedLine> tryRecoverJsonObjects(String text, Map<String, String> canonicalBots,
-                                                            int minDelay, int maxDelay) {
-        List<ScriptedLine> lines = new ArrayList<>();
-        boolean inString = false;
-        boolean escaped = false;
-        int depth = 0;
-        int objStart = -1;
-
-        for (int i = 0; i < text.length(); i++) {
-            char c = text.charAt(i);
-            if (escaped) {
-                escaped = false;
-                continue;
-            }
-            if (c == '\\' && inString) {
-                escaped = true;
-                continue;
-            }
-            if (c == '"') {
-                inString = !inString;
-                continue;
-            }
-            if (inString) {
-                continue;
-            }
-            if (c == '{') {
-                if (depth == 0) {
-                    objStart = i;
-                }
-                depth++;
-            } else if (c == '}') {
-                if (depth > 0) {
-                    depth--;
-                    if (depth == 0 && objStart >= 0) {
-                        String objSlice = text.substring(objStart, i + 1);
-                        try {
-                            JsonElement el = JsonParser.parseString(objSlice);
-                            ScriptedLine line = parseJsonDialogueObject(el, canonicalBots, minDelay, maxDelay);
-                            if (line != null) {
-                                lines.add(line);
-                            }
-                        } catch (Exception ignored) {
-                            // Skip malformed chunk
-                        }
-                        objStart = -1;
-                    }
-                }
-            }
-        }
-        return lines;
-    }
-
-    private static ScriptedLine parseJsonDialogueObject(JsonElement element, Map<String, String> canonicalBots,
-                                                        int minDelay, int maxDelay) {
-        if (element == null || !element.isJsonObject()) {
-            return null;
-        }
-        JsonObject obj = element.getAsJsonObject();
-
-        String rawBot = getFirstString(obj, "bot", "speaker", "name", "player");
-        String canonicalBot = matchCanonicalBot(rawBot, canonicalBots);
-        if (canonicalBot == null) {
-            return null;
-        }
-
-        String rawMessage = getFirstString(obj, "message", "text", "content", "msg");
-        if (rawMessage == null || rawMessage.isBlank()) {
-            return null;
-        }
-        String cleanMsg = rawMessage.trim();
-
-        int delay = extractClampedDelay(obj, minDelay, maxDelay);
-        return new ScriptedLine(canonicalBot, cleanMsg, delay);
-    }
-
-    private static List<ScriptedLine> parseColonSeparatedLines(String text, Map<String, String> canonicalBots,
-                                                               int minDelay, int maxDelay) {
-        List<ScriptedLine> lines = new ArrayList<>();
-        String[] rawLines = text.split("\\r?\\n");
-        for (String rawLine : rawLines) {
-            if (rawLine == null || rawLine.isBlank()) continue;
-            String cleaned = LEADING_LIST_MARKER_PATTERN.matcher(rawLine.trim()).replaceFirst("");
-            int colonIdx = cleaned.indexOf(':');
-            if (colonIdx <= 0 || colonIdx >= cleaned.length() - 1) continue;
-
-            String rawSpeaker = cleaned.substring(0, colonIdx);
-            String canonicalBot = matchCanonicalBot(rawSpeaker, canonicalBots);
-            if (canonicalBot == null) continue;
-
-            String msg = stripWrappingQuotes(cleaned.substring(colonIdx + 1).trim());
-            if (msg.isBlank()) continue;
-
-            lines.add(new ScriptedLine(canonicalBot, msg, minDelay));
-        }
-        return lines;
-    }
-
-    private static String matchCanonicalBot(String rawSpeaker, Map<String, String> canonicalBots) {
-        if (rawSpeaker == null || rawSpeaker.isBlank()) {
-            return null;
-        }
-        String normalized = rawSpeaker.trim()
-                .replaceAll("^[\\s*`\"'\\[\\(<@]+", "")
-                .replaceAll("[\\s*`\"'\\]\\)>]+$", "")
-                .trim();
-        if (normalized.isEmpty()) {
-            return null;
-        }
-        return canonicalBots.get(normalized.toLowerCase(Locale.ROOT));
-    }
-
-    private static String stripWrappingQuotes(String text) {
-        if (text.length() >= 2) {
-            char first = text.charAt(0);
-            char last = text.charAt(text.length() - 1);
-            if ((first == '"' && last == '"') || (first == '\'' && last == '\'')) {
-                return text.substring(1, text.length() - 1).trim();
-            }
-        }
-        return text;
-    }
-
-    private static String getFirstString(JsonObject obj, String... keys) {
-        for (String key : keys) {
-            JsonElement el = obj.get(key);
-            if (el != null && !el.isJsonNull() && el.isJsonPrimitive()) {
-                String val = el.getAsString();
-                if (val != null && !val.isBlank()) {
-                    return val;
-                }
-            }
-        }
-        return null;
-    }
-
-    private static int extractClampedDelay(JsonObject obj, int minDelay, int maxDelay) {
-        for (String key : new String[]{"delay", "delay_seconds", "delaySeconds"}) {
-            JsonElement el = obj.get(key);
-            if (el == null || el.isJsonNull() || !el.isJsonPrimitive()) continue;
-            try {
-                int parsed;
-                if (el.getAsJsonPrimitive().isNumber()) {
-                    parsed = (int) Math.round(el.getAsDouble());
-                } else {
-                    String s = el.getAsString().trim().replaceAll("(?i)s$", "").trim();
-                    parsed = (int) Math.round(Double.parseDouble(s));
-                }
-                return Math.max(minDelay, Math.min(maxDelay, parsed));
-            } catch (Exception ignored) {
-                // Try next key or fallback
-            }
-        }
-        return minDelay;
-    }
-
-    /**
-     * Detects whether a public player message looks like a question or open inquiry
-     * in Vietnamese or English so general chat responds with higher probability.
-     */
     static boolean isQuestionLike(String message) {
         if (message == null || message.isBlank()) {
             return false;
@@ -1899,17 +1672,6 @@ public class AiChatProcessor {
         return (formatted != null) ? formatted.trim() : "";
     }
 
-    private String getCompactKnowledgeBase() {
-        String rawKb = aiConfig.getFormattedServerKnowledgeBase();
-        if (rawKb == null || rawKb.isBlank() || "No specific server information configured.".equals(rawKb)) {
-            return "";
-        }
-        if (rawKb.length() <= MAX_KB_CONTEXT_CHARS) {
-            return rawKb;
-        }
-        return rawKb.substring(0, MAX_KB_CONTEXT_CHARS).trim();
-    }
-
     private void recordBotPublicChat(String botName, String message) {
         ServerContextTracker tracker = getContextTracker();
         if (tracker != null && botName != null && message != null && !message.isBlank()) {
@@ -1923,83 +1685,21 @@ public class AiChatProcessor {
         return new ConversationSession(senderUuid, botNameLower, now, now, 0, maxHistoryTurns, expiryMs, List.of());
     }
 
-    /**
-     * Multi-language detection supporting Vietnamese (accented &amp; unaccented), Chinese (CJK),
-     * Spanish, German, English, and configured fallback language.
-     */
     String detectLanguage(String text) {
-        String mode = aiConfig.getLangMode();
-        if (!"auto".equalsIgnoreCase(mode) || text == null || text.isBlank()) {
-            return aiConfig.getDefaultLanguage();
-        }
-        String explicit = ServerContextTracker.inferLanguage(text);
-        return explicit.isEmpty() ? aiConfig.getDefaultLanguage() : explicit;
+        return languageService.resolveTargetLanguage(text, "");
     }
 
-    /**
-     * Resolves reply language in {@code auto} mode:
-     * <ol>
-     *   <li>Uses an explicit language detected directly in {@code text} (including unaccented Vietnamese).</li>
-     *   <li>If {@code text} is language-neutral (e.g. "haha", "gg", "ok"), inherits
-     *       {@link ServerContextTracker.ServerContextSnapshot#inferredLanguage()} before falling back.</li>
-     *   <li>Otherwise falls back to {@link AiConfig#getDefaultLanguage()}.</li>
-     * </ol>
-     */
     String resolveLanguage(String text) {
-        String mode = aiConfig.getLangMode();
-        if (!"auto".equalsIgnoreCase(mode)) {
-            return aiConfig.getDefaultLanguage();
-        }
-        if (text != null && !text.isBlank()) {
-            String explicit = ServerContextTracker.inferLanguage(text);
-            if (!explicit.isEmpty()) {
-                return explicit;
-            }
-        }
         ServerContextTracker tracker = getContextTracker();
         ServerContextTracker.ServerContextSnapshot snapshot = (tracker != null) ? tracker.getSnapshot() : null;
-        if (snapshot != null && snapshot.inferredLanguage() != null && !snapshot.inferredLanguage().isBlank()) {
-            return snapshot.inferredLanguage().trim().toLowerCase(Locale.ROOT);
-        }
-        return aiConfig.getDefaultLanguage();
+        String recentContextLang = (snapshot != null && snapshot.inferredLanguage() != null)
+                ? snapshot.inferredLanguage()
+                : "";
+        return languageService.resolveTargetLanguage(text, recentContextLang);
     }
 
-    /**
-     * Cleans bot tag mentions from the input query without corrupting unrelated words or coalesced newlines.
-     */
     static String cleanBotMention(String message, String botName, String tagPrefix) {
-        if (message == null) return "";
-        if (botName == null || botName.isBlank()) return message.trim();
-
-        if (message.indexOf('\n') >= 0) {
-            String[] lines = message.split("\\r?\\n");
-            List<String> cleanedLines = new ArrayList<>(lines.length);
-            for (String line : lines) {
-                String stripped = stripBotMentionFromSingleLine(line, botName, tagPrefix);
-                if (!stripped.isEmpty()) {
-                    cleanedLines.add(stripped);
-                }
-            }
-            return cleanedLines.isEmpty() ? message.trim() : String.join("\n", cleanedLines);
-        }
-
-        String cleaned = stripBotMentionFromSingleLine(message, botName, tagPrefix);
-        return cleaned.isEmpty() ? message.trim() : cleaned;
-    }
-
-    private static String stripBotMentionFromSingleLine(String line, String botName, String tagPrefix) {
-        if (line == null) return "";
-        String cleaned = line;
-        if (tagPrefix != null && !tagPrefix.isEmpty()) {
-            cleaned = cleaned.replaceAll(
-                    "(?i)(?:^|(?<=\\s))" + Pattern.quote(tagPrefix + botName) + "(?![a-zA-Z0-9_])",
-                    ""
-            );
-        }
-        cleaned = cleaned.replaceAll("(?i)\\b" + Pattern.quote(botName) + "\\b", "");
-        cleaned = HORIZONTAL_SPACE_PATTERN.matcher(cleaned).replaceAll(" ").trim();
-        cleaned = cleaned.replaceFirst("^[,:;\\-]+\\s*", "").trim();
-        return cleaned;
+        return AiOutputSanitizer.cleanBotMention(message, botName, tagPrefix);
     }
 
     private List<AiProviderService.ChatMessage> getCompressedHistory(ConversationSession session) {
@@ -2020,12 +1720,6 @@ public class AiChatProcessor {
         return Math.max(10L, baseTicks + lengthBonusTicks);
     }
 
-    /**
-     * Legacy/fallback per-player rate-limit window used only when no {@link AiTrafficController} is attached.
-     *
-     * @return {@code 0} when allowed (or when {@code maxPerMin <= 0} disables rate limiting),
-     *         otherwise remaining seconds until the oldest request expires.
-     */
     long checkRateLimitAndGetRetrySeconds(UUID uuid, long now, int maxPerMin) {
         if (maxPerMin <= 0) {
             return 0L;
@@ -2045,9 +1739,6 @@ public class AiChatProcessor {
         }
     }
 
-    /**
-     * Maps prior dialogue turns (excluding the latest incoming turn) into accurate responder-relative roles.
-     */
     static List<AiProviderService.ChatMessage> buildAiToAiHistory(List<DialogueTurn> dialogueTurns, String responderName) {
         if (dialogueTurns == null || dialogueTurns.size() <= 1) {
             return Collections.emptyList();
@@ -2061,36 +1752,45 @@ public class AiChatProcessor {
         return mapped;
     }
 
+    // =========================================================================
+    // OUTPUT DISPATCH & SAFETY
+    // =========================================================================
+
     void dispatchBotReply(Player sender, Player bot, String text, boolean isPrivateMsg, boolean isHelpMode) {
+        AiDebugTracer.Category category = resolveChatCategory(isHelpMode, isPrivateMsg);
         if (isPrivateMsg) {
             if (isCustomChatFormat()) {
                 String formattedPm = formatColoredTemplate(aiConfig.getPmIncomingFormat(), bot.getName(), text);
                 sender.sendMessage(formattedPm);
+                AiDebugTracer.trace(category, logger, "Dispatched custom PM %s -> %s", bot.getName(), sender.getName());
             } else {
                 String cmdPrefix = "msg " + sender.getName() + " ";
                 String safePayload = sanitizeForPrivateBotCommand(text, Math.max(1, MAX_CHAT_LENGTH - cmdPrefix.length() - 1));
                 if (safePayload != null && !safePayload.isEmpty()) {
                     boolean sent = dispatchNativePrivateMessage(sender, bot, cmdPrefix + safePayload, isHelpMode);
                     if (!sent) {
-                        DebugLogger.log(plugin.getLogger(),
-                                "AiChatProcessor: Native /msg dispatch failed for %s -> %s; falling back to pmIncomingFormat.",
+                        AiDebugTracer.trace(category, logger,
+                                "Native /msg dispatch failed for %s -> %s; falling back to pmIncomingFormat.",
                                 bot.getName(), sender.getName());
                         String formattedPm = formatColoredTemplate(aiConfig.getPmIncomingFormat(), bot.getName(), text);
                         sender.sendMessage(formattedPm);
+                    } else {
+                        AiDebugTracer.trace(category, logger, "Dispatched native /msg %s -> %s",
+                                bot.getName(), sender.getName());
                     }
                 }
             }
-            DebugLogger.log(plugin.getLogger(), "AiChatProcessor: Dispatched PM reply from %s to %s", bot.getName(), sender.getName());
             return;
         }
 
         if (isHelpMode && aiConfig.getAiHelpResponseFormat() != null && !aiConfig.getAiHelpResponseFormat().isBlank()) {
             String formattedHelp = formatColoredTemplate(aiConfig.getAiHelpResponseFormat(), bot.getName(), text);
             broadcastFormattedMessage(bot, formattedHelp);
+            AiDebugTracer.trace(category, logger, "Dispatched formatted AI-Help reply from %s", bot.getName());
         } else {
             broadcastBotMessage(bot, text);
+            AiDebugTracer.trace(category, logger, "Dispatched public chat reply from %s", bot.getName());
         }
-        DebugLogger.log(plugin.getLogger(), "AiChatProcessor: Dispatched public chat response from %s", bot.getName());
     }
 
     private boolean dispatchNativePrivateMessage(Player sender, Player bot, String commandLine, boolean isHelpMode) {
@@ -2113,8 +1813,8 @@ public class AiChatProcessor {
             }
             return bot.performCommand(commandLine);
         } catch (Exception ex) {
-            DebugLogger.log(plugin.getLogger(),
-                    "AiChatProcessor: Native /msg performCommand threw for %s -> %s: %s",
+            AiDebugTracer.trace(resolveChatCategory(isHelpMode, true), logger,
+                    "Native /msg performCommand threw for %s -> %s: %s",
                     bot.getName(), sender.getName(), ex.getMessage());
             return false;
         } finally {
@@ -2149,9 +1849,6 @@ public class AiChatProcessor {
         return method != null && "custom".equalsIgnoreCase(method.trim());
     }
 
-    /**
-     * Unified public message dispatcher ensuring identical formatting and command-safe chat dispatch.
-     */
     private void broadcastBotMessage(Player bot, String text) {
         if (isCustomChatFormat()) {
             String formatted = formatColoredTemplate(aiConfig.getChatFormat(), bot.getName(), text);
@@ -2175,28 +1872,22 @@ public class AiChatProcessor {
         }
     }
 
-    /**
-     * Colorizes the format template FIRST, then performs single-pass placeholder replacement so
-     * message payloads cannot inject Minecraft color codes or trigger double placeholder expansion.
-     */
     static String formatColoredTemplate(String rawTemplate, String botName, String message) {
-        String coloredTemplate = ColorUtils.colorize(rawTemplate != null ? rawTemplate : "{bot}: {message}");
-        String safeBot = (botName != null) ? botName : "";
-        String safeMsg = (message != null) ? message : "";
+        return AiOutputSanitizer.formatColoredTemplate(rawTemplate, botName, message);
+    }
 
-        Matcher matcher = TEMPLATE_PLACEHOLDER_PATTERN.matcher(coloredTemplate);
-        StringBuilder sb = new StringBuilder(coloredTemplate.length() + safeMsg.length());
-        while (matcher.find()) {
-            String token = matcher.group();
-            String replacement = switch (token) {
-                case "{bot}", "{name}", "%fakeplayer_name%" -> safeBot;
-                case "{prefix}" -> "";
-                default -> safeMsg;
-            };
-            matcher.appendReplacement(sb, Matcher.quoteReplacement(replacement));
+    private AiPersonalityManager.BotProfile getPersonaProfile(UUID uuid, String botName) {
+        if (personalityManager == null) {
+            return null;
         }
-        matcher.appendTail(sb);
-        return sb.toString();
+        return (uuid != null) ? personalityManager.getProfile(uuid, botName) : personalityManager.getProfile(botName);
+    }
+
+    private static AiDebugTracer.Category resolveChatCategory(boolean isHelpMode, boolean isPrivateMsg) {
+        if (isHelpMode) {
+            return AiDebugTracer.Category.CHAT_HELP;
+        }
+        return isPrivateMsg ? AiDebugTracer.Category.CHAT_PM : AiDebugTracer.Category.CHAT_PLAYER;
     }
 
     private boolean isBotActive(Player bot) {
@@ -2271,10 +1962,6 @@ public class AiChatProcessor {
         return true;
     }
 
-    /**
-     * Checks whether rawMessage matches any configured blacklist entry using word-boundary semantics
-     * so short entries like "op" do not falsely block normal words like "shop" or "stop".
-     */
     static String findBlockedTerm(String rawMessage, List<String> blacklistWords, boolean useRegex) {
         if (rawMessage == null || rawMessage.isBlank() || blacklistWords == null || blacklistWords.isEmpty()) {
             return null;
@@ -2336,113 +2023,33 @@ public class AiChatProcessor {
     }
 
     String sanitizeScriptedMessage(String rawMessage) {
-        String sanitized = sanitizeOutput(rawMessage, false);
-        if (sanitized == null || sanitized.isBlank()) {
-            return null;
-        }
-        return sanitizeForPublicBotChat(sanitized);
+        return outputSanitizer.sanitizeScriptedMessage(rawMessage, aiConfig, null, null);
     }
 
     String sanitizeOutput(String response, boolean isHelpMode) {
-        if (response == null) return null;
-        String result = sanitizeSingleLine(response, MAX_CHAT_LENGTH);
-        if (result == null || result.isEmpty()) {
-            logDebug("AiChatProcessor: sanitizeOutput dropped blank/control-only response.");
-            return null;
+        AiOutputSanitizer.SanitizationResult result = outputSanitizer.sanitizeDetailed(
+                response, aiConfig, null, null, isHelpMode);
+        if (!result.isAccepted()) {
+            AiDebugTracer.trace(isHelpMode ? AiDebugTracer.Category.CHAT_HELP : AiDebugTracer.Category.CHAT_PLAYER,
+                    logger, "sanitizeOutput dropped response: %s", result.dropReason());
         }
-
-        if (aiConfig.isBlockCodeBlocks() && result.contains("```")) {
-            logDebug("AiChatProcessor: sanitizeOutput blocked response containing markdown code fence (```).");
-            return null;
-        }
-
-        String lower = result.toLowerCase(Locale.ROOT);
-        List<String> sensitiveWords = aiConfig.getBlockSensitiveWords();
-        if (sensitiveWords != null) {
-            for (String sens : sensitiveWords) {
-                if (sens == null || sens.isBlank()) continue;
-                String trimmedSens = sens.trim().toLowerCase(Locale.ROOT);
-                // Legacy ai-chat-bot.yml configs included bare "assistant" while ai-help's own prompt
-                // defines the helper as "official server support assistant"; allow bare "assistant" in help mode.
-                if (isHelpMode && "assistant".equals(trimmedSens)) {
-                    continue;
-                }
-                String pattern = "\\b" + Pattern.quote(trimmedSens) + "\\b";
-                if (Pattern.compile(pattern).matcher(lower).find()) {
-                    logDebug("AiChatProcessor: sanitizeOutput blocked response matching sensitive word '%s'.", sens);
-                    return null;
-                }
-            }
-        }
-
-        if (isHelpMode && aiConfig.isDisableSanitizationForHelp()) {
-            return result;
-        }
-
-        if ("strip".equalsIgnoreCase(aiConfig.getNonAsciiHandling())) {
-            result = result.replaceAll("[^\\x20-\\x7E]", "");
-            result = MULTI_SPACE_PATTERN.matcher(result).replaceAll(" ").trim();
-        }
-
-        if (!aiConfig.isOverrideBySpeakingStyle()) {
-            if (aiConfig.isForceLowercase()) {
-                result = result.toLowerCase(Locale.ROOT);
-            }
-            if (aiConfig.isForceNoPunctuation()) {
-                result = result.replaceAll("[.!?,;:]", "");
-            }
-        }
-
-        result = sanitizeSingleLine(result, MAX_CHAT_LENGTH);
-        if (result == null || result.isEmpty()) {
-            logDebug("AiChatProcessor: sanitizeOutput produced empty text after formatting rules.");
-            return null;
-        }
-        return result;
-    }
-
-    private void logDebug(String format, Object... args) {
-        if (plugin != null && plugin.getLogger() != null) {
-            DebugLogger.log(plugin.getLogger(), format, args);
-        }
+        return result.text();
     }
 
     static String sanitizeSingleLine(String text, int maxLength) {
-        if (text == null) return null;
-        String cleaned = CONTROL_CHARS_PATTERN.matcher(text).replaceAll(" ");
-        cleaned = MULTI_SPACE_PATTERN.matcher(cleaned).replaceAll(" ").trim();
-        if (cleaned.isEmpty()) {
-            return "";
-        }
-        if (cleaned.length() > maxLength) {
-            cleaned = cleaned.substring(0, maxLength).trim();
-        }
-        return cleaned;
+        return AiOutputSanitizer.sanitizeSingleLine(text, maxLength);
     }
 
     static String stripSectionSigns(String text) {
-        if (text == null) return null;
-        String stripped = LEGACY_SECTION_CODE_PATTERN.matcher(text).replaceAll("");
-        return stripped.replace("\u00A7", "");
+        return AiOutputSanitizer.stripSectionSigns(text);
     }
 
-    /**
-     * Strips control characters, Minecraft section signs (§), and leading '/' characters before
-     * invoking {@code Player.chat()} for public chat, preventing illegal-character disconnects
-     * and LLM prompt-injection command execution.
-     */
     static String sanitizeForPublicBotChat(String text) {
-        String singleLine = sanitizeSingleLine(stripSectionSigns(text), MAX_CHAT_LENGTH);
-        if (singleLine == null || singleLine.isEmpty()) {
-            return null;
-        }
-        String stripped = singleLine.replaceFirst("^/+", "").trim();
-        return stripped.isEmpty() ? null : stripped;
+        return AiOutputSanitizer.sanitizeForPublicBotChat(text);
     }
 
     static String sanitizeForPrivateBotCommand(String text, int maxLength) {
-        String singleLine = sanitizeSingleLine(stripSectionSigns(text), maxLength);
-        return (singleLine == null || singleLine.isEmpty()) ? null : singleLine;
+        return AiOutputSanitizer.sanitizeForPrivateBotCommand(text, maxLength);
     }
 
     void sendTimeoutMessage(Player sender, String botName, boolean isPrivateMsg, boolean isHelpMode) {
@@ -2451,8 +2058,8 @@ public class AiChatProcessor {
         }
         String rawTimeoutMsg = aiConfig.getTimeoutMessage();
         if (rawTimeoutMsg == null || rawTimeoutMsg.isBlank()) {
-            DebugLogger.log(plugin.getLogger(),
-                    "AiChatProcessor: Skipping timeout fallback message for %s -> %s (timeout-message is blank).",
+            AiDebugTracer.trace(resolveChatCategory(false, isPrivateMsg), logger,
+                    "Skipping timeout fallback for %s -> %s (timeout-message is blank).",
                     botName, sender != null ? sender.getName() : "unknown");
             return;
         }
