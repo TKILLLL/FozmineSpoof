@@ -3,9 +3,11 @@ package org.phantam.fozminespoofcore.ai.client;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.sun.net.httpserver.HttpServer;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofcore.ai.config.AiBehaviorConfig;
 import org.phantam.fozminespoofcore.ai.model.BatchDecisionRequest;
 import org.phantam.fozminespoofcore.ai.model.BatchDecisionResponse;
@@ -14,6 +16,8 @@ import org.phantam.fozminespoofcore.ai.model.ContextVector;
 import org.phantam.fozminespoofcore.ai.model.ReflexState;
 import org.phantam.fozminespoofcore.ai.model.ServerBehaviorProfile;
 import org.phantam.fozminespoofcore.ai.model.StrategicState;
+import org.phantam.fozminespoofcore.chat.ai.AiTrafficController;
+import org.phantam.fozminespoofcore.config.AiConfig;
 
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
@@ -34,6 +38,7 @@ import java.util.logging.LogRecord;
 import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
 
 /**
  * Pure-JVM wire and unit tests for {@link AiApiClient}.
@@ -407,6 +412,122 @@ class AiApiClientTest {
         }
     }
 
+    @AfterEach
+    void tearDown() {
+        DebugLogger.setDebugEnabled(false);
+    }
+
+    @Test
+    @DisplayName("Shared AiTrafficController routes BEHAVIOR_BATCH & PROFILE_LEARN priorities and shares HTTP 429 backoff")
+    void testSharedTrafficControllerIntegrationAndBackoff() throws Exception {
+        AtomicInteger serverHits = new AtomicInteger(0);
+        AtomicInteger statusCode = new AtomicInteger(200);
+        String secretKey = "sk-shared-traffic-secret";
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/chat/completions", exchange -> {
+            int hit = serverHits.incrementAndGet();
+            exchange.getRequestBody().readAllBytes();
+            if (statusCode.get() == 429) {
+                exchange.getResponseHeaders().add("Retry-After", "6");
+                byte[] err = ("{\"error\":{\"type\":\"rate_limit\",\"message\":\"429 for " + secretKey + "\"}}")
+                        .getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(429, err.length);
+                exchange.getResponseBody().write(err);
+            } else {
+                String content = (hit == 1)
+                        ? "{\"decisions\":[{\"botId\":\"bot-1\",\"state\":\"WANDER\",\"durationTicks\":60}]}"
+                        : "{\"detected_gamemode_style\":\"SURVIVAL\",\"sprint_jump_probability\":0.4,\"retreat_health_threshold\":0.25,\"eat_food_threshold\":14,\"avg_combat_strafe_intensity\":0.4,\"idle_look_frequency\":0.3,\"common_commands\":[\"/spawn\"],\"chat_tone_summary\":\"chill\",\"sample_count\":100}";
+                JsonObject wrapper = new JsonObject();
+                JsonObject choice = new JsonObject();
+                JsonObject msg = new JsonObject();
+                msg.addProperty("role", "assistant");
+                msg.addProperty("content", content);
+                choice.add("message", msg);
+                wrapper.add("choices", JsonParser.parseString("[]").getAsJsonArray());
+                wrapper.getAsJsonArray("choices").add(choice);
+                byte[] ok = wrapper.toString().getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, ok.length);
+                exchange.getResponseBody().write(ok);
+            }
+            exchange.close();
+        });
+        server.start();
+        int port = server.getAddress().getPort();
+        String endpoint = "http://127.0.0.1:" + port + "/v1/chat/completions";
+
+        AiConfig chatAiConfig = mock(AiConfig.class);
+        when(chatAiConfig.getPlayerBurstCapacity()).thenReturn(3);
+        when(chatAiConfig.getPlayerRefillPerMinute()).thenReturn(4);
+        when(chatAiConfig.getGlobalMaxRequestsPerMinute()).thenReturn(20);
+        when(chatAiConfig.getMaxConcurrentRequests()).thenReturn(2);
+        when(chatAiConfig.getMaxQueuedRequests()).thenReturn(12);
+        when(chatAiConfig.getHelpCacheTtlSeconds()).thenReturn(300);
+
+        List<String> allLogs = new ArrayList<>();
+        Logger log = capturingAllLogger("traffic-shared", allLogs);
+        AiTrafficController trafficController = spy(new AiTrafficController(chatAiConfig, log));
+        DebugLogger.setDebugEnabled(true);
+
+        AiBehaviorConfig config = writeConfig("""
+                enabled: true
+                api:
+                  provider: "OPENAI"
+                  api-key: "%s"
+                  model: "gpt-4o-mini"
+                """.formatted(secretKey));
+
+        AiApiClient client = new AiApiClient(
+                config,
+                log,
+                endpoint,
+                endpoint,
+                "http://127.0.0.1:" + port + "/models/",
+                Duration.ofSeconds(5),
+                10L,
+                System::currentTimeMillis,
+                trafficController
+        );
+
+        try {
+            // 1. Batch decision routes through BEHAVIOR_BATCH
+            BatchDecisionResponse batchResp = client.requestBatchDecisions(sampleRequest())
+                    .get(5, TimeUnit.SECONDS);
+            assertNotNull(batchResp);
+            assertEquals(StrategicState.WANDER, batchResp.decisions().get(0).state());
+            verify(trafficController).submit(isNull(), eq(AiTrafficController.Priority.BEHAVIOR_BATCH), any());
+            verify(trafficController, atLeastOnce()).recordUpstreamSuccess();
+
+            // 2. Profile synthesis routes through PROFILE_LEARN and triggers HTTP 429 backoff sharing
+            statusCode.set(429);
+            BehaviorSummarySnapshot snapshot = new BehaviorSummarySnapshot(
+                    50, 50, 0.3, 0.4, 0.2, 14.0, 2, 0.25, 1,
+                    Map.of("WANDER", 50), Map.of("/spawn", 5), List.of("hi")
+            );
+            assertNull(client.requestProfileSynthesis(ServerBehaviorProfile.coldStartDefault(), snapshot)
+                    .get(5, TimeUnit.SECONDS));
+            verify(trafficController).submit(isNull(), eq(AiTrafficController.Priority.PROFILE_LEARN), any());
+            verify(trafficController).recordUpstreamRateLimit(6);
+            assertTrue(trafficController.isInGlobalBackoff());
+            assertTrue(client.isRateLimited());
+
+            // 3. Subsequent batch decision during shared backoff is rejected before hitting HTTP server
+            int hitsBeforeBackoffCheck = serverHits.get();
+            assertNull(client.requestBatchDecisions(sampleRequest()).get(5, TimeUnit.SECONDS));
+            assertEquals(hitsBeforeBackoffCheck, serverHits.get());
+
+            assertTrue(allLogs.stream().anyMatch(m -> m.contains("[AI-TRAFFIC]")));
+            assertTrue(allLogs.stream().anyMatch(m -> m.contains("[AI-BEHAVIOR]")));
+            assertTrue(allLogs.stream().anyMatch(m -> m.contains("[AI-LEARN]")));
+            assertTrue(allLogs.stream().noneMatch(m -> m.contains(secretKey)),
+                    "API key must never leak into logs: " + allLogs);
+        } finally {
+            client.shutdown();
+            trafficController.shutdown();
+            server.stop(0);
+        }
+    }
+
     @Test
     @DisplayName("redactSecret handles raw and URL-encoded secrets safely")
     void testRedactSecret() {
@@ -444,6 +565,24 @@ class AiApiClientTest {
                 if (record.getLevel().intValue() >= Level.WARNING.intValue()) {
                     warnings.add(record.getMessage());
                 }
+            }
+
+            @Override
+            public void flush() {}
+
+            @Override
+            public void close() {}
+        });
+        return logger;
+    }
+
+    private static Logger capturingAllLogger(String name, List<String> logs) {
+        Logger logger = silentLogger(name);
+        logger.setLevel(Level.ALL);
+        logger.addHandler(new Handler() {
+            @Override
+            public void publish(LogRecord record) {
+                logs.add(record.getMessage());
             }
 
             @Override

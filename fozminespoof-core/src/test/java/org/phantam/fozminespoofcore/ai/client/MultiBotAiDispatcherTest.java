@@ -33,8 +33,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -116,6 +119,8 @@ class MultiBotAiDispatcherTest {
                 api:
                   provider: "GEMINI"
                   api-key: "AIzaBatchTestKey"
+                chat-integration:
+                  behavior-chat-chance: 1.0
                 dispatcher:
                   enabled: true
                   max-bots-per-batch: 16
@@ -317,6 +322,280 @@ class MultiBotAiDispatcherTest {
         } finally {
             dispatcher.stop();
             unconfiguredClient.shutdown();
+        }
+    }
+
+    @Test
+    @DisplayName("Persona provider populates BotSnapshot personality and speakingStyle, and traitWeights modulate heuristic fallback")
+    void testPersonaPopulationAndWeightedHeuristicFallback() throws Exception {
+        AiBehaviorConfig config = writeConfig("""
+                enabled: true
+                api:
+                  provider: "GEMINI"
+                  api-key: "AIzaPersonaKey"
+                behavior-weights:
+                  combat: 1.0
+                  wander: 1.0
+                  idle: 1.0
+                dispatcher:
+                  enabled: true
+                  cold-start-fallback-enabled: true
+                """);
+
+        UUID botId = UUID.randomUUID();
+        Player bot = mockBot(botId, "KnightBot", 20.0, 20, Material.DIAMOND_SWORD);
+
+        AiApiClient mockClient = mock(AiApiClient.class);
+        when(mockClient.isConfigured()).thenReturn(true);
+        when(mockClient.isRateLimited()).thenReturn(false);
+
+        AtomicReference<BatchDecisionRequest> capturedRequest = new AtomicReference<>();
+        when(mockClient.requestBatchDecisions(any())).thenAnswer(inv -> {
+            capturedRequest.set(inv.getArgument(0));
+            return CompletableFuture.completedFuture(new BatchDecisionResponse(List.of(
+                    new BatchDecisionResponse.BotCommand(
+                            botId.toString(), StrategicState.WANDER,
+                            null, null, null, null, null, 60, 0.4, "ok")
+            )));
+        });
+
+        DecisionApplier applier = mock(DecisionApplier.class);
+        when(applier.getCurrentStrategicState(any())).thenReturn(StrategicState.IDLE);
+        when(applier.getCurrentReflexState(any())).thenReturn(ReflexState.NONE);
+
+        MultiBotAiDispatcher dispatcher = new MultiBotAiDispatcher(
+                config,
+                mockClient,
+                ServerBehaviorProfile::coldStartDefault,
+                applier,
+                () -> List.of(bot),
+                () -> "DAY",
+                () -> "",
+                Runnable::run,
+                () -> 200L,
+                silentLogger()
+        );
+        dispatcher.setPersonaProvider(p -> new MultiBotAiDispatcher.BotPersonaInfo(
+                "brave dungeon explorer",
+                "uses short uppercase callouts",
+                Map.of("wander", 0.0, "combat", 2.0)
+        ));
+
+        try {
+            dispatcher.markDirty(bot, "INIT");
+            dispatcher.flushBatchCycle().get(5, TimeUnit.SECONDS);
+
+            BatchDecisionRequest sent = capturedRequest.get();
+            assertNotNull(sent);
+            assertEquals(1, sent.bots().size());
+            BatchDecisionRequest.BotSnapshot snap = sent.bots().get(0);
+            assertEquals("KnightBot", snap.botName());
+            assertEquals("brave dungeon explorer", snap.personality());
+            assertEquals("uses short uppercase callouts", snap.speakingStyle());
+            assertTrue(snap.equipmentSummary().contains("DIAMOND_SWORD"));
+
+            // With wander traitWeight=0.0, fallback must never select WANDER
+            BatchDecisionResponse fallback = dispatcher.buildHeuristicFallback(
+                    sent,
+                    Map.of(botId, new MultiBotAiDispatcher.BotPersonaInfo("brave", "short", Map.of("wander", 0.0)))
+            );
+            assertEquals(1, fallback.decisions().size());
+            assertNotEquals(StrategicState.WANDER, fallback.decisions().get(0).state());
+        } finally {
+            dispatcher.stop();
+        }
+    }
+
+    @Test
+    @DisplayName("Self-talk guard, global/per-bot chat cooldowns, behavior-chat-chance, and chat delegation enforce human-paced chat")
+    void testSelfTalkGuardCooldownsAndDelegation() throws Exception {
+        AiBehaviorConfig config = writeConfig("""
+                enabled: true
+                api:
+                  provider: "GEMINI"
+                  api-key: "AIzaChatGateKey"
+                chat-integration:
+                  allow-behavior-chat: true
+                  delegate-to-chat-engine: true
+                  behavior-chat-chance: 1.0
+                  min-global-chat-gap-seconds: 25
+                  per-bot-chat-cooldown-seconds: 90
+                dispatcher:
+                  enabled: true
+                  min-decision-cooldown-ticks: 0
+                """);
+
+        UUID bot1Id = UUID.randomUUID();
+        UUID bot2Id = UUID.randomUUID();
+        Player bot1 = mockBot(bot1Id, "MinerSteve", 20.0, 20, Material.IRON_PICKAXE);
+        Player bot2 = mockBot(bot2Id, "BuilderAlex", 20.0, 20, Material.OAK_PLANKS);
+
+        AtomicReference<String> recentChat = new AtomicReference<>("RealHuman: anyone seen diamonds?");
+        AtomicReference<String> plannedBot1Msg = new AtomicReference<>("hey @MinerSteve nice pick");
+        AtomicReference<String> plannedBot2Msg = new AtomicReference<>("check y=-54 for deepslate");
+        AtomicLong chatClockMs = new AtomicLong(1_000_000L);
+        AtomicLong tickClock = new AtomicLong(100L);
+
+        AiApiClient mockClient = mock(AiApiClient.class);
+        when(mockClient.isConfigured()).thenReturn(true);
+        when(mockClient.isRateLimited()).thenReturn(false);
+        when(mockClient.requestBatchDecisions(any())).thenAnswer(inv -> {
+            BatchDecisionRequest req = inv.getArgument(0);
+            List<BatchDecisionResponse.BotCommand> cmds = new ArrayList<>();
+            for (BatchDecisionRequest.BotSnapshot b : req.bots()) {
+                String msg = b.botId().equals(bot1Id.toString()) ? plannedBot1Msg.get() : plannedBot2Msg.get();
+                cmds.add(new BatchDecisionResponse.BotCommand(
+                        b.botId(), StrategicState.CHAT,
+                        null, null, null, null, msg, 40, 0.5, "chat"
+                ));
+            }
+            return CompletableFuture.completedFuture(new BatchDecisionResponse(cmds));
+        });
+
+        DecisionApplier applier = mock(DecisionApplier.class);
+        when(applier.getCurrentStrategicState(any())).thenReturn(StrategicState.IDLE);
+        when(applier.getCurrentReflexState(any())).thenReturn(ReflexState.NONE);
+
+        List<String> delegatedChats = new ArrayList<>();
+        AtomicBoolean allowChatEngine = new AtomicBoolean(true);
+
+        MultiBotAiDispatcher dispatcher = new MultiBotAiDispatcher(
+                config,
+                mockClient,
+                ServerBehaviorProfile::coldStartDefault,
+                applier,
+                () -> List.of(bot1, bot2),
+                () -> "DAY",
+                recentChat::get,
+                Runnable::run,
+                tickClock::get,
+                chatClockMs::get,
+                () -> 0.0,
+                null,
+                (bot, msg) -> {
+                    delegatedChats.add(bot.getName() + ":" + msg);
+                    return allowChatEngine.get();
+                },
+                silentLogger()
+        );
+
+        try {
+            // Cycle 1: bot1 mentions its own name (@MinerSteve) -> suppressed by self-talk guard!
+            // bot2 passes self-talk guard and gets delegated to chatInterceptor (raw chatMessage stripped from applier).
+            dispatcher.markDirty(bot1, "TEST_1");
+            dispatcher.markDirty(bot2, "TEST_1");
+            dispatcher.flushBatchCycle().get(5, TimeUnit.SECONDS);
+
+            assertEquals(List.of("BuilderAlex:check y=-54 for deepslate"), delegatedChats);
+            verify(applier, times(2)).applyStrategicDecision(any(), argThat(c -> c.chatMessage() == null));
+
+            // Cycle 2 at +10s: global gap (25s) blocks bot1 even with a clean message
+            chatClockMs.addAndGet(10_000L);
+            tickClock.addAndGet(20L);
+            plannedBot1Msg.set("found iron down here");
+            dispatcher.markDirty(bot1, "TEST_2");
+            dispatcher.flushBatchCycle().get(5, TimeUnit.SECONDS);
+            assertEquals(1, delegatedChats.size(), "Global chat cooldown must block chat within 25s");
+
+            // Cycle 3 at +30s (total +40s): global gap (25s) elapsed, so bot1 succeeds; bot2 still in 90s per-bot cooldown!
+            chatClockMs.addAndGet(30_000L);
+            tickClock.addAndGet(20L);
+            dispatcher.markDirty(bot1, "TEST_3");
+            dispatcher.markDirty(bot2, "TEST_3");
+            dispatcher.flushBatchCycle().get(5, TimeUnit.SECONDS);
+            assertEquals(2, delegatedChats.size());
+            assertEquals("MinerSteve:found iron down here", delegatedChats.get(1));
+
+            // Cycle 4 at +30s (total +70s): last chat sender in snippet is MinerSteve -> self-talk guard suppresses MinerSteve!
+            chatClockMs.addAndGet(30_000L);
+            tickClock.addAndGet(20L);
+            recentChat.set("RealHuman: hi | MinerSteve: found iron down here");
+            plannedBot1Msg.set("yeah me too");
+            dispatcher.markDirty(bot1, "TEST_4");
+            dispatcher.flushBatchCycle().get(5, TimeUnit.SECONDS);
+            assertEquals(2, delegatedChats.size(), "Must suppress reply when last chat sender is bot itself");
+        } finally {
+            dispatcher.stop();
+        }
+    }
+
+    @Test
+    @DisplayName("allow-behavior-chat=false and behavior-chat-chance gate drop chat quietly")
+    void testAllowBehaviorChatFalseAndProbabilityGate() throws Exception {
+        AiBehaviorConfig disabledChatConfig = writeConfig("""
+                enabled: true
+                api:
+                  provider: "GEMINI"
+                  api-key: "AIzaDisabledChatKey"
+                chat-integration:
+                  allow-behavior-chat: false
+                  behavior-chat-chance: 1.0
+                dispatcher:
+                  enabled: true
+                  min-decision-cooldown-ticks: 0
+                """);
+
+        UUID botId = UUID.randomUUID();
+        Player bot = mockBot(botId, "QuietBot", 20.0, 20, Material.AIR);
+
+        AiApiClient mockClient = mock(AiApiClient.class);
+        when(mockClient.isConfigured()).thenReturn(true);
+        when(mockClient.isRateLimited()).thenReturn(false);
+        when(mockClient.requestBatchDecisions(any())).thenReturn(CompletableFuture.completedFuture(
+                new BatchDecisionResponse(List.of(
+                        new BatchDecisionResponse.BotCommand(
+                                botId.toString(), StrategicState.CHAT,
+                                null, null, null, null, "hello world", 40, 0.5, "chat"
+                        )
+                ))
+        ));
+
+        DecisionApplier applier = mock(DecisionApplier.class);
+        when(applier.getCurrentStrategicState(any())).thenReturn(StrategicState.IDLE);
+        when(applier.getCurrentReflexState(any())).thenReturn(ReflexState.NONE);
+
+        MultiBotAiDispatcher disabledDispatcher = new MultiBotAiDispatcher(
+                disabledChatConfig, mockClient, ServerBehaviorProfile::coldStartDefault, applier,
+                () -> List.of(bot), () -> "DAY", () -> "", Runnable::run, () -> 10L,
+                System::currentTimeMillis, () -> 0.0, null, null, silentLogger()
+        );
+        try {
+            disabledDispatcher.markDirty(bot, "TEST");
+            disabledDispatcher.flushBatchCycle().get(5, TimeUnit.SECONDS);
+            verify(applier).applyStrategicDecision(eq(bot), argThat(c ->
+                    c.state() == StrategicState.IDLE && c.chatMessage() == null));
+        } finally {
+            disabledDispatcher.stop();
+        }
+
+        AiBehaviorConfig chanceConfig = writeConfig("""
+                enabled: true
+                api:
+                  provider: "GEMINI"
+                  api-key: "AIzaChanceKey"
+                chat-integration:
+                  allow-behavior-chat: true
+                  delegate-to-chat-engine: false
+                  behavior-chat-chance: 0.12
+                dispatcher:
+                  enabled: true
+                  min-decision-cooldown-ticks: 0
+                """);
+        DecisionApplier applier2 = mock(DecisionApplier.class);
+        when(applier2.getCurrentStrategicState(any())).thenReturn(StrategicState.IDLE);
+        when(applier2.getCurrentReflexState(any())).thenReturn(ReflexState.NONE);
+        MultiBotAiDispatcher chanceDispatcher = new MultiBotAiDispatcher(
+                chanceConfig, mockClient, ServerBehaviorProfile::coldStartDefault, applier2,
+                () -> List.of(bot), () -> "DAY", () -> "", Runnable::run, () -> 10L,
+                System::currentTimeMillis, () -> 0.50, null, null, silentLogger()
+        );
+        try {
+            chanceDispatcher.markDirty(bot, "TEST");
+            chanceDispatcher.flushBatchCycle().get(5, TimeUnit.SECONDS);
+            verify(applier2).applyStrategicDecision(eq(bot), argThat(c ->
+                    c.state() == StrategicState.IDLE && c.chatMessage() == null));
+        } finally {
+            chanceDispatcher.stop();
         }
     }
 

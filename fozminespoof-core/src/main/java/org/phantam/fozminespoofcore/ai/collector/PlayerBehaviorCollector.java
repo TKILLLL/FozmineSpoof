@@ -2,14 +2,8 @@ package org.phantam.fozminespoofcore.ai.collector;
 
 import org.bukkit.Bukkit;
 import org.bukkit.GameMode;
-import org.bukkit.Location;
 import org.bukkit.Material;
-import org.bukkit.World;
-import org.bukkit.attribute.Attribute;
-import org.bukkit.attribute.AttributeInstance;
-import org.bukkit.block.Block;
 import org.bukkit.entity.Entity;
-import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
@@ -26,10 +20,10 @@ import org.bukkit.event.player.PlayerMoveEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.scheduler.BukkitTask;
-import org.bukkit.util.Vector;
 import org.phantam.fozminespoofapi.FozminespoofApi;
 import org.phantam.fozminespoofcore.FozmineSpoofCore;
 import org.phantam.fozminespoofcore.ai.config.AiBehaviorConfig;
+import org.phantam.fozminespoofcore.ai.debug.AiDebugTracer;
 import org.phantam.fozminespoofcore.ai.model.ContextVector;
 import org.phantam.fozminespoofcore.ai.model.MotionClip;
 import org.phantam.fozminespoofcore.ai.perception.BotPerceptionService;
@@ -39,12 +33,10 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongSupplier;
@@ -53,15 +45,15 @@ import java.util.regex.Pattern;
 
 /**
  * Passively observes real human players via Bukkit listeners and a lightweight tick sampler,
- * projects movement into {@link MotionClip} windows, and drains observations off the main thread
- * into {@link LocalBehaviorBank}.
+ * delegating validation to {@link BehaviorNoiseFilter}, motion windowing to {@link MotionFrameRecorder},
+ * environmental perception to {@link BotPerceptionService}, and storage to {@link LocalBehaviorBank}.
  */
 public class PlayerBehaviorCollector implements Listener {
 
     static final double MAX_ENTITY_SCAN_RADIUS = 16.0;
-    static final double RETREAT_HEALTH_THRESHOLD = 0.35;
-    static final long ACTION_SIGNAL_WINDOW_MS = 1500L;
-    static final double TELEPORT_DISTANCE_THRESHOLD_SQ = 64.0;
+    static final double RETREAT_HEALTH_THRESHOLD = MotionFrameRecorder.RETREAT_HEALTH_THRESHOLD;
+    static final long ACTION_SIGNAL_WINDOW_MS = MotionFrameRecorder.ACTION_SIGNAL_WINDOW_MS;
+    static final double TELEPORT_DISTANCE_THRESHOLD_SQ = BehaviorNoiseFilter.DEFAULT_TELEPORT_DISTANCE_THRESHOLD_SQ;
 
     private static final int MAX_PENDING_QUEUE_SIZE = 4096;
     private static final int MAX_CHAT_SNIPPET_LENGTH = 140;
@@ -84,9 +76,9 @@ public class PlayerBehaviorCollector implements Listener {
     private final LocalBehaviorBank bank;
     private final Logger logger;
     private final LongSupplier clockMillis;
+    private final BehaviorNoiseFilter noiseFilter;
+    private final MotionFrameRecorder motionRecorder;
 
-    private final Map<UUID, PlayerTrackingState> trackingStates = new ConcurrentHashMap<>();
-    private final Set<UUID> knownNpcPlayers = ConcurrentHashMap.newKeySet();
     private final ConcurrentLinkedQueue<PendingObservation> pendingObservations = new ConcurrentLinkedQueue<>();
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean flushInFlight = new AtomicBoolean(false);
@@ -110,11 +102,31 @@ public class PlayerBehaviorCollector implements Listener {
                             LocalBehaviorBank bank,
                             Logger logger,
                             LongSupplier clockMillis) {
+        this(
+                plugin,
+                config,
+                bank,
+                logger,
+                clockMillis,
+                new BehaviorNoiseFilter(TELEPORT_DISTANCE_THRESHOLD_SQ),
+                new MotionFrameRecorder()
+        );
+    }
+
+    PlayerBehaviorCollector(FozmineSpoofCore plugin,
+                            AiBehaviorConfig config,
+                            LocalBehaviorBank bank,
+                            Logger logger,
+                            LongSupplier clockMillis,
+                            BehaviorNoiseFilter noiseFilter,
+                            MotionFrameRecorder motionRecorder) {
         this.plugin = plugin;
         this.config = Objects.requireNonNull(config, "config");
         this.bank = Objects.requireNonNull(bank, "bank");
         this.logger = (logger != null) ? logger : Logger.getLogger(PlayerBehaviorCollector.class.getName());
         this.clockMillis = (clockMillis != null) ? clockMillis : System::currentTimeMillis;
+        this.noiseFilter = Objects.requireNonNull(noiseFilter, "noiseFilter");
+        this.motionRecorder = Objects.requireNonNull(motionRecorder, "motionRecorder");
     }
 
     /**
@@ -138,13 +150,17 @@ public class PlayerBehaviorCollector implements Listener {
 
         long flushTicks = Math.max(20L, config.getFlushIntervalSeconds() * 20L);
         flushTask = Bukkit.getScheduler().runTaskTimerAsynchronously(plugin, this::flushIfDirty, flushTicks, flushTicks);
+
+        AiDebugTracer.trace(AiDebugTracer.Category.COLLECT, logger,
+                "Collector started (sampleIntervalTicks=%d, clipTicks=%d, flushIntervalSec=%d)",
+                sampleInterval, config.getMotionClipTicks(), config.getFlushIntervalSeconds());
     }
 
     /**
      * Stops all scheduled tasks, unregisters listeners, and clears per-player tracking state.
      */
     public void stop() {
-        running.set(false);
+        boolean wasRunning = running.getAndSet(false);
         cancelTask(samplerTask);
         samplerTask = null;
         cancelTask(drainTask);
@@ -158,8 +174,11 @@ public class PlayerBehaviorCollector implements Listener {
             } catch (Exception ignored) {
             }
         }
-        trackingStates.clear();
-        knownNpcPlayers.clear();
+        motionRecorder.clear();
+        noiseFilter.clear();
+        if (wasRunning) {
+            AiDebugTracer.trace(AiDebugTracer.Category.COLLECT, logger, "Collector stopped");
+        }
     }
 
     /**
@@ -172,8 +191,11 @@ public class PlayerBehaviorCollector implements Listener {
         CompletableFuture<Boolean> future = new CompletableFuture<>();
         Runnable task = () -> {
             try {
-                drainPendingToBank();
+                int drained = drainPendingToBank();
                 boolean saved = bank.saveAtomically();
+                AiDebugTracer.trace(AiDebugTracer.Category.COLLECT, logger,
+                        "Async bank flush completed (drained=%d, saved=%s, bankSize=%d)",
+                        drained, saved, bank.size());
                 future.complete(saved);
             } catch (Throwable t) {
                 future.completeExceptionally(t);
@@ -199,8 +221,11 @@ public class PlayerBehaviorCollector implements Listener {
      */
     public void flushBlockingOnShutdown() {
         stop();
-        drainPendingToBank();
-        bank.saveAtomically();
+        int drained = drainPendingToBank();
+        boolean saved = bank.saveAtomically();
+        AiDebugTracer.trace(AiDebugTracer.Category.COLLECT, logger,
+                "Shutdown bank flush completed (drained=%d, saved=%s, bankSize=%d)",
+                drained, saved, bank.size());
     }
 
     // --- Event Listeners ---
@@ -214,30 +239,7 @@ public class PlayerBehaviorCollector implements Listener {
         if (shouldSkipRealtimeEvent(player)) {
             return;
         }
-        Location from = event.getFrom();
-        Location to = event.getTo();
-        if (to == null) {
-            return;
-        }
-        long now = clockMillis.getAsLong();
-        PlayerTrackingState state = getOrCreateState(player, now);
-
-        if (from.getWorld() != null && to.getWorld() != null && !from.getWorld().equals(to.getWorld())) {
-            state.resetPosition(to, now);
-            return;
-        }
-
-        double dx = to.getX() - from.getX();
-        double dy = to.getY() - from.getY();
-        double dz = to.getZ() - from.getZ();
-        float dYaw = wrapDegrees(to.getYaw() - from.getYaw());
-
-        if (dx != 0.0 || dz != 0.0 || dYaw != 0.0f) {
-            state.lastActivityMs = now;
-        }
-        if (dy > 0.08 && !player.isOnGround()) {
-            state.jumpedSinceLastSample = true;
-        }
+        motionRecorder.recordMove(player, event.getFrom(), event.getTo(), clockMillis.getAsLong());
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -250,14 +252,11 @@ public class PlayerBehaviorCollector implements Listener {
             return;
         }
         long now = clockMillis.getAsLong();
-        PlayerTrackingState state = getOrCreateState(player, now);
-        state.lastActivityMs = now;
-
         Action action = event.getAction();
         if (action == Action.LEFT_CLICK_AIR || action == Action.LEFT_CLICK_BLOCK) {
-            state.swungSinceLastSample = true;
+            motionRecorder.recordLeftClick(player, now);
         } else if (action == Action.RIGHT_CLICK_BLOCK) {
-            state.lastGatherMs = now;
+            motionRecorder.recordRightClick(player, now);
         }
     }
 
@@ -269,22 +268,20 @@ public class PlayerBehaviorCollector implements Listener {
         long now = clockMillis.getAsLong();
 
         if (event.getDamager() instanceof Player attacker && !shouldSkipRealtimeEvent(attacker)) {
-            PlayerTrackingState state = getOrCreateState(attacker, now);
-            state.lastActivityMs = now;
-            state.lastAttackMs = now;
-            state.swungSinceLastSample = true;
+            motionRecorder.recordAttack(attacker, now);
         }
 
         if (event.getEntity() instanceof Player victim && !shouldSkipRealtimeEvent(victim)) {
-            PlayerTrackingState state = getOrCreateState(victim, now);
-            state.lastActivityMs = now;
-            state.lastDamagedMs = now;
+            motionRecorder.recordDamaged(victim, now);
 
-            double maxHealth = resolveMaxHealth(victim);
+            double maxHealth = BotPerceptionService.resolveMaxHealth(victim);
             double remainingHealth = Math.max(0.0, victim.getHealth() - event.getFinalDamage());
             double ratio = (maxHealth > 0.0) ? (remainingHealth / maxHealth) : 1.0;
             if (ratio <= RETREAT_HEALTH_THRESHOLD) {
                 enqueueObservation(PendingObservation.retreat(ratio));
+                AiDebugTracer.trace(AiDebugTracer.Category.COLLECT, logger,
+                        "Captured retreat observation for %s (healthRatio=%.2f)",
+                        safePlayerName(victim), ratio);
             }
         }
     }
@@ -303,10 +300,12 @@ public class PlayerBehaviorCollector implements Listener {
             return;
         }
         long now = clockMillis.getAsLong();
-        PlayerTrackingState state = getOrCreateState(player, now);
-        state.lastActivityMs = now;
-        state.lastEatMs = now;
-        enqueueObservation(PendingObservation.eat(player.getFoodLevel()));
+        motionRecorder.recordEat(player, now);
+        int foodLevel = player.getFoodLevel();
+        enqueueObservation(PendingObservation.eat(foodLevel));
+        AiDebugTracer.trace(AiDebugTracer.Category.COLLECT, logger,
+                "Captured eat observation for %s (food=%d)",
+                safePlayerName(player), foodLevel);
     }
 
     @SuppressWarnings("deprecation")
@@ -321,12 +320,15 @@ public class PlayerBehaviorCollector implements Listener {
         }
         // Thread-safe bot/NPC checks ONLY; never touch Bukkit world/entity state on the async chat thread!
         UUID uuid = sender.getUniqueId();
-        if (knownNpcPlayers.contains(uuid) || isBotSenderThreadSafe(uuid, sender.getName())) {
+        if (noiseFilter.isBotSenderThreadSafe(uuid, sender.getName(), getBridge(), getFakePlayerManager())) {
             return;
         }
         String sanitized = sanitizeChatSnippet(event.getMessage());
         if (!sanitized.isEmpty()) {
             enqueueObservation(PendingObservation.chat(sanitized));
+            AiDebugTracer.trace(AiDebugTracer.Category.COLLECT, logger,
+                    "Captured human chat snippet from %s: %s",
+                    safePlayerName(sender), AiDebugTracer.truncate(sanitized, 60));
         }
     }
 
@@ -339,11 +341,7 @@ public class PlayerBehaviorCollector implements Listener {
         if (shouldSkipRealtimeEvent(player)) {
             return;
         }
-        long now = clockMillis.getAsLong();
-        PlayerTrackingState state = getOrCreateState(player, now);
-        state.lastActivityMs = now;
-        state.lastMineMs = now;
-        state.swungSinceLastSample = true;
+        motionRecorder.recordMine(player, clockMillis.getAsLong());
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -357,10 +355,10 @@ public class PlayerBehaviorCollector implements Listener {
         }
         String safeCommand = filterAndNormalizeCommand(event.getMessage());
         if (safeCommand != null) {
-            long now = clockMillis.getAsLong();
-            PlayerTrackingState state = getOrCreateState(player, now);
-            state.lastActivityMs = now;
+            motionRecorder.recordCommandActivity(player, clockMillis.getAsLong());
             enqueueObservation(PendingObservation.command(safeCommand));
+            AiDebugTracer.trace(AiDebugTracer.Category.COLLECT, logger,
+                    "Captured command %s from %s", safeCommand, safePlayerName(player));
         }
     }
 
@@ -369,8 +367,8 @@ public class PlayerBehaviorCollector implements Listener {
         Player player = event.getPlayer();
         if (player != null) {
             UUID uuid = player.getUniqueId();
-            trackingStates.remove(uuid);
-            knownNpcPlayers.remove(uuid);
+            motionRecorder.removePlayer(uuid);
+            noiseFilter.unmarkKnownNpc(uuid);
         }
     }
 
@@ -384,105 +382,42 @@ public class PlayerBehaviorCollector implements Listener {
         if (players == null || players.isEmpty()) {
             return;
         }
+
         long now = clockMillis.getAsLong();
         int sampleInterval = Math.max(1, config.getSampleIntervalTicks());
-        int targetFrames = Math.max(1, config.getMotionClipTicks() / sampleInterval);
+        int clipTicks = config.getMotionClipTicks();
         long afkThresholdMs = config.getAfkThresholdMs();
         int maxPingMs = config.getMaxPingMs();
+        FozminespoofApi bridge = getBridge();
+        FakePlayerManager fpm = getFakePlayerManager();
 
         for (Player player : players) {
-            if (player == null || !player.isOnline()) {
-                continue;
-            }
-            if (isBotOrNpc(player)) {
-                knownNpcPlayers.add(player.getUniqueId());
-                trackingStates.remove(player.getUniqueId());
-                continue;
-            }
-            knownNpcPlayers.remove(player.getUniqueId());
-
-            if (!isAllowedGameMode(player.getGameMode()) || !isAcceptablePing(player.getPing(), maxPingMs)) {
-                trackingStates.remove(player.getUniqueId());
+            BehaviorNoiseFilter.SkipReason candidateSkip =
+                    noiseFilter.validateSampleCandidate(player, bridge, fpm, maxPingMs);
+            if (candidateSkip != BehaviorNoiseFilter.SkipReason.NONE) {
+                if (player != null && player.getUniqueId() != null) {
+                    motionRecorder.removePlayer(player.getUniqueId());
+                }
+                noiseFilter.recordSkipAndTrace(candidateSkip, safePlayerName(player), now, logger);
                 continue;
             }
 
-            Location loc = player.getLocation();
-            PlayerTrackingState state = trackingStates.get(player.getUniqueId());
-            if (state == null) {
-                trackingStates.put(player.getUniqueId(), new PlayerTrackingState(loc, now));
-                continue;
-            }
-
-            if (state.world == null || loc.getWorld() == null || !state.world.equals(loc.getWorld())) {
-                state.resetPosition(loc, now);
-                continue;
-            }
-
-            double deltaX = loc.getX() - state.x;
-            double deltaY = loc.getY() - state.y;
-            double deltaZ = loc.getZ() - state.z;
-            if ((deltaX * deltaX + deltaY * deltaY + deltaZ * deltaZ) > TELEPORT_DISTANCE_THRESHOLD_SQ) {
-                state.resetPosition(loc, now);
-                continue;
-            }
-
-            float deltaYaw = wrapDegrees(loc.getYaw() - state.yaw);
-            if (deltaX != 0.0 || deltaZ != 0.0 || deltaYaw != 0.0f) {
-                state.lastActivityMs = now;
-            }
-
-            long inactiveMs = Math.max(0L, now - state.lastActivityMs);
-            if (isAfk(deltaX, deltaZ, deltaYaw, inactiveMs, afkThresholdMs)) {
-                // Discard incomplete window while AFK so motionless ticks are not learned.
-                state.frames.clear();
-                state.jumpedSinceLastSample = false;
-                state.swungSinceLastSample = false;
-                state.x = loc.getX();
-                state.y = loc.getY();
-                state.z = loc.getZ();
-                state.yaw = loc.getYaw();
-                state.pitch = loc.getPitch();
-                continue;
-            }
-
-            boolean jumping = state.jumpedSinceLastSample || (!player.isOnGround() && deltaY > 0.05);
-            MotionClip.TickFrame frame = projectTickFrame(
-                    deltaX,
-                    deltaZ,
-                    deltaY,
-                    state.yaw,
-                    loc.getYaw(),
-                    state.pitch,
-                    loc.getPitch(),
+            MotionFrameRecorder.SampleResult outcome = motionRecorder.samplePlayer(
+                    player,
+                    player.getLocation(),
                     sampleInterval,
-                    jumping,
-                    player.isSprinting(),
-                    player.isSneaking(),
-                    state.swungSinceLastSample
+                    clipTicks,
+                    afkThresholdMs,
+                    now,
+                    noiseFilter,
+                    () -> sampleContextVector(player)
             );
 
-            state.x = loc.getX();
-            state.y = loc.getY();
-            state.z = loc.getZ();
-            state.yaw = loc.getYaw();
-            state.pitch = loc.getPitch();
-            state.jumpedSinceLastSample = false;
-            state.swungSinceLastSample = false;
-
-            if (state.frames.isEmpty()) {
-                state.windowStartContext = sampleContextVector(player);
+            if (outcome.skipReason() != BehaviorNoiseFilter.SkipReason.NONE) {
+                noiseFilter.recordSkipAndTrace(outcome.skipReason(), safePlayerName(player), now, logger);
             }
-            state.frames.add(frame);
-
-            if (state.frames.size() >= targetFrames) {
-                ContextVector ctx = (state.windowStartContext != null)
-                        ? state.windowStartContext
-                        : sampleContextVector(player);
-                String actionTag = resolveActionTag(state, ctx, now);
-                MotionClip clip = new MotionClip(ctx, actionTag, now, state.frames);
-                enqueueObservation(PendingObservation.clip(clip));
-                state.frames.clear();
-                state.windowStartContext = null;
+            if (outcome.completedClip() != null) {
+                enqueueObservation(PendingObservation.clip(outcome.completedClip()));
             }
         }
     }
@@ -493,6 +428,10 @@ public class PlayerBehaviorCollector implements Listener {
     public int drainPendingToBank() {
         List<MotionClip> clipBatch = new ArrayList<>();
         int processed = 0;
+        int eatCount = 0;
+        int retreatCount = 0;
+        int commandCount = 0;
+        int chatCount = 0;
         PendingObservation obs;
         while ((obs = pendingObservations.poll()) != null) {
             processed++;
@@ -502,14 +441,31 @@ public class PlayerBehaviorCollector implements Listener {
                         clipBatch.add(obs.clip);
                     }
                 }
-                case EAT -> bank.recordEatObservation(obs.intVal);
-                case RETREAT -> bank.recordRetreatObservation(obs.doubleVal);
-                case COMMAND -> bank.recordCommand(obs.textVal);
-                case CHAT -> bank.recordChatSnippet(obs.textVal);
+                case EAT -> {
+                    bank.recordEatObservation(obs.intVal);
+                    eatCount++;
+                }
+                case RETREAT -> {
+                    bank.recordRetreatObservation(obs.doubleVal);
+                    retreatCount++;
+                }
+                case COMMAND -> {
+                    bank.recordCommand(obs.textVal);
+                    commandCount++;
+                }
+                case CHAT -> {
+                    bank.recordChatSnippet(obs.textVal);
+                    chatCount++;
+                }
             }
         }
         if (!clipBatch.isEmpty()) {
             bank.addClips(clipBatch);
+        }
+        if (processed > 0) {
+            AiDebugTracer.trace(AiDebugTracer.Category.COLLECT, logger,
+                    "Committed %d observations to bank (clips=%d, eat=%d, retreat=%d, cmd=%d, chat=%d, bankSize=%d)",
+                    processed, clipBatch.size(), eatCount, retreatCount, commandCount, chatCount, bank.size());
         }
         return processed;
     }
@@ -517,61 +473,46 @@ public class PlayerBehaviorCollector implements Listener {
     private void flushIfDirty() {
         drainPendingToBank();
         if (bank.isDirty()) {
-            bank.saveAtomically();
+            boolean saved = bank.saveAtomically();
+            AiDebugTracer.trace(AiDebugTracer.Category.COLLECT, logger,
+                    "Periodic bank flush completed (saved=%s, bankSize=%d)", saved, bank.size());
         }
     }
 
-    // --- Pure Helper Methods (exposed for thorough unit testing) ---
+    // --- Pure Helper Methods (exposed / delegated for backwards compatibility & unit testing) ---
+
+    public BehaviorNoiseFilter getNoiseFilter() {
+        return noiseFilter;
+    }
+
+    public MotionFrameRecorder getMotionRecorder() {
+        return motionRecorder;
+    }
 
     /**
      * Returns {@code true} if the player is a FozmineSpoof fake player or an external NPC plugin entity.
      */
     public boolean isBotOrNpc(Player player) {
-        FozminespoofApi bridge = (plugin != null) ? plugin.getBridge() : null;
-        FakePlayerManager fpm = (plugin != null) ? plugin.getFakePlayerManager() : null;
-        return isBotOrNpc(player, bridge, fpm);
+        return isBotOrNpc(player, getBridge(), getFakePlayerManager());
     }
 
     /**
      * Pure helper checking whether a {@link Player} belongs to FozmineSpoof or carries {@code "NPC"} metadata.
      */
     public static boolean isBotOrNpc(Player player, FozminespoofApi bridge, FakePlayerManager fakePlayerManager) {
-        if (player == null) {
-            return true;
-        }
-        UUID uuid = player.getUniqueId();
-        if (bridge != null && uuid != null && bridge.isFakePlayer(uuid)) {
-            return true;
-        }
-        String name = player.getName();
-        if (fakePlayerManager != null && name != null && fakePlayerManager.isBotOnline(name)) {
-            return true;
-        }
-        return player.hasMetadata("NPC");
-    }
-
-    private boolean isBotSenderThreadSafe(UUID uuid, String name) {
-        FozminespoofApi bridge = (plugin != null) ? plugin.getBridge() : null;
-        if (bridge != null && uuid != null && bridge.isFakePlayer(uuid)) {
-            return true;
-        }
-        FakePlayerManager fpm = (plugin != null) ? plugin.getFakePlayerManager() : null;
-        return fpm != null && name != null && fpm.isBotOnline(name);
+        return BehaviorNoiseFilter.isBotOrNpc(player, bridge, fakePlayerManager);
     }
 
     public static boolean isAllowedGameMode(GameMode gameMode) {
-        return gameMode == GameMode.SURVIVAL || gameMode == GameMode.ADVENTURE;
+        return BehaviorNoiseFilter.isAllowedGameMode(gameMode);
     }
 
     public static boolean isAcceptablePing(int pingMs, int maxPingMs) {
-        return pingMs <= maxPingMs;
+        return BehaviorNoiseFilter.isAcceptablePing(pingMs, maxPingMs);
     }
 
     public static boolean isAfk(double deltaX, double deltaZ, float deltaYaw, long inactiveDurationMs, long afkThresholdMs) {
-        return deltaX == 0.0
-                && deltaZ == 0.0
-                && deltaYaw == 0.0f
-                && inactiveDurationMs > afkThresholdMs;
+        return BehaviorNoiseFilter.isAfk(deltaX, deltaZ, deltaYaw, inactiveDurationMs, afkThresholdMs);
     }
 
     public static boolean shouldSkipSample(boolean isBotOrNpc,
@@ -579,10 +520,7 @@ public class PlayerBehaviorCollector implements Listener {
                                            int pingMs,
                                            int maxPingMs,
                                            boolean isAfk) {
-        return isBotOrNpc
-                || !isAllowedGameMode(gameMode)
-                || !isAcceptablePing(pingMs, maxPingMs)
-                || isAfk;
+        return BehaviorNoiseFilter.shouldSkipSample(isBotOrNpc, gameMode, pingMs, maxPingMs, isAfk);
     }
 
     /**
@@ -665,27 +603,10 @@ public class PlayerBehaviorCollector implements Listener {
                                                         boolean sprinting,
                                                         boolean sneaking,
                                                         boolean swinging) {
-        int safeTicks = Math.max(1, ticksElapsed);
-        double yawRad = Math.toRadians(currYaw);
-        double forwardX = -Math.sin(yawRad);
-        double forwardZ = Math.cos(yawRad);
-        double strafeX = Math.cos(yawRad);
-        double strafeZ = Math.sin(yawRad);
-
-        float forwardDelta = (float) ((deltaX * forwardX + deltaZ * forwardZ) / safeTicks);
-        float strafeDelta = (float) ((deltaX * strafeX + deltaZ * strafeZ) / safeTicks);
-        float dYaw = wrapDegrees(currYaw - prevYaw);
-        float dPitch = currPitch - prevPitch;
-
-        return new MotionClip.TickFrame(
-                dYaw,
-                dPitch,
-                forwardDelta,
-                strafeDelta,
-                jumping,
-                sprinting,
-                sneaking,
-                swinging
+        return MotionFrameRecorder.projectTickFrame(
+                deltaX, deltaZ, deltaY,
+                prevYaw, currYaw, prevPitch, currPitch,
+                ticksElapsed, jumping, sprinting, sneaking, swinging
         );
     }
 
@@ -731,17 +652,7 @@ public class PlayerBehaviorCollector implements Listener {
     }
 
     static float wrapDegrees(float degrees) {
-        if (!Float.isFinite(degrees)) {
-            return 0.0f;
-        }
-        float wrapped = degrees % 360.0f;
-        if (wrapped >= 180.0f) {
-            wrapped -= 360.0f;
-        }
-        if (wrapped < -180.0f) {
-            wrapped += 360.0f;
-        }
-        return wrapped;
+        return MotionFrameRecorder.wrapDegrees(degrees);
     }
 
     // --- Internal Helpers ---
@@ -750,22 +661,18 @@ public class PlayerBehaviorCollector implements Listener {
         return config.isEnabled() && config.isCollectorEnabled();
     }
 
-    private boolean shouldSkipRealtimeEvent(Player player) {
-        if (player == null) {
-            return true;
-        }
-        if (isBotOrNpc(player)) {
-            knownNpcPlayers.add(player.getUniqueId());
-            return true;
-        }
-        knownNpcPlayers.remove(player.getUniqueId());
-        return !isAllowedGameMode(player.getGameMode())
-                || !isAcceptablePing(player.getPing(), config.getMaxPingMs());
+    private FozminespoofApi getBridge() {
+        return (plugin != null) ? plugin.getBridge() : null;
     }
 
-    private PlayerTrackingState getOrCreateState(Player player, long now) {
-        return trackingStates.computeIfAbsent(player.getUniqueId(),
-                id -> new PlayerTrackingState(player.getLocation(), now));
+    private FakePlayerManager getFakePlayerManager() {
+        return (plugin != null) ? plugin.getFakePlayerManager() : null;
+    }
+
+    private boolean shouldSkipRealtimeEvent(Player player) {
+        BehaviorNoiseFilter.SkipReason skip = noiseFilter.validateRealtimeEvent(
+                player, getBridge(), getFakePlayerManager(), config.getMaxPingMs());
+        return skip != BehaviorNoiseFilter.SkipReason.NONE;
     }
 
     private void enqueueObservation(PendingObservation observation) {
@@ -779,44 +686,16 @@ public class PlayerBehaviorCollector implements Listener {
         return BotPerceptionService.buildContextVector(player, MAX_ENTITY_SCAN_RADIUS, MAX_ENTITY_SCAN_RADIUS);
     }
 
-    private static double resolveMaxHealth(Player player) {
-        return BotPerceptionService.resolveMaxHealth(player);
-    }
-
-    private static String resolveActionTag(PlayerTrackingState state, ContextVector ctx, long now) {
-        if ((now - state.lastEatMs) <= ACTION_SIGNAL_WINDOW_MS) {
-            return "EAT";
+    private static String safePlayerName(Player player) {
+        if (player == null) {
+            return "<null>";
         }
-        if ((now - state.lastAttackMs) <= ACTION_SIGNAL_WINDOW_MS) {
-            return "ATTACK";
+        try {
+            String name = player.getName();
+            return (name != null && !name.isBlank()) ? name : "<unnamed>";
+        } catch (Throwable ignored) {
+            return "<unknown>";
         }
-        if ((now - state.lastDamagedMs) <= ACTION_SIGNAL_WINDOW_MS && ctx.getHealthRatio() <= RETREAT_HEALTH_THRESHOLD) {
-            return "FLEE";
-        }
-        if ((now - state.lastMineMs) <= ACTION_SIGNAL_WINDOW_MS) {
-            return "MINE";
-        }
-        if ((now - state.lastGatherMs) <= ACTION_SIGNAL_WINDOW_MS) {
-            return "GATHER";
-        }
-
-        boolean movedHorizontally = false;
-        boolean rotatedHead = false;
-        for (MotionClip.TickFrame frame : state.frames) {
-            if (Math.abs(frame.forwardDelta()) > 0.01f || Math.abs(frame.strafeDelta()) > 0.01f || frame.sprinting()) {
-                movedHorizontally = true;
-            }
-            if (Math.abs(frame.deltaYaw()) > 0.5f || Math.abs(frame.deltaPitch()) > 0.5f) {
-                rotatedHead = true;
-            }
-        }
-        if (movedHorizontally) {
-            return "WANDER";
-        }
-        if (rotatedHead) {
-            return "LOOK_AROUND";
-        }
-        return "IDLE";
     }
 
     private static void cancelTask(BukkitTask task) {
@@ -825,46 +704,6 @@ public class PlayerBehaviorCollector implements Listener {
                 task.cancel();
             } catch (Exception ignored) {
             }
-        }
-    }
-
-    private static final class PlayerTrackingState {
-        World world;
-        double x;
-        double y;
-        double z;
-        float yaw;
-        float pitch;
-        long lastActivityMs;
-        long lastAttackMs;
-        long lastDamagedMs;
-        long lastMineMs;
-        long lastGatherMs;
-        long lastEatMs;
-        boolean jumpedSinceLastSample;
-        boolean swungSinceLastSample;
-        ContextVector windowStartContext;
-        final List<MotionClip.TickFrame> frames = new ArrayList<>(16);
-
-        PlayerTrackingState(Location loc, long now) {
-            resetPosition(loc, now);
-            this.lastActivityMs = now;
-        }
-
-        void resetPosition(Location loc, long now) {
-            if (loc != null) {
-                this.world = loc.getWorld();
-                this.x = loc.getX();
-                this.y = loc.getY();
-                this.z = loc.getZ();
-                this.yaw = loc.getYaw();
-                this.pitch = loc.getPitch();
-            }
-            this.frames.clear();
-            this.windowStartContext = null;
-            this.jumpedSinceLastSample = false;
-            this.swungSinceLastSample = false;
-            this.lastActivityMs = now;
         }
     }
 

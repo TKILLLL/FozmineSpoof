@@ -1,7 +1,7 @@
 package org.phantam.fozminespoofcore.ai.client;
 
-import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofcore.ai.config.AiBehaviorConfig;
+import org.phantam.fozminespoofcore.ai.debug.AiDebugTracer;
 import org.phantam.fozminespoofcore.ai.model.BehaviorBankView;
 import org.phantam.fozminespoofcore.ai.model.BehaviorSummarySnapshot;
 import org.phantam.fozminespoofcore.ai.model.ProfileProvider;
@@ -36,6 +36,7 @@ public class ProfileLearnerService implements ProfileProvider {
     static final String PROFILE_FILE_NAME = "server_profile.json";
     static final int TIME_TRIGGER_MIN_NEW_SAMPLES = 20;
     private static final long CHECK_PERIOD_SECONDS = 5L;
+    private static final long SKIP_TRACE_INTERVAL_MS = 60_000L;
     private static final AtomicInteger THREAD_COUNTER = new AtomicInteger(1);
 
     private final AiBehaviorConfig config;
@@ -50,6 +51,7 @@ public class ProfileLearnerService implements ProfileProvider {
 
     private volatile ServerBehaviorProfile currentProfile;
     private volatile long lastLearnTimestampMs;
+    private volatile long lastSkipTraceMs = Long.MIN_VALUE;
     private volatile ScheduledExecutorService scheduler;
     private volatile ScheduledFuture<?> checkTask;
     private volatile CompletableFuture<ServerBehaviorProfile> inFlightLearnFuture;
@@ -96,15 +98,17 @@ public class ProfileLearnerService implements ProfileProvider {
                 CHECK_PERIOD_SECONDS,
                 TimeUnit.SECONDS
         );
-        DebugLogger.log(logger, "ProfileLearnerService: started (path=%s, sampleCount=%d)",
-                profilePath, currentProfile.getSampleCount());
+        AiDebugTracer.trace(AiDebugTracer.Category.LEARN, logger,
+                "ProfileLearnerService started (path=%s, sampleCount=%d, minNewSamples=%d, intervalSec=%d)",
+                profilePath.getFileName(), currentProfile.getSampleCount(),
+                config.getMinNewSamples(), config.getLearningIntervalSeconds());
     }
 
     /**
      * Stops the slow-loop learning scheduler cleanly.
      */
     public synchronized void stop() {
-        running.set(false);
+        boolean wasRunning = running.getAndSet(false);
         ScheduledFuture<?> task = this.checkTask;
         this.checkTask = null;
         if (task != null) {
@@ -114,6 +118,9 @@ public class ProfileLearnerService implements ProfileProvider {
         this.scheduler = null;
         if (exec != null) {
             exec.shutdownNow();
+        }
+        if (wasRunning) {
+            AiDebugTracer.trace(AiDebugTracer.Category.LEARN, logger, "ProfileLearnerService stopped");
         }
     }
 
@@ -128,19 +135,28 @@ public class ProfileLearnerService implements ProfileProvider {
      * @return the in-flight learning future if triggered, or {@code null} if thresholds were not met
      */
     CompletableFuture<ServerBehaviorProfile> evaluateScheduledTrigger() {
+        long nowMs = clockMillis.getAsLong();
         if (!config.isEnabled() || !config.isLearningEnabled()) {
+            traceSkippedCycle(nowMs, "disabled", 0, 0L);
             return null;
         }
         int newSamples = bank.getNewSamplesSinceLastLearn();
-        long elapsedMs = Math.max(0L, clockMillis.getAsLong() - lastLearnTimestampMs);
+        long elapsedMs = Math.max(0L, nowMs - lastLearnTimestampMs);
         long intervalMs = Math.max(1L, config.getLearningIntervalSeconds()) * 1000L;
+        int minNewSamples = Math.max(1, config.getMinNewSamples());
 
-        boolean sampleThresholdMet = newSamples >= Math.max(1, config.getMinNewSamples());
+        boolean sampleThresholdMet = newSamples >= minNewSamples;
         boolean timeThresholdMet = elapsedMs >= intervalMs && newSamples >= TIME_TRIGGER_MIN_NEW_SAMPLES;
 
         if (!sampleThresholdMet && !timeThresholdMet) {
+            traceSkippedCycle(nowMs, "threshold_not_met", newSamples, elapsedMs);
             return null;
         }
+
+        AiDebugTracer.trace(AiDebugTracer.Category.LEARN, logger,
+                "Slow-loop learning eligible (trigger=%s, newSamples=%d/%d, elapsedSec=%d/%d)",
+                sampleThresholdMet ? "SAMPLE_COUNT" : "TIME_INTERVAL",
+                newSamples, minNewSamples, elapsedMs / 1000L, intervalMs / 1000L);
         return triggerLearnNowAsync();
     }
 
@@ -149,6 +165,8 @@ public class ProfileLearnerService implements ProfileProvider {
      */
     public CompletableFuture<ServerBehaviorProfile> triggerLearnNowAsync() {
         if (!learningInProgress.compareAndSet(false, true)) {
+            AiDebugTracer.trace(AiDebugTracer.Category.LEARN, logger,
+                    "Skipped duplicate learning trigger while cycle already in progress");
             CompletableFuture<ServerBehaviorProfile> existing = this.inFlightLearnFuture;
             return existing != null ? existing : CompletableFuture.completedFuture(currentProfile);
         }
@@ -160,20 +178,34 @@ public class ProfileLearnerService implements ProfileProvider {
         } catch (Throwable t) {
             learningInProgress.set(false);
             logger.log(Level.WARNING, "[ProfileLearnerService] Failed to snapshot behavior bank: " + t.getMessage(), t);
+            AiDebugTracer.trace(AiDebugTracer.Category.LEARN, logger,
+                    "Snapshot failed before learning cycle: %s", t.getMessage());
             return CompletableFuture.completedFuture(baseline);
         }
 
         CompletableFuture<ServerBehaviorProfile> future;
         if (aiApiClient != null && aiApiClient.isConfigured() && !aiApiClient.isRateLimited()) {
+            AiDebugTracer.trace(AiDebugTracer.Category.LEARN, logger,
+                    "Starting AI profile synthesis (totalClips=%d, newSamples=%d)",
+                    snapshot.totalClips(), snapshot.newSamplesSinceLastLearn());
             future = aiApiClient.requestProfileSynthesis(baseline, snapshot)
                     .handle((aiProfile, ex) -> {
                         if (ex != null) {
-                            DebugLogger.log(logger, "ProfileLearnerService: AI synthesis failed (%s), using local stats.",
+                            AiDebugTracer.trace(AiDebugTracer.Category.LEARN, logger,
+                                    "AI synthesis threw exception (%s) -> falling back to local stats",
                                     ex.getMessage());
+                        } else if (aiProfile == null) {
+                            AiDebugTracer.trace(AiDebugTracer.Category.LEARN, logger,
+                                    "AI synthesis returned null -> falling back to local stats");
                         }
                         return completeLearningCycle(baseline, snapshot, aiProfile);
                     });
         } else {
+            String reason = (aiApiClient == null) ? "no_client"
+                    : (!aiApiClient.isConfigured() ? "unconfigured" : "rate_limited");
+            AiDebugTracer.trace(AiDebugTracer.Category.LEARN, logger,
+                    "Using local statistical synthesis (reason=%s, totalClips=%d, newSamples=%d)",
+                    reason, snapshot.totalClips(), snapshot.newSamplesSinceLastLearn());
             future = CompletableFuture.supplyAsync(() -> completeLearningCycle(baseline, snapshot, null));
         }
 
@@ -204,17 +236,39 @@ public class ProfileLearnerService implements ProfileProvider {
 
             bank.markProfileLearned();
             merged.saveAtomically(profilePath);
-            DebugLogger.log(logger, "ProfileLearnerService: updated profile (source=%s, samples=%d, style=%s)",
-                    aiProfile != null ? "AI" : "LOCAL", merged.getSampleCount(), merged.getDetectedGamemodeStyle());
+            AiDebugTracer.trace(AiDebugTracer.Category.LEARN, logger,
+                    "Accepted profile merge (source=%s, samples=%d, style=%s, sprintJump=%.2f, retreat=%.2f, eat=%d)",
+                    aiProfile != null ? "AI" : "LOCAL",
+                    merged.getSampleCount(),
+                    merged.getDetectedGamemodeStyle(),
+                    merged.getSprintJumpProbability(),
+                    merged.getRetreatHealthThreshold(),
+                    merged.getEatFoodThreshold());
             return merged;
         } catch (IOException ioEx) {
             logger.log(Level.WARNING, "[ProfileLearnerService] Failed to persist server_profile.json: "
                     + ioEx.getMessage(), ioEx);
+            AiDebugTracer.trace(AiDebugTracer.Category.LEARN, logger,
+                    "Failed to persist server_profile.json: %s", ioEx.getMessage());
             return this.currentProfile;
         } catch (Throwable t) {
             logger.log(Level.WARNING, "[ProfileLearnerService] Unexpected error during profile learning: "
                     + t.getMessage(), t);
+            AiDebugTracer.trace(AiDebugTracer.Category.LEARN, logger,
+                    "Unexpected profile learning failure: %s", t.getMessage());
             return this.currentProfile;
+        }
+    }
+
+    private void traceSkippedCycle(long nowMs, String reason, int newSamples, long elapsedMs) {
+        if (!AiDebugTracer.isEnabled()) {
+            return;
+        }
+        if (lastSkipTraceMs == Long.MIN_VALUE || (nowMs - lastSkipTraceMs) >= SKIP_TRACE_INTERVAL_MS) {
+            lastSkipTraceMs = nowMs;
+            AiDebugTracer.trace(AiDebugTracer.Category.LEARN, logger,
+                    "Skipped learning cycle (reason=%s, newSamples=%d, elapsedSec=%d)",
+                    reason, newSamples, elapsedMs / 1000L);
         }
     }
 

@@ -1,24 +1,21 @@
 package org.phantam.fozminespoofcore.ai.client;
 
-import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
-import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofcore.ai.config.AiBehaviorConfig;
+import org.phantam.fozminespoofcore.ai.debug.AiDebugTracer;
 import org.phantam.fozminespoofcore.ai.model.BatchDecisionRequest;
 import org.phantam.fozminespoofcore.ai.model.BatchDecisionResponse;
 import org.phantam.fozminespoofcore.ai.model.BehaviorSummarySnapshot;
 import org.phantam.fozminespoofcore.ai.model.ServerBehaviorProfile;
+import org.phantam.fozminespoofcore.chat.ai.AiTrafficController;
 
-import java.net.URI;
-import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZonedDateTime;
@@ -26,9 +23,12 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -45,19 +45,19 @@ import java.util.regex.Pattern;
 
 /**
  * Asynchronous HTTP client for LLM-driven batch bot decisions and server behavior profile synthesis.
- * Supports Gemini, OpenAI, Groq, and OpenAI-compatible custom endpoints with structured JSON mode,
- * sliding-window RPM rate limiting, upstream HTTP 429 cooldowns, non-blocking transient retries,
- * and automatic API key redaction in all logs and exception summaries.
+ * Delegates request/response wire formats to {@link AiProviderAdapter} strategies and prompt assembly
+ * to {@link AiBehaviorPromptBuilder}, optionally routing calls through a shared {@link AiTrafficController}
+ * with priority scheduling and upstream HTTP 429 backoff coordination.
  */
 public class AiApiClient {
 
-    static final String DEFAULT_OPENAI_ENDPOINT = "https://api.openai.com/v1/chat/completions";
-    static final String DEFAULT_GROQ_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions";
-    static final String DEFAULT_GEMINI_MODELS_BASE = "https://generativelanguage.googleapis.com/v1beta/models/";
+    static final String DEFAULT_OPENAI_ENDPOINT = OpenAiCompatibleProviderAdapter.DEFAULT_OPENAI_ENDPOINT;
+    static final String DEFAULT_GROQ_ENDPOINT = OpenAiCompatibleProviderAdapter.DEFAULT_GROQ_ENDPOINT;
+    static final String DEFAULT_GEMINI_MODELS_BASE = GeminiProviderAdapter.DEFAULT_GEMINI_MODELS_BASE;
 
-    static final String DEFAULT_GEMINI_MODEL = "gemini-2.5-flash";
-    static final String DEFAULT_OPENAI_MODEL = "gpt-4o-mini";
-    static final String DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile";
+    static final String DEFAULT_GEMINI_MODEL = GeminiProviderAdapter.DEFAULT_GEMINI_MODEL;
+    static final String DEFAULT_OPENAI_MODEL = OpenAiCompatibleProviderAdapter.DEFAULT_OPENAI_MODEL;
+    static final String DEFAULT_GROQ_MODEL = OpenAiCompatibleProviderAdapter.DEFAULT_GROQ_MODEL;
 
     private static final String PLACEHOLDER_API_KEY = "YOUR_API_KEY_HERE";
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(10);
@@ -66,9 +66,6 @@ public class AiApiClient {
     private static final long DEFAULT_BASE_RETRY_DELAY_MS = 1_200L;
     private static final long DEFAULT_429_COOLDOWN_MS = 10_000L;
     private static final long RATE_LIMIT_WINDOW_MS = 60_000L;
-    private static final int REASONING_MIN_TOKEN_HEADROOM = 512;
-    private static final int GEMINI_25_PRO_MIN_THINKING_BUDGET = 128;
-    private static final int GEMINI_25_PRO_EXTRA_HEADROOM = 256;
     private static final int MAX_ERROR_SUMMARY_LENGTH = 400;
 
     private static final Pattern CODE_FENCE_PATTERN = Pattern.compile(
@@ -76,29 +73,12 @@ public class AiApiClient {
             Pattern.MULTILINE
     );
 
-    private static final String BATCH_DECISION_SYSTEM_PROMPT = """
-            You are a Minecraft multiplayer bot strategic coordinator.
-            Given the learned ServerBehaviorProfile and a batch of bot snapshots, assign each bot a realistic,
-            human-like next strategic action.
-            Respond strictly with valid JSON matching:
-            {"decisions":[{"botId":"...","state":"IDLE|WANDER|MOVE_TO|MINE|GATHER|ATTACK|FLEE|EAT|CHAT|LOOK_AROUND|FOLLOW|SOCIALIZE","targetX":0.0,"targetY":64.0,"targetZ":0.0,"targetEntity":null,"chatMessage":null,"durationTicks":80,"urgency":0.5,"reason":"..."}]}
-            Keep targetX/Y/Z null unless state is MOVE_TO, MINE, GATHER, or FLEE. Keep chatMessage short and natural when state is CHAT or SOCIALIZE.
-            """.trim();
-
-    private static final String PROFILE_SYNTHESIS_SYSTEM_PROMPT = """
-            You are a Minecraft server player behavior analyst.
-            Given the current ServerBehaviorProfile and newly observed human player statistics, synthesize an updated profile.
-            Respond strictly with valid JSON containing ONLY these exact snake_case fields:
-            {"detected_gamemode_style":"SURVIVAL","sprint_jump_probability":0.35,"retreat_health_threshold":0.25,"eat_food_threshold":14,"avg_combat_strafe_intensity":0.40,"idle_look_frequency":0.30,"common_commands":["/spawn"],"chat_tone_summary":"casual survival gamer","sample_count":150}
-            """.trim();
-
     private static final AtomicInteger THREAD_COUNTER = new AtomicInteger(1);
 
     private final AiBehaviorConfig config;
     private final Logger logger;
-    private final String openAiEndpointUrl;
-    private final String groqEndpointUrl;
-    private final String geminiModelsBaseUrl;
+    private final AiTrafficController trafficController;
+    private final Map<String, AiProviderAdapter> adapters;
     private final Duration requestTimeoutOverride;
     private final long baseRetryDelayMs;
     private final LongSupplier clockMillis;
@@ -106,6 +86,7 @@ public class AiApiClient {
     private final ExecutorService httpExecutor;
     private final ScheduledExecutorService retryScheduler;
     private final HttpClient httpClient;
+    private final Set<CompletableFuture<?>> activeFutures = ConcurrentHashMap.newKeySet();
 
     private final Object rateLimitLock = new Object();
     private final Deque<Long> requestTimestampsMs = new ArrayDeque<>();
@@ -113,31 +94,46 @@ public class AiApiClient {
     private volatile boolean closed = false;
 
     public AiApiClient(AiBehaviorConfig config, Logger logger) {
+        this(config, logger, (AiTrafficController) null);
+    }
+
+    public AiApiClient(AiBehaviorConfig config, Logger logger, AiTrafficController trafficController) {
         this(config, logger, DEFAULT_OPENAI_ENDPOINT, DEFAULT_GROQ_ENDPOINT, DEFAULT_GEMINI_MODELS_BASE,
-                null, DEFAULT_BASE_RETRY_DELAY_MS, System::currentTimeMillis);
+                null, DEFAULT_BASE_RETRY_DELAY_MS, System::currentTimeMillis, trafficController);
     }
 
     AiApiClient(AiBehaviorConfig config, Logger logger,
                 String openAiEndpointUrl, String geminiModelsBaseUrl) {
         this(config, logger, openAiEndpointUrl, openAiEndpointUrl, geminiModelsBaseUrl,
-                null, DEFAULT_BASE_RETRY_DELAY_MS, System::currentTimeMillis);
+                null, DEFAULT_BASE_RETRY_DELAY_MS, System::currentTimeMillis, null);
     }
 
     AiApiClient(AiBehaviorConfig config, Logger logger,
                 String openAiEndpointUrl, String groqEndpointUrl, String geminiModelsBaseUrl) {
         this(config, logger, openAiEndpointUrl, groqEndpointUrl, geminiModelsBaseUrl,
-                null, DEFAULT_BASE_RETRY_DELAY_MS, System::currentTimeMillis);
+                null, DEFAULT_BASE_RETRY_DELAY_MS, System::currentTimeMillis, null);
     }
 
     AiApiClient(AiBehaviorConfig config, Logger logger,
                 String openAiEndpointUrl, String groqEndpointUrl, String geminiModelsBaseUrl,
                 Duration requestTimeoutOverride, long baseRetryDelayMs, LongSupplier clockMillis) {
+        this(config, logger, openAiEndpointUrl, groqEndpointUrl, geminiModelsBaseUrl,
+                requestTimeoutOverride, baseRetryDelayMs, clockMillis, null);
+    }
+
+    AiApiClient(AiBehaviorConfig config, Logger logger,
+                String openAiEndpointUrl, String groqEndpointUrl, String geminiModelsBaseUrl,
+                Duration requestTimeoutOverride, long baseRetryDelayMs, LongSupplier clockMillis,
+                AiTrafficController trafficController) {
         this.config = Objects.requireNonNull(config, "config");
         this.logger = (logger != null) ? logger : Logger.getLogger(AiApiClient.class.getName());
-        this.openAiEndpointUrl = nonBlankOrDefault(openAiEndpointUrl, DEFAULT_OPENAI_ENDPOINT);
-        this.groqEndpointUrl = nonBlankOrDefault(groqEndpointUrl, DEFAULT_GROQ_ENDPOINT);
-        String geminiBase = nonBlankOrDefault(geminiModelsBaseUrl, DEFAULT_GEMINI_MODELS_BASE);
-        this.geminiModelsBaseUrl = geminiBase.endsWith("/") ? geminiBase : geminiBase + "/";
+        this.trafficController = trafficController;
+        this.adapters = Map.of(
+                "GEMINI", new GeminiProviderAdapter(nonBlankOrDefault(geminiModelsBaseUrl, DEFAULT_GEMINI_MODELS_BASE)),
+                "OPENAI", OpenAiCompatibleProviderAdapter.openAi(nonBlankOrDefault(openAiEndpointUrl, DEFAULT_OPENAI_ENDPOINT)),
+                "GROQ", OpenAiCompatibleProviderAdapter.groq(nonBlankOrDefault(groqEndpointUrl, DEFAULT_GROQ_ENDPOINT)),
+                "CUSTOM", OpenAiCompatibleProviderAdapter.custom()
+        );
         this.requestTimeoutOverride = (requestTimeoutOverride != null
                 && !requestTimeoutOverride.isNegative()
                 && !requestTimeoutOverride.isZero()) ? requestTimeoutOverride : null;
@@ -168,9 +164,12 @@ public class AiApiClient {
         if (closed || request == null || request.bots().isEmpty()) {
             return CompletableFuture.completedFuture(null);
         }
-        String userPayload = request.toJson();
+        String systemPrompt = AiBehaviorPromptBuilder.buildBatchDecisionSystemPrompt(config);
+        String userPayload = AiBehaviorPromptBuilder.buildBatchDecisionUserPrompt(request);
         return executeStructuredJsonRequest(
-                BATCH_DECISION_SYSTEM_PROMPT,
+                AiDebugTracer.Category.BEHAVIOR,
+                AiTrafficController.Priority.BEHAVIOR_BATCH,
+                systemPrompt,
                 userPayload,
                 rawText -> {
                     BatchDecisionResponse parsed = BatchDecisionResponse.parseLenient(rawText);
@@ -188,17 +187,13 @@ public class AiApiClient {
         if (closed || snapshot == null) {
             return CompletableFuture.completedFuture(null);
         }
-        ServerBehaviorProfile safeCurrent = (currentProfile != null)
-                ? currentProfile.validated()
-                : ServerBehaviorProfile.coldStartDefault();
-
-        JsonObject userObj = new JsonObject();
-        userObj.add("current_profile", JsonParser.parseString(safeCurrent.toJson()));
-        userObj.add("observed_summary", buildSummaryJson(snapshot));
-
+        String systemPrompt = AiBehaviorPromptBuilder.buildProfileSynthesisSystemPrompt();
+        String userPrompt = AiBehaviorPromptBuilder.buildProfileSynthesisUserPrompt(currentProfile, snapshot, config);
         return executeStructuredJsonRequest(
-                PROFILE_SYNTHESIS_SYSTEM_PROMPT,
-                userObj.toString(),
+                AiDebugTracer.Category.LEARN,
+                AiTrafficController.Priority.PROFILE_LEARN,
+                systemPrompt,
+                userPrompt,
                 AiApiClient::parseProfileResponse
         );
     }
@@ -208,6 +203,10 @@ public class AiApiClient {
      */
     public void shutdown() {
         this.closed = true;
+        for (CompletableFuture<?> future : activeFutures) {
+            future.complete(null);
+        }
+        activeFutures.clear();
         retryScheduler.shutdownNow();
         httpExecutor.shutdownNow();
     }
@@ -217,18 +216,24 @@ public class AiApiClient {
      */
     public boolean isConfigured() {
         String provider = normalizeProvider(config.getEffectiveProvider());
-        return switch (provider) {
-            case "GEMINI", "OPENAI", "GROQ" -> sanitizeApiKey(config.getEffectiveApiKey()) != null;
-            case "CUSTOM" -> isValidHttpUri(config.getEffectiveEndpoint())
-                    && !config.getEffectiveModel().isBlank();
-            default -> false;
-        };
+        AiProviderAdapter adapter = adapters.get(provider);
+        if (adapter == null) {
+            return false;
+        }
+        return adapter.isReady(
+                sanitizeApiKey(config.getEffectiveApiKey()),
+                config.getEffectiveEndpoint(),
+                config.getEffectiveModel()
+        );
     }
 
     /**
-     * Returns {@code true} if requests are currently blocked by either a 429 cooldown or the sliding-window RPM limit.
+     * Returns {@code true} if requests are currently blocked by either upstream backoff or the local RPM limit.
      */
     public boolean isRateLimited() {
+        if (trafficController != null) {
+            return trafficController.isInGlobalBackoff();
+        }
         long now = clockMillis.getAsLong();
         synchronized (rateLimitLock) {
             if (now < rateLimitedUntilMs) {
@@ -243,7 +248,9 @@ public class AiApiClient {
         return rateLimitedUntilMs;
     }
 
-    private <T> CompletableFuture<T> executeStructuredJsonRequest(String systemPrompt,
+    private <T> CompletableFuture<T> executeStructuredJsonRequest(AiDebugTracer.Category domainCategory,
+                                                                  AiTrafficController.Priority priority,
+                                                                  String systemPrompt,
                                                                   String userPrompt,
                                                                   Function<String, T> domainParser) {
         if (closed) {
@@ -251,46 +258,122 @@ public class AiApiClient {
         }
 
         String provider = normalizeProvider(config.getEffectiveProvider());
+        AiProviderAdapter adapter = adapters.get(provider);
         String apiKey = sanitizeApiKey(config.getEffectiveApiKey());
 
-        if (!isProviderReady(provider, apiKey)) {
+        if (adapter == null) {
+            logger.warning("[AiApiClient] Unsupported AI provider '" + provider + "'.");
+            return CompletableFuture.completedFuture(null);
+        }
+        if (!adapter.isReady(apiKey, config.getEffectiveEndpoint(), config.getEffectiveModel())) {
             return CompletableFuture.completedFuture(null);
         }
 
-        if (!tryAcquireRateLimitPermit()) {
-            DebugLogger.log(logger, "AiApiClient: skipping %s request due to rate limit / 429 cooldown.", provider);
-            return CompletableFuture.completedFuture(null);
-        }
-
+        AiProviderAdapter.PreparedRequest prepared;
         try {
-            PreparedRequest prepared = buildHttpRequest(provider, apiKey, systemPrompt, userPrompt);
+            Duration timeout = (requestTimeoutOverride != null)
+                    ? requestTimeoutOverride
+                    : Duration.ofSeconds(Math.max(1, config.getTimeoutSeconds()));
+            prepared = adapter.buildRequest(
+                    apiKey,
+                    config.getEffectiveEndpoint(),
+                    config.getEffectiveModel(),
+                    systemPrompt,
+                    userPrompt,
+                    Math.max(1, config.getMaxTokens()),
+                    config.getTemperature(),
+                    timeout
+            );
             if (prepared == null) {
                 return CompletableFuture.completedFuture(null);
             }
-            return sendWithRetry(prepared.request(), prepared.providerLabel(), prepared.modelTag(), apiKey,
-                    body -> {
-                        String text = extractProviderText(provider, body);
-                        if (text == null || text.isBlank()) {
-                            return null;
-                        }
-                        return domainParser.apply(text);
-                    });
         } catch (Exception e) {
             logger.warning("[AiApiClient] Failed to prepare " + provider + " request: "
                     + formatException(e, apiKey));
             return CompletableFuture.completedFuture(null);
         }
+
+        Function<String, T> safeParser = body -> {
+            String text = adapter.extractResponseText(body, logger);
+            if (text == null || text.isBlank()) {
+                AiDebugTracer.trace(domainCategory, logger,
+                        "%s returned empty structured text (host=%s, model=%s) -> fallback",
+                        prepared.providerLabel(), prepared.targetHost(), prepared.modelName());
+                return null;
+            }
+            T parsed = domainParser.apply(text);
+            if (parsed == null) {
+                AiDebugTracer.trace(domainCategory, logger,
+                        "%s response failed domain parse (host=%s, model=%s) -> fallback",
+                        prepared.providerLabel(), prepared.targetHost(), prepared.modelName());
+            }
+            return parsed;
+        };
+
+        if (trafficController != null) {
+            return submitThroughTrafficController(domainCategory, priority, prepared, apiKey, safeParser);
+        }
+
+        if (!tryAcquireRateLimitPermit()) {
+            AiDebugTracer.trace(AiDebugTracer.Category.TRAFFIC, logger,
+                    "Skipped %s %s request due to local RPM limit / 429 cooldown (host=%s, model=%s)",
+                    priority.name(), provider, prepared.targetHost(), prepared.modelName());
+            return CompletableFuture.completedFuture(null);
+        }
+
+        AiDebugTracer.trace(domainCategory, logger,
+                "Dispatching %s request to host=%s model=%s",
+                prepared.providerLabel(), prepared.targetHost(), prepared.modelName());
+        return trackFuture(sendWithRetry(domainCategory, prepared, apiKey, safeParser));
     }
 
-    private boolean isProviderReady(String provider, String apiKey) {
-        return switch (provider) {
-            case "GEMINI", "OPENAI", "GROQ" -> apiKey != null;
-            case "CUSTOM" -> isValidHttpUri(config.getEffectiveEndpoint()) && !config.getEffectiveModel().isBlank();
-            default -> {
-                logger.warning("[AiApiClient] Unsupported AI provider '" + provider + "'.");
-                yield false;
+    private <T> CompletableFuture<T> submitThroughTrafficController(AiDebugTracer.Category domainCategory,
+                                                                    AiTrafficController.Priority priority,
+                                                                    AiProviderAdapter.PreparedRequest prepared,
+                                                                    String apiKey,
+                                                                    Function<String, T> responseParser) {
+        CompletableFuture<T> outerFuture = trackFuture(new CompletableFuture<>());
+        AiTrafficController.DispatchDecision decision = trafficController.submit(null, priority, () -> {
+            if (closed || outerFuture.isDone()) {
+                outerFuture.complete(null);
+                return CompletableFuture.completedFuture(null);
             }
-        };
+            AiDebugTracer.trace(domainCategory, logger,
+                    "Executing %s request (priority=%s, host=%s, model=%s)",
+                    prepared.providerLabel(), priority.name(), prepared.targetHost(), prepared.modelName());
+            CompletableFuture<T> attemptFuture = sendWithRetry(domainCategory, prepared, apiKey, responseParser);
+            attemptFuture.whenComplete((val, ex) -> {
+                if (ex != null) {
+                    outerFuture.complete(null);
+                } else {
+                    outerFuture.complete(val);
+                }
+            });
+            return attemptFuture;
+        });
+
+        AiTrafficController.SubmitResult submitResult = decision.result();
+        if (submitResult == AiTrafficController.SubmitResult.ACCEPTED
+                || submitResult == AiTrafficController.SubmitResult.QUEUED) {
+            AiDebugTracer.trace(AiDebugTracer.Category.TRAFFIC, logger,
+                    "TrafficController %s %s (provider=%s, host=%s, model=%s)",
+                    submitResult.name(), priority.name(), prepared.providerLabel(),
+                    prepared.targetHost(), prepared.modelName());
+            return outerFuture;
+        }
+
+        AiDebugTracer.trace(AiDebugTracer.Category.TRAFFIC, logger,
+                "TrafficController rejected %s (%s, retryAfter=%ds, host=%s, model=%s) -> fallback",
+                priority.name(), submitResult.name(), decision.retryAfterSeconds(),
+                prepared.targetHost(), prepared.modelName());
+        outerFuture.complete(null);
+        return outerFuture;
+    }
+
+    private <T> CompletableFuture<T> trackFuture(CompletableFuture<T> future) {
+        activeFutures.add(future);
+        future.whenComplete((r, e) -> activeFutures.remove(future));
+        return future;
     }
 
     private boolean tryAcquireRateLimitPermit() {
@@ -324,307 +407,6 @@ public class AiApiClient {
             if (targetUntil > rateLimitedUntilMs) {
                 rateLimitedUntilMs = targetUntil;
             }
-        }
-    }
-
-    private record PreparedRequest(HttpRequest request, String providerLabel, String modelTag) {}
-
-    private PreparedRequest buildHttpRequest(String provider, String apiKey,
-                                             String systemPrompt, String userPrompt) {
-        Duration timeout = (requestTimeoutOverride != null)
-                ? requestTimeoutOverride
-                : Duration.ofSeconds(Math.max(1, config.getTimeoutSeconds()));
-        int maxTokens = Math.max(1, config.getMaxTokens());
-        double temperature = config.getTemperature();
-
-        if ("GEMINI".equals(provider)) {
-            String model = normalizeGeminiModelName(config.getEffectiveModel());
-            if (model == null) {
-                model = DEFAULT_GEMINI_MODEL;
-            }
-            String encodedModel = URLEncoder.encode(model, StandardCharsets.UTF_8).replace("+", "%20");
-            String customEndpoint = config.getEffectiveEndpoint();
-            String url = isValidHttpUri(customEndpoint)
-                    ? customEndpoint.trim()
-                    : geminiModelsBaseUrl + encodedModel + ":generateContent";
-
-            JsonObject body = buildGeminiRequestBody(model, systemPrompt, userPrompt, maxTokens, temperature);
-            HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(url))
-                    .header("Content-Type", "application/json")
-                    .header("x-goog-api-key", apiKey)
-                    .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
-                    .timeout(timeout)
-                    .build();
-            return new PreparedRequest(request, "Gemini", " (model=" + model + ")");
-        }
-
-        if ("OPENAI".equals(provider)) {
-            String model = nonBlankOrDefault(config.getEffectiveModel(), DEFAULT_OPENAI_MODEL);
-            String customEndpoint = config.getEffectiveEndpoint();
-            String url = isValidHttpUri(customEndpoint) ? customEndpoint.trim() : openAiEndpointUrl;
-
-            JsonObject body = buildOpenAiCompatibleRequestBody(model, systemPrompt, userPrompt,
-                    maxTokens, temperature, true);
-            HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(url))
-                    .header("Content-Type", "application/json")
-                    .header("Authorization", "Bearer " + apiKey)
-                    .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
-                    .timeout(timeout)
-                    .build();
-            return new PreparedRequest(request, "OpenAI", " (model=" + model + ")");
-        }
-
-        if ("GROQ".equals(provider)) {
-            String model = nonBlankOrDefault(config.getEffectiveModel(), DEFAULT_GROQ_MODEL);
-            String customEndpoint = config.getEffectiveEndpoint();
-            String url = isValidHttpUri(customEndpoint) ? customEndpoint.trim() : groqEndpointUrl;
-
-            JsonObject body = buildOpenAiCompatibleRequestBody(model, systemPrompt, userPrompt,
-                    maxTokens, temperature, false);
-            HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(url))
-                    .header("Content-Type", "application/json")
-                    .header("Authorization", "Bearer " + apiKey)
-                    .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
-                    .timeout(timeout)
-                    .build();
-            return new PreparedRequest(request, "Groq", " (model=" + model + ")");
-        }
-
-        if ("CUSTOM".equals(provider)) {
-            String model = config.getEffectiveModel().trim();
-            String url = resolveCustomChatCompletionsUrl(config.getEffectiveEndpoint());
-            JsonObject body = buildOpenAiCompatibleRequestBody(model, systemPrompt, userPrompt,
-                    maxTokens, temperature, false);
-            HttpRequest.Builder builder = HttpRequest.newBuilder()
-                    .uri(URI.create(url))
-                    .header("Content-Type", "application/json")
-                    .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
-                    .timeout(timeout);
-            if (apiKey != null) {
-                builder.header("Authorization", "Bearer " + apiKey);
-            }
-            return new PreparedRequest(builder.build(), "Custom endpoint", " (model=" + model + ")");
-        }
-
-        return null;
-    }
-
-    static JsonObject buildGeminiRequestBody(String modelName, String systemPrompt, String userPrompt,
-                                             int maxTokens, double temperature) {
-        JsonObject root = new JsonObject();
-
-        if (systemPrompt != null && !systemPrompt.isBlank()) {
-            JsonObject sysInstr = new JsonObject();
-            JsonArray sysParts = new JsonArray();
-            JsonObject sysText = new JsonObject();
-            sysText.addProperty("text", systemPrompt);
-            sysParts.add(sysText);
-            sysInstr.add("parts", sysParts);
-            root.add("system_instruction", sysInstr);
-        }
-
-        JsonArray contents = new JsonArray();
-        JsonObject userTurn = new JsonObject();
-        userTurn.addProperty("role", "user");
-        JsonArray parts = new JsonArray();
-        JsonObject textPart = new JsonObject();
-        textPart.addProperty("text", userPrompt);
-        parts.add(textPart);
-        userTurn.add("parts", parts);
-        contents.add(userTurn);
-        root.add("contents", contents);
-
-        JsonObject genConfig = new JsonObject();
-        int baseMaxTokens = Math.max(1, maxTokens);
-        int effectiveMaxTokens = baseMaxTokens;
-        String lower = modelName != null ? modelName.trim().toLowerCase(Locale.ROOT) : "";
-        if (lower.startsWith("gemini-2.5")) {
-            JsonObject thinkingConfig = new JsonObject();
-            if (lower.contains("flash")) {
-                thinkingConfig.addProperty("thinkingBudget", 0);
-            } else {
-                thinkingConfig.addProperty("thinkingBudget", GEMINI_25_PRO_MIN_THINKING_BUDGET);
-                effectiveMaxTokens = Math.max(baseMaxTokens, baseMaxTokens + GEMINI_25_PRO_EXTRA_HEADROOM);
-            }
-            genConfig.add("thinkingConfig", thinkingConfig);
-        } else if (lower.startsWith("gemini-3") || lower.startsWith("gemini-4")) {
-            JsonObject thinkingConfig = new JsonObject();
-            if (lower.contains("flash")) {
-                thinkingConfig.addProperty("thinkingLevel", "minimal");
-            } else {
-                thinkingConfig.addProperty("thinkingLevel", "low");
-                effectiveMaxTokens = Math.max(baseMaxTokens, REASONING_MIN_TOKEN_HEADROOM);
-            }
-            genConfig.add("thinkingConfig", thinkingConfig);
-        }
-
-        genConfig.addProperty("responseMimeType", "application/json");
-        genConfig.addProperty("maxOutputTokens", effectiveMaxTokens);
-        genConfig.addProperty("temperature", temperature);
-        root.add("generationConfig", genConfig);
-
-        return root;
-    }
-
-    static JsonObject buildOpenAiCompatibleRequestBody(String modelName, String systemPrompt, String userPrompt,
-                                                       int maxTokens, double temperature, boolean useMaxCompletionTokens) {
-        JsonObject root = new JsonObject();
-        root.addProperty("model", modelName);
-
-        JsonArray messages = new JsonArray();
-        if (systemPrompt != null && !systemPrompt.isBlank()) {
-            JsonObject sysObj = new JsonObject();
-            sysObj.addProperty("role", "system");
-            sysObj.addProperty("content", systemPrompt);
-            messages.add(sysObj);
-        }
-        JsonObject userObj = new JsonObject();
-        userObj.addProperty("role", "user");
-        userObj.addProperty("content", userPrompt);
-        messages.add(userObj);
-        root.add("messages", messages);
-
-        JsonObject responseFormat = new JsonObject();
-        responseFormat.addProperty("type", "json_object");
-        root.add("response_format", responseFormat);
-
-        int safeTokens = Math.max(1, maxTokens);
-        if (useMaxCompletionTokens) {
-            boolean reasoningModel = isOpenAiReasoningModel(modelName);
-            if (reasoningModel) {
-                root.addProperty("max_completion_tokens", Math.max(safeTokens, REASONING_MIN_TOKEN_HEADROOM));
-            } else {
-                root.addProperty("max_completion_tokens", safeTokens);
-                root.addProperty("temperature", temperature);
-            }
-        } else {
-            root.addProperty("max_tokens", safeTokens);
-            root.addProperty("temperature", temperature);
-        }
-
-        return root;
-    }
-
-    static boolean isOpenAiReasoningModel(String modelName) {
-        if (modelName == null) {
-            return false;
-        }
-        String lower = modelName.trim().toLowerCase(Locale.ROOT);
-        return lower.startsWith("o1")
-                || lower.startsWith("o3")
-                || lower.startsWith("o4")
-                || lower.startsWith("gpt-5");
-    }
-
-    static String normalizeGeminiModelName(String rawModelName) {
-        if (rawModelName == null) {
-            return null;
-        }
-        String trimmed = rawModelName.trim();
-        if (trimmed.regionMatches(true, 0, "models/", 0, "models/".length())) {
-            trimmed = trimmed.substring("models/".length()).trim();
-        }
-        return trimmed.isEmpty() ? null : trimmed;
-    }
-
-    static String resolveCustomChatCompletionsUrl(String rawApiUrl) {
-        String normalized = rawApiUrl.trim();
-        while (normalized.endsWith("/")) {
-            normalized = normalized.substring(0, normalized.length() - 1);
-        }
-        return normalized.endsWith("/chat/completions")
-                ? normalized
-                : normalized + "/chat/completions";
-    }
-
-    private String extractProviderText(String provider, String responseBody) {
-        if ("GEMINI".equals(provider)) {
-            return parseGeminiText(responseBody, logger);
-        }
-        return parseOpenAiText(responseBody, provider, logger);
-    }
-
-    static String parseGeminiText(String json, Logger log) {
-        if (json == null || json.isBlank()) {
-            return null;
-        }
-        try {
-            JsonElement parsed = JsonParser.parseString(json);
-            if (!parsed.isJsonObject()) {
-                return null;
-            }
-            JsonObject root = parsed.getAsJsonObject();
-            JsonElement candidatesEl = root.get("candidates");
-            if (candidatesEl == null || !candidatesEl.isJsonArray() || candidatesEl.getAsJsonArray().isEmpty()) {
-                return null;
-            }
-            JsonObject first = candidatesEl.getAsJsonArray().get(0).getAsJsonObject();
-            JsonElement contentEl = first.get("content");
-            if (contentEl == null || !contentEl.isJsonObject()) {
-                return null;
-            }
-            JsonElement partsEl = contentEl.getAsJsonObject().get("parts");
-            if (partsEl == null || !partsEl.isJsonArray()) {
-                return null;
-            }
-            StringBuilder combined = new StringBuilder();
-            for (JsonElement partEl : partsEl.getAsJsonArray()) {
-                if (partEl == null || !partEl.isJsonObject()) {
-                    continue;
-                }
-                JsonObject partObj = partEl.getAsJsonObject();
-                JsonElement thoughtEl = partObj.get("thought");
-                if (thoughtEl != null && thoughtEl.isJsonPrimitive() && thoughtEl.getAsBoolean()) {
-                    continue;
-                }
-                JsonElement textEl = partObj.get("text");
-                if (textEl != null && textEl.isJsonPrimitive()) {
-                    combined.append(textEl.getAsString());
-                }
-            }
-            return combined.isEmpty() ? null : combined.toString();
-        } catch (Exception e) {
-            if (log != null) {
-                log.warning("[AiApiClient] Failed to parse Gemini response JSON: " + formatException(e, null));
-            }
-            return null;
-        }
-    }
-
-    static String parseOpenAiText(String json, String providerLabel, Logger log) {
-        if (json == null || json.isBlank()) {
-            return null;
-        }
-        try {
-            JsonElement parsed = JsonParser.parseString(json);
-            if (!parsed.isJsonObject()) {
-                return null;
-            }
-            JsonObject root = parsed.getAsJsonObject();
-            JsonElement choicesEl = root.get("choices");
-            if (choicesEl == null || !choicesEl.isJsonArray() || choicesEl.getAsJsonArray().isEmpty()) {
-                return null;
-            }
-            JsonObject first = choicesEl.getAsJsonArray().get(0).getAsJsonObject();
-            JsonElement messageEl = first.get("message");
-            if (messageEl == null || !messageEl.isJsonObject()) {
-                return null;
-            }
-            JsonElement contentEl = messageEl.getAsJsonObject().get("content");
-            if (contentEl != null && contentEl.isJsonPrimitive()) {
-                String content = contentEl.getAsString();
-                return content.isBlank() ? null : content;
-            }
-            return null;
-        } catch (Exception e) {
-            if (log != null) {
-                log.warning("[AiApiClient] Failed to parse " + providerLabel + " response JSON: "
-                        + formatException(e, null));
-            }
-            return null;
         }
     }
 
@@ -668,74 +450,39 @@ public class AiApiClient {
         return text;
     }
 
-    private JsonObject buildSummaryJson(BehaviorSummarySnapshot snapshot) {
-        JsonObject obj = new JsonObject();
-        obj.addProperty("total_clips", snapshot.totalClips());
-        obj.addProperty("new_samples_since_last_learn", snapshot.newSamplesSinceLastLearn());
-        obj.addProperty("observed_sprint_jump_rate", snapshot.observedSprintJumpRate());
-        obj.addProperty("observed_combat_strafe_intensity", snapshot.observedCombatStrafeIntensity());
-        obj.addProperty("observed_idle_look_frequency", snapshot.observedIdleLookFrequency());
-        obj.addProperty("avg_eat_food_level", snapshot.avgEatFoodLevel());
-        obj.addProperty("eat_observation_count", snapshot.eatObservationCount());
-        obj.addProperty("avg_retreat_health_ratio", snapshot.avgRetreatHealthRatio());
-        obj.addProperty("retreat_observation_count", snapshot.retreatObservationCount());
-
-        JsonObject actionTags = new JsonObject();
-        snapshot.actionTagCounts().forEach(actionTags::addProperty);
-        obj.add("action_tag_counts", actionTags);
-
-        JsonObject commands = new JsonObject();
-        int maxCmds = Math.max(0, config.getMaxCommandSamplesPerBatch());
-        snapshot.commandCounts().entrySet().stream()
-                .sorted((a, b) -> Integer.compare(b.getValue(), a.getValue()))
-                .limit(maxCmds)
-                .forEach(entry -> commands.addProperty(entry.getKey(), entry.getValue()));
-        obj.add("command_counts", commands);
-
-        JsonArray chats = new JsonArray();
-        int maxChats = Math.max(0, config.getMaxChatSamplesPerBatch());
-        int chatCount = 0;
-        for (String sample : snapshot.recentChatSamples()) {
-            if (chatCount >= maxChats) {
-                break;
-            }
-            if (sample != null && !sample.isBlank()) {
-                chats.add(sample);
-                chatCount++;
-            }
-        }
-        obj.add("recent_chat_samples", chats);
-        return obj;
-    }
-
     // --------------------- Non-Blocking Retries & Redaction ---------------------
 
-    private <T> CompletableFuture<T> sendWithRetry(HttpRequest request,
-                                                   String providerLabel,
-                                                   String modelTag,
+    private <T> CompletableFuture<T> sendWithRetry(AiDebugTracer.Category domainCategory,
+                                                   AiProviderAdapter.PreparedRequest prepared,
                                                    String apiKey,
                                                    Function<String, T> responseParser) {
         CompletableFuture<T> result = new CompletableFuture<>();
-        executeAttempt(request, providerLabel, modelTag, apiKey, responseParser, 0, 0, result);
+        long startedAtMs = clockMillis.getAsLong();
+        executeAttempt(domainCategory, prepared, apiKey, responseParser, 0, 0, startedAtMs, result);
         return result;
     }
 
-    private <T> void executeAttempt(HttpRequest request,
-                                    String providerLabel,
-                                    String modelTag,
+    private <T> void executeAttempt(AiDebugTracer.Category domainCategory,
+                                    AiProviderAdapter.PreparedRequest prepared,
                                     String apiKey,
                                     Function<String, T> responseParser,
                                     int httpRetriesUsed,
                                     int timeoutRetriesUsed,
+                                    long startedAtMs,
                                     CompletableFuture<T> result) {
         if (closed || result.isDone()) {
             result.complete(null);
             return;
         }
+        HttpRequest request = prepared.request();
+        String providerLabel = prepared.providerLabel();
+        String modelTag = prepared.modelTag();
         int totalRetriesUsed = httpRetriesUsed + timeoutRetriesUsed;
+
         try {
             httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofString())
                     .whenComplete((response, ex) -> {
+                        long latencyMs = Math.max(0L, clockMillis.getAsLong() - startedAtMs);
                         try {
                             if (ex != null) {
                                 if (isHttpTimeoutException(ex)
@@ -743,31 +490,49 @@ public class AiApiClient {
                                         && totalRetriesUsed < MAX_TRANSIENT_HTTP_RETRIES
                                         && !closed) {
                                     long delayMs = computeRetryDelayMs(totalRetriesUsed + 1);
-                                    DebugLogger.log(logger,
-                                            "AiApiClient: %s request timed out%s (attempt %d/%d); retrying in %dms: %s",
-                                            providerLabel, modelTag, timeoutRetriesUsed + 1, MAX_TIMEOUT_RETRIES + 1,
+                                    AiDebugTracer.trace(AiDebugTracer.Category.TRAFFIC, logger,
+                                            "%s timeout on host=%s model=%s (attempt %d/%d); retrying in %dms: %s",
+                                            providerLabel, prepared.targetHost(), prepared.modelName(),
+                                            timeoutRetriesUsed + 1, MAX_TIMEOUT_RETRIES + 1,
                                             delayMs, formatException(ex, apiKey));
                                     scheduleRetry(delayMs, () -> executeAttempt(
-                                            request, providerLabel, modelTag, apiKey, responseParser,
-                                            httpRetriesUsed, timeoutRetriesUsed + 1, result), result);
+                                            domainCategory, prepared, apiKey, responseParser,
+                                            httpRetriesUsed, timeoutRetriesUsed + 1, startedAtMs, result), result);
                                     return;
                                 }
                                 String attemptsSuffix = totalRetriesUsed > 0
                                         ? " after " + (totalRetriesUsed + 1) + " attempts" : "";
                                 logger.warning("[AiApiClient] " + providerLabel + " request failed" + modelTag
                                         + attemptsSuffix + ": " + formatException(ex, apiKey));
+                                AiDebugTracer.trace(domainCategory, logger,
+                                        "%s request failed (host=%s, model=%s, latencyMs=%d, err=%s) -> fallback",
+                                        providerLabel, prepared.targetHost(), prepared.modelName(),
+                                        latencyMs, formatException(ex, apiKey));
                                 result.complete(null);
                                 return;
                             }
 
                             int status = response.statusCode();
                             if (status == 200) {
+                                if (trafficController != null) {
+                                    trafficController.recordUpstreamSuccess();
+                                }
+                                AiDebugTracer.trace(domainCategory, logger,
+                                        "%s HTTP 200 (host=%s, model=%s, latencyMs=%d)",
+                                        providerLabel, prepared.targetHost(), prepared.modelName(), latencyMs);
                                 result.complete(responseParser.apply(response.body()));
                                 return;
                             }
                             if (status == 429) {
                                 int retryAfter = parseRetryAfterSeconds(response);
                                 applyRateLimitCooldown(retryAfter);
+                                if (trafficController != null) {
+                                    trafficController.recordUpstreamRateLimit(retryAfter);
+                                }
+                                AiDebugTracer.trace(AiDebugTracer.Category.TRAFFIC, logger,
+                                        "%s HTTP 429 backoff notified (host=%s, model=%s, retryAfter=%ds, latencyMs=%d)",
+                                        providerLabel, prepared.targetHost(), prepared.modelName(),
+                                        retryAfter, latencyMs);
                                 logger.warning("[AiApiClient] " + providerLabel + " HTTP 429" + modelTag
                                         + " (Retry-After=" + retryAfter + "s): "
                                         + summarizeErrorBody(response.body(), apiKey));
@@ -779,14 +544,14 @@ public class AiApiClient {
                                     && totalRetriesUsed < MAX_TRANSIENT_HTTP_RETRIES
                                     && !closed) {
                                 long delayMs = computeRetryDelayMs(totalRetriesUsed + 1);
-                                DebugLogger.log(logger,
-                                        "AiApiClient: %s HTTP %d%s (attempt %d/%d); retrying in %dms: %s",
-                                        providerLabel, status, modelTag, httpRetriesUsed + 1,
-                                        MAX_TRANSIENT_HTTP_RETRIES + 1, delayMs,
+                                AiDebugTracer.trace(AiDebugTracer.Category.TRAFFIC, logger,
+                                        "%s HTTP %d on host=%s model=%s (attempt %d/%d); retrying in %dms: %s",
+                                        providerLabel, status, prepared.targetHost(), prepared.modelName(),
+                                        httpRetriesUsed + 1, MAX_TRANSIENT_HTTP_RETRIES + 1, delayMs,
                                         summarizeErrorBody(response.body(), apiKey));
                                 scheduleRetry(delayMs, () -> executeAttempt(
-                                        request, providerLabel, modelTag, apiKey, responseParser,
-                                        httpRetriesUsed + 1, timeoutRetriesUsed, result), result);
+                                        domainCategory, prepared, apiKey, responseParser,
+                                        httpRetriesUsed + 1, timeoutRetriesUsed, startedAtMs, result), result);
                                 return;
                             }
 
@@ -794,6 +559,9 @@ public class AiApiClient {
                                     ? " after " + (totalRetriesUsed + 1) + " attempts" : "";
                             logger.warning("[AiApiClient] " + providerLabel + " HTTP " + status + modelTag
                                     + attemptsSuffix + ": " + summarizeErrorBody(response.body(), apiKey));
+                            AiDebugTracer.trace(domainCategory, logger,
+                                    "%s HTTP %d (host=%s, model=%s, latencyMs=%d) -> fallback",
+                                    providerLabel, status, prepared.targetHost(), prepared.modelName(), latencyMs);
                             result.complete(null);
                         } catch (Throwable unexpected) {
                             logger.warning("[AiApiClient] " + providerLabel + " response handling failed" + modelTag
@@ -938,18 +706,7 @@ public class AiApiClient {
     }
 
     static String redactSecret(String text, String secret) {
-        if (text == null) {
-            return "";
-        }
-        if (secret == null || secret.isEmpty()) {
-            return text;
-        }
-        String redacted = text.replace(secret, "[REDACTED]");
-        String encoded = URLEncoder.encode(secret, StandardCharsets.UTF_8);
-        if (!encoded.equals(secret)) {
-            redacted = redacted.replace(encoded, "[REDACTED]");
-        }
-        return redacted;
+        return AiProviderAdapter.redactSecret(text, secret);
     }
 
     private static String normalizeProvider(String raw) {
@@ -964,22 +721,6 @@ public class AiApiClient {
             case "CUSTOM", "CUSTOM-LOCAL", "LOCAL", "OLLAMA", "LMSTUDIO", "VLLM" -> "CUSTOM";
             default -> upper;
         };
-    }
-
-    private static boolean isValidHttpUri(String rawUrl) {
-        if (rawUrl == null || rawUrl.isBlank()) {
-            return false;
-        }
-        try {
-            URI uri = URI.create(rawUrl.trim());
-            String scheme = uri.getScheme();
-            return scheme != null
-                    && ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))
-                    && uri.getHost() != null
-                    && !uri.getHost().isBlank();
-        } catch (Exception e) {
-            return false;
-        }
     }
 
     private static String nonBlankOrDefault(String value, String fallback) {

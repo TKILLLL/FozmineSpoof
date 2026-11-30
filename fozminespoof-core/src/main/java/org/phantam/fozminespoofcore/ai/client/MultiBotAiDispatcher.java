@@ -2,22 +2,13 @@ package org.phantam.fozminespoofcore.ai.client;
 
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
-import org.bukkit.Material;
 import org.bukkit.World;
-import org.bukkit.attribute.Attribute;
-import org.bukkit.attribute.AttributeInstance;
-import org.bukkit.block.Block;
-import org.bukkit.entity.Entity;
-import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Player;
-import org.bukkit.inventory.EntityEquipment;
-import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitTask;
-import org.bukkit.util.Vector;
 import org.phantam.fozminespoofapi.model.FakePlayerData;
-import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofcore.ai.config.AiBehaviorConfig;
+import org.phantam.fozminespoofcore.ai.debug.AiDebugTracer;
 import org.phantam.fozminespoofcore.ai.model.BatchDecisionRequest;
 import org.phantam.fozminespoofcore.ai.model.BatchDecisionResponse;
 import org.phantam.fozminespoofcore.ai.model.ContextVector;
@@ -43,22 +34,69 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiPredicate;
+import java.util.function.DoubleSupplier;
+import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import java.util.regex.Pattern;
 
 /**
  * Fast-loop multi-bot strategic decision dispatcher.
  * Aggregates dirty-flagged bots and periodic refresh candidates into a single batched LLM request
- * while enforcing per-bot decision cooldowns, single in-flight batching, and local heuristic fallback.
+ * while enforcing per-bot decision cooldowns, persona enrichment, self-talk suppression,
+ * global/per-bot chat rate gates, chat-engine delegation hooks, and weight-aware local fallback.
  */
 public class MultiBotAiDispatcher implements DirtyBotNotifier {
 
     private static final double ENTITY_SCAN_RADIUS = 16.0;
     private static final double ENTITY_SCAN_VERTICAL = 8.0;
+
+    /**
+     * Decoupled persona descriptor supplied for each bot snapshot without coupling {@code ai.client}
+     * directly to {@code chat.ai}.
+     */
+    public record BotPersonaInfo(
+            String personality,
+            String speakingStyle,
+            Map<String, Double> traitWeights
+    ) {
+        public BotPersonaInfo {
+            personality = (personality != null) ? personality.trim() : "";
+            speakingStyle = (speakingStyle != null) ? speakingStyle.trim() : "";
+            if (traitWeights == null || traitWeights.isEmpty()) {
+                traitWeights = Map.of();
+            } else {
+                Map<String, Double> sanitized = new HashMap<>();
+                for (Map.Entry<String, Double> entry : traitWeights.entrySet()) {
+                    if (entry.getKey() != null && !entry.getKey().isBlank()
+                            && entry.getValue() != null
+                            && Double.isFinite(entry.getValue())
+                            && entry.getValue() >= 0.0) {
+                        sanitized.put(entry.getKey().trim().toLowerCase(Locale.ROOT), entry.getValue());
+                    }
+                }
+                traitWeights = Map.copyOf(sanitized);
+            }
+        }
+
+        public BotPersonaInfo(String personality, String speakingStyle) {
+            this(personality, speakingStyle, Map.of());
+        }
+    }
+
+    /**
+     * Functional hook allowing behavior-triggered chat lines to be routed through the chat engine.
+     */
+    @FunctionalInterface
+    public interface BehaviorChatDispatcher {
+        boolean dispatch(Player bot, String message);
+    }
 
     record DirtyEntry(UUID botId, String reason, long markedAtTick) {}
 
@@ -72,10 +110,19 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
     private final Supplier<String> recentChatSupplier;
     private final Executor mainThreadExecutor;
     private final LongSupplier tickSupplier;
+    private final LongSupplier chatClockMillis;
+    private final DoubleSupplier chatRollSupplier;
     private final Logger logger;
+
+    private volatile Function<Player, BotPersonaInfo> personaProvider;
+    private volatile BiPredicate<Player, String> chatInterceptor;
 
     private final ConcurrentHashMap<UUID, DirtyEntry> dirtyQueue = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, Long> lastDecisionTickByBot = new ConcurrentHashMap<>();
+    private final Object chatGateLock = new Object();
+    private final Map<UUID, Long> lastChatMsByBot = new HashMap<>();
+    private long lastGlobalChatMs = Long.MIN_VALUE;
+
     private final AtomicBoolean batchInFlight = new AtomicBoolean(false);
     private final AtomicLong internalTickFallback = new AtomicLong(0L);
 
@@ -95,11 +142,39 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
                 aiApiClient,
                 profileProvider,
                 decisionApplier,
+                fakePlayerManager,
+                serverContextTracker,
+                null,
+                null,
+                logger
+        );
+    }
+
+    public MultiBotAiDispatcher(JavaPlugin plugin,
+                                AiBehaviorConfig config,
+                                AiApiClient aiApiClient,
+                                ProfileProvider profileProvider,
+                                DecisionApplier decisionApplier,
+                                FakePlayerManager fakePlayerManager,
+                                ServerContextTracker serverContextTracker,
+                                Function<Player, BotPersonaInfo> personaProvider,
+                                BiPredicate<Player, String> chatInterceptor,
+                                Logger logger) {
+        this(
+                plugin,
+                config,
+                aiApiClient,
+                profileProvider,
+                decisionApplier,
                 () -> collectOnlineBotPlayers(fakePlayerManager),
                 () -> resolveWorldTimePhase(serverContextTracker),
                 () -> resolveRecentChatSnippet(serverContextTracker),
                 createBukkitMainExecutor(plugin),
                 createBukkitTickSupplier(plugin),
+                System::currentTimeMillis,
+                () -> ThreadLocalRandom.current().nextDouble(),
+                personaProvider,
+                chatInterceptor,
                 logger != null ? logger : (plugin != null ? plugin.getLogger() : Logger.getLogger(MultiBotAiDispatcher.class.getName()))
         );
     }
@@ -125,6 +200,43 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
                 recentChatSupplier,
                 mainThreadExecutor,
                 tickSupplier,
+                System::currentTimeMillis,
+                () -> ThreadLocalRandom.current().nextDouble(),
+                null,
+                null,
+                logger
+        );
+    }
+
+    MultiBotAiDispatcher(AiBehaviorConfig config,
+                         AiApiClient aiApiClient,
+                         ProfileProvider profileProvider,
+                         DecisionApplier decisionApplier,
+                         Supplier<Collection<Player>> activeBotsSupplier,
+                         Supplier<String> worldTimePhaseSupplier,
+                         Supplier<String> recentChatSupplier,
+                         Executor mainThreadExecutor,
+                         LongSupplier tickSupplier,
+                         LongSupplier chatClockMillis,
+                         DoubleSupplier chatRollSupplier,
+                         Function<Player, BotPersonaInfo> personaProvider,
+                         BiPredicate<Player, String> chatInterceptor,
+                         Logger logger) {
+        this(
+                null,
+                config,
+                aiApiClient,
+                profileProvider,
+                decisionApplier,
+                activeBotsSupplier,
+                worldTimePhaseSupplier,
+                recentChatSupplier,
+                mainThreadExecutor,
+                tickSupplier,
+                chatClockMillis,
+                chatRollSupplier,
+                personaProvider,
+                chatInterceptor,
                 logger
         );
     }
@@ -139,6 +251,10 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
                                  Supplier<String> recentChatSupplier,
                                  Executor mainThreadExecutor,
                                  LongSupplier tickSupplier,
+                                 LongSupplier chatClockMillis,
+                                 DoubleSupplier chatRollSupplier,
+                                 Function<Player, BotPersonaInfo> personaProvider,
+                                 BiPredicate<Player, String> chatInterceptor,
                                  Logger logger) {
         this.plugin = plugin;
         this.config = Objects.requireNonNull(config, "config");
@@ -150,7 +266,23 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
         this.recentChatSupplier = recentChatSupplier != null ? recentChatSupplier : () -> "";
         this.mainThreadExecutor = mainThreadExecutor != null ? mainThreadExecutor : Runnable::run;
         this.tickSupplier = tickSupplier != null ? tickSupplier : internalTickFallback::incrementAndGet;
+        this.chatClockMillis = chatClockMillis != null ? chatClockMillis : System::currentTimeMillis;
+        this.chatRollSupplier = chatRollSupplier != null ? chatRollSupplier : () -> ThreadLocalRandom.current().nextDouble();
+        this.personaProvider = personaProvider;
+        this.chatInterceptor = chatInterceptor;
         this.logger = logger != null ? logger : Logger.getLogger(MultiBotAiDispatcher.class.getName());
+    }
+
+    public void setPersonaProvider(Function<Player, BotPersonaInfo> personaProvider) {
+        this.personaProvider = personaProvider;
+    }
+
+    public void setChatInterceptor(BiPredicate<Player, String> chatInterceptor) {
+        this.chatInterceptor = chatInterceptor;
+    }
+
+    public void setBehaviorChatDispatcher(BehaviorChatDispatcher dispatcher) {
+        this.chatInterceptor = (dispatcher != null) ? dispatcher::dispatch : null;
     }
 
     /**
@@ -163,8 +295,9 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
         }
         long period = Math.max(10L, config.getDispatcherFlushIntervalTicks());
         this.flushTask = Bukkit.getScheduler().runTaskTimer(plugin, this::flushBatchCycle, period, period);
-        DebugLogger.log(logger, "MultiBotAiDispatcher: started (flushIntervalTicks=%d, maxBotsPerBatch=%d)",
-                period, config.getMaxBotsPerBatch());
+        AiDebugTracer.trace(AiDebugTracer.Category.BEHAVIOR, logger,
+                "Dispatcher started (flushIntervalTicks=%d, maxBotsPerBatch=%d, cooldownTicks=%d)",
+                period, config.getMaxBotsPerBatch(), config.getMinDecisionCooldownTicks());
     }
 
     /**
@@ -178,6 +311,10 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
         }
         dirtyQueue.clear();
         lastDecisionTickByBot.clear();
+        synchronized (chatGateLock) {
+            lastChatMsByBot.clear();
+            lastGlobalChatMs = Long.MIN_VALUE;
+        }
         batchInFlight.set(false);
     }
 
@@ -208,6 +345,9 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
         }
         dirtyQueue.remove(botId);
         lastDecisionTickByBot.remove(botId);
+        synchronized (chatGateLock) {
+            lastChatMsByBot.remove(botId);
+        }
     }
 
     /**
@@ -257,6 +397,8 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
 
     private void dispatchBatchInternal(boolean bypassCooldown, CompletableFuture<BatchDecisionResponse> completionOut) {
         if (!batchInFlight.compareAndSet(false, true)) {
+            AiDebugTracer.trace(AiDebugTracer.Category.BEHAVIOR, logger,
+                    "Skipped batch flush because another batch is already in flight");
             completionOut.complete(new BatchDecisionResponse(List.of()));
             return;
         }
@@ -290,6 +432,8 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
             dirtyQueue.keySet().removeIf(uuid -> !activeByUuid.containsKey(uuid));
 
             List<SelectedBot> selected = new ArrayList<>(maxPerBatch);
+            int dirtySelectedCount = 0;
+            int cooldownSkippedCount = 0;
 
             // 1. Pick eligible dirty bots oldest-first
             List<DirtyEntry> sortedDirty = dirtyQueue.values().stream()
@@ -304,14 +448,17 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
                     continue;
                 }
                 if (!bypassCooldown && isOnCooldown(entry.botId(), currentTick, cooldownTicks)) {
+                    cooldownSkippedCount++;
                     continue;
                 }
                 if (dirtyQueue.remove(entry.botId(), entry)) {
                     selected.add(new SelectedBot(bot, entry.reason()));
+                    dirtySelectedCount++;
                 }
             }
 
             // 2. Fill remaining batch slots with periodic refresh bots
+            int refreshSelectedCount = 0;
             if (selected.size() < maxPerBatch) {
                 for (Player bot : eligibleWorldBots) {
                     if (selected.size() >= maxPerBatch) {
@@ -325,13 +472,23 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
                     boolean refreshDue = (lastTick == null)
                             || (currentTick - lastTick >= periodicRefreshTicks)
                             || decisionApplier.isActionCompleted(botId);
-                    if (refreshDue && (bypassCooldown || !isOnCooldown(botId, currentTick, cooldownTicks))) {
-                        selected.add(new SelectedBot(bot, "PERIODIC_REFRESH"));
+                    if (refreshDue) {
+                        if (bypassCooldown || !isOnCooldown(botId, currentTick, cooldownTicks)) {
+                            selected.add(new SelectedBot(bot, "PERIODIC_REFRESH"));
+                            refreshSelectedCount++;
+                        } else {
+                            cooldownSkippedCount++;
+                        }
                     }
                 }
             }
 
             if (selected.isEmpty()) {
+                if (cooldownSkippedCount > 0) {
+                    AiDebugTracer.trace(AiDebugTracer.Category.BEHAVIOR, logger,
+                            "Batch cycle skipped (%d bot(s) on cooldown, tick=%d)",
+                            cooldownSkippedCount, currentTick);
+                }
                 batchInFlight.set(false);
                 completionOut.complete(new BatchDecisionResponse(List.of()));
                 return;
@@ -343,10 +500,15 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
 
             List<BatchDecisionRequest.BotSnapshot> snapshots = new ArrayList<>(selected.size());
             Map<String, Player> lookupByIdOrName = new HashMap<>(selected.size() * 2);
+            Map<UUID, BotPersonaInfo> personaByBotId = new HashMap<>(selected.size());
             for (SelectedBot sb : selected) {
                 Player bot = sb.bot();
                 UUID botId = bot.getUniqueId();
-                BatchDecisionRequest.BotSnapshot snap = buildSnapshot(bot, sb.reason(), chatSnippet);
+                BotPersonaInfo persona = resolvePersona(bot);
+                if (persona != null) {
+                    personaByBotId.put(botId, persona);
+                }
+                BatchDecisionRequest.BotSnapshot snap = buildSnapshot(bot, sb.reason(), chatSnippet, persona);
                 snapshots.add(snap);
                 lookupByIdOrName.put(botId.toString().toLowerCase(Locale.ROOT), bot);
                 if (bot.getName() != null && !bot.getName().isBlank()) {
@@ -355,27 +517,40 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
             }
 
             BatchDecisionRequest request = new BatchDecisionRequest(profile, currentTick, worldTimePhase, snapshots);
+            AiDebugTracer.trace(AiDebugTracer.Category.BEHAVIOR, logger,
+                    "Composed batch (bots=%d, dirty=%d, refresh=%d, cooldownSkipped=%d, phase=%s, bypass=%s)",
+                    snapshots.size(), dirtySelectedCount, refreshSelectedCount, cooldownSkippedCount,
+                    worldTimePhase, bypassCooldown);
 
             boolean canCallApi = aiApiClient != null
                     && aiApiClient.isConfigured()
                     && !aiApiClient.isRateLimited();
 
             if (!canCallApi) {
-                BatchDecisionResponse fallback = buildHeuristicFallback(request);
-                deliverDecisionsOnMainThread(fallback, lookupByIdOrName, currentTick, completionOut);
+                String skipReason = (aiApiClient == null) ? "no_client"
+                        : (!aiApiClient.isConfigured() ? "unconfigured" : "rate_limited");
+                AiDebugTracer.trace(AiDebugTracer.Category.BEHAVIOR, logger,
+                        "Using local heuristic fallback for %d bot(s) (reason=%s)",
+                        snapshots.size(), skipReason);
+                BatchDecisionResponse fallback = buildHeuristicFallback(request, personaByBotId);
+                deliverDecisionsOnMainThread(fallback, lookupByIdOrName, chatSnippet, currentTick, completionOut);
                 return;
             }
 
             aiApiClient.requestBatchDecisions(request)
                     .whenComplete((response, ex) -> {
                         if (ex != null) {
-                            DebugLogger.log(logger, "MultiBotAiDispatcher: AI batch failed (%s)", ex.getMessage());
+                            AiDebugTracer.trace(AiDebugTracer.Category.BEHAVIOR, logger,
+                                    "AI batch request failed (%s) -> heuristic fallback", ex.getMessage());
                         }
                         BatchDecisionResponse effective = response;
                         if (effective == null || effective.decisions().isEmpty()) {
-                            effective = buildHeuristicFallback(request);
+                            AiDebugTracer.trace(AiDebugTracer.Category.BEHAVIOR, logger,
+                                    "AI batch returned empty/null -> heuristic fallback for %d bot(s)",
+                                    snapshots.size());
+                            effective = buildHeuristicFallback(request, personaByBotId);
                         }
-                        deliverDecisionsOnMainThread(effective, lookupByIdOrName, currentTick, completionOut);
+                        deliverDecisionsOnMainThread(effective, lookupByIdOrName, chatSnippet, currentTick, completionOut);
                     });
         } catch (Throwable t) {
             batchInFlight.set(false);
@@ -386,6 +561,7 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
 
     private void deliverDecisionsOnMainThread(BatchDecisionResponse response,
                                               Map<String, Player> lookupByIdOrName,
+                                              String chatSnippet,
                                               long dispatchedTick,
                                               CompletableFuture<BatchDecisionResponse> completionOut) {
         BatchDecisionResponse safeResponse = (response != null)
@@ -393,6 +569,7 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
                 : new BatchDecisionResponse(List.of());
         try {
             mainThreadExecutor.execute(() -> {
+                List<BatchDecisionResponse.BotCommand> appliedCommands = new ArrayList<>(safeResponse.decisions().size());
                 try {
                     long applyTick = Math.max(dispatchedTick, tickSupplier.getAsLong());
                     for (BatchDecisionResponse.BotCommand cmd : safeResponse.decisions()) {
@@ -403,15 +580,25 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
                         if (target == null) {
                             continue;
                         }
+                        BatchDecisionResponse.BotCommand effectiveCmd = applyChatGuardsAndDelegation(
+                                target, cmd, chatSnippet);
                         lastDecisionTickByBot.put(target.getUniqueId(), applyTick);
-                        decisionApplier.applyStrategicDecision(target, cmd);
+                        decisionApplier.applyStrategicDecision(target, effectiveCmd);
+                        appliedCommands.add(effectiveCmd);
+                        AiDebugTracer.trace(AiDebugTracer.Category.BEHAVIOR, logger,
+                                "Applied decision for %s: state=%s duration=%d hasChat=%s reason=%s",
+                                safeBotName(target),
+                                effectiveCmd.state().name(),
+                                effectiveCmd.durationTicks(),
+                                effectiveCmd.chatMessage() != null,
+                                AiDebugTracer.truncate(effectiveCmd.reason(), 40));
                     }
                 } catch (Throwable t) {
                     logger.log(Level.WARNING, "[MultiBotAiDispatcher] Failed to apply decisions on main thread: "
                             + t.getMessage(), t);
                 } finally {
                     batchInFlight.set(false);
-                    completionOut.complete(safeResponse);
+                    completionOut.complete(new BatchDecisionResponse(appliedCommands));
                 }
             });
         } catch (Throwable scheduleFailure) {
@@ -420,11 +607,164 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
         }
     }
 
+    private BatchDecisionResponse.BotCommand applyChatGuardsAndDelegation(Player bot,
+                                                                           BatchDecisionResponse.BotCommand cmd,
+                                                                           String recentChatSnippet) {
+        String rawChat = cmd.chatMessage();
+        boolean hasChatText = rawChat != null && !rawChat.isBlank();
+        if (!hasChatText && cmd.state() != StrategicState.CHAT) {
+            return cmd;
+        }
+        if (!hasChatText) {
+            return stripChat(cmd, null);
+        }
+
+        String botName = safeBotName(bot);
+        if (!config.isAllowBehaviorChat()) {
+            AiDebugTracer.trace(AiDebugTracer.Category.BEHAVIOR, logger,
+                    "Dropped behavior chat for %s (reason=allow_behavior_chat_false)", botName);
+            return stripChat(cmd, "chat_disabled");
+        }
+
+        if (isSelfTalk(botName, rawChat, recentChatSnippet)) {
+            AiDebugTracer.trace(AiDebugTracer.Category.BEHAVIOR, logger,
+                    "Suppressed self-talk chat for %s (msg=%s)",
+                    botName, AiDebugTracer.truncate(rawChat, 48));
+            return stripChat(cmd, "self_talk_suppressed");
+        }
+
+        UUID botId = bot.getUniqueId();
+        long nowMs = chatClockMillis.getAsLong();
+        long globalGapMs = Math.max(0L, config.getMinGlobalChatGapSeconds() * 1000L);
+        long perBotGapMs = Math.max(0L, config.getPerBotChatCooldownSeconds() * 1000L);
+        double chatChance = config.getBehaviorChatChance();
+
+        synchronized (chatGateLock) {
+            if (globalGapMs > 0L && lastGlobalChatMs != Long.MIN_VALUE && (nowMs - lastGlobalChatMs) < globalGapMs) {
+                long remainingSec = Math.max(1L, (globalGapMs - (nowMs - lastGlobalChatMs) + 999L) / 1000L);
+                AiDebugTracer.trace(AiDebugTracer.Category.BEHAVIOR, logger,
+                        "Dropped behavior chat for %s (reason=global_cooldown, remaining=%ds)",
+                        botName, remainingSec);
+                return stripChat(cmd, "global_cooldown");
+            }
+
+            Long lastBotMs = lastChatMsByBot.get(botId);
+            if (perBotGapMs > 0L && lastBotMs != null && (nowMs - lastBotMs) < perBotGapMs) {
+                long remainingSec = Math.max(1L, (perBotGapMs - (nowMs - lastBotMs) + 999L) / 1000L);
+                AiDebugTracer.trace(AiDebugTracer.Category.BEHAVIOR, logger,
+                        "Dropped behavior chat for %s (reason=per_bot_cooldown, remaining=%ds)",
+                        botName, remainingSec);
+                return stripChat(cmd, "per_bot_cooldown");
+            }
+
+            if (chatChance <= 0.0 || (chatChance < 1.0 && chatRollSupplier.getAsDouble() >= chatChance)) {
+                AiDebugTracer.trace(AiDebugTracer.Category.BEHAVIOR, logger,
+                        "Dropped behavior chat for %s (reason=chat_chance, chance=%.2f)",
+                        botName, chatChance);
+                return stripChat(cmd, "chat_chance");
+            }
+
+            lastGlobalChatMs = nowMs;
+            lastChatMsByBot.put(botId, nowMs);
+        }
+
+        BiPredicate<Player, String> interceptor = this.chatInterceptor;
+        if (config.isDelegateToChatEngine() && interceptor != null) {
+            boolean delegated = false;
+            try {
+                delegated = interceptor.test(bot, rawChat.trim());
+            } catch (Throwable t) {
+                logger.log(Level.WARNING, "[MultiBotAiDispatcher] Chat interceptor failed for "
+                        + botName + ": " + t.getMessage(), t);
+            }
+            AiDebugTracer.trace(AiDebugTracer.Category.BEHAVIOR, logger,
+                    "Delegated behavior chat for %s to chat engine (accepted=%s)", botName, delegated);
+            return stripChat(cmd, delegated ? "delegated_to_chat_engine" : "chat_interceptor_declined");
+        }
+
+        return cmd;
+    }
+
+    private static BatchDecisionResponse.BotCommand stripChat(BatchDecisionResponse.BotCommand cmd, String tag) {
+        StrategicState nextState = cmd.state();
+        if (nextState == StrategicState.CHAT) {
+            nextState = (cmd.targetEntity() != null) ? StrategicState.SOCIALIZE : StrategicState.IDLE;
+        }
+        String nextReason = cmd.reason();
+        if (tag != null && !tag.isBlank()) {
+            nextReason = nextReason.isBlank() ? tag : nextReason + ":" + tag;
+        }
+        return new BatchDecisionResponse.BotCommand(
+                cmd.botId(),
+                nextState,
+                cmd.targetX(),
+                cmd.targetY(),
+                cmd.targetZ(),
+                cmd.targetEntity(),
+                null,
+                cmd.durationTicks(),
+                cmd.urgency(),
+                nextReason
+        );
+    }
+
     /**
-     * Generates local heuristic decisions using {@link ServerBehaviorProfile} and {@link ContextVector}
-     * when remote AI calls are unconfigured, rate-limited, or fail.
+     * Detects self-talk: either the latest message in {@code recentChatSnippet} was sent by {@code botName}
+     * itself, or {@code chatMessage} directly addresses {@code botName} as if replying to another player.
+     */
+    static boolean isSelfTalk(String botName, String chatMessage, String recentChatSnippet) {
+        if (botName == null || botName.isBlank()) {
+            return false;
+        }
+        String trimmedName = botName.trim();
+        String lastSender = extractLastChatSender(recentChatSnippet);
+        if (!lastSender.isEmpty() && lastSender.equalsIgnoreCase(trimmedName)) {
+            return true;
+        }
+        return mentionsOwnName(trimmedName, chatMessage);
+    }
+
+    static String extractLastChatSender(String recentChatSnippet) {
+        if (recentChatSnippet == null || recentChatSnippet.isBlank()) {
+            return "";
+        }
+        String[] segments = recentChatSnippet.split("\\s*\\|\\s*|\\r?\\n");
+        for (int i = segments.length - 1; i >= 0; i--) {
+            String segment = segments[i] != null ? segments[i].trim() : "";
+            if (segment.isEmpty()) {
+                continue;
+            }
+            if (segment.startsWith("- ")) {
+                segment = segment.substring(2).trim();
+            }
+            int colonIdx = segment.indexOf(':');
+            if (colonIdx > 0) {
+                return segment.substring(0, colonIdx).trim();
+            }
+        }
+        return "";
+    }
+
+    static boolean mentionsOwnName(String botName, String chatMessage) {
+        if (botName == null || botName.isBlank() || chatMessage == null || chatMessage.isBlank()) {
+            return false;
+        }
+        Pattern selfMention = Pattern.compile(
+                "(?i)(?:^|[\\s@,:;\"'\\(\\[])" + Pattern.quote(botName.trim()) + "(?:$|[\\s,:;!?.\"'\\]\\)])"
+        );
+        return selfMention.matcher(chatMessage).find();
+    }
+
+    /**
+     * Generates local heuristic decisions using {@link ServerBehaviorProfile}, {@link ContextVector},
+     * and configured {@code behavior-weights} when remote AI calls are unconfigured, rate-limited, or fail.
      */
     BatchDecisionResponse buildHeuristicFallback(BatchDecisionRequest request) {
+        return buildHeuristicFallback(request, Map.of());
+    }
+
+    BatchDecisionResponse buildHeuristicFallback(BatchDecisionRequest request,
+                                                 Map<UUID, BotPersonaInfo> personaByBotId) {
         if (!config.isColdStartFallbackEnabled() || request == null || request.bots().isEmpty()) {
             return new BatchDecisionResponse(List.of());
         }
@@ -432,21 +772,28 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
         List<BatchDecisionResponse.BotCommand> commands = new ArrayList<>(request.bots().size());
 
         for (BatchDecisionRequest.BotSnapshot bot : request.bots()) {
-            commands.add(chooseHeuristicCommand(bot, profile, request.serverTick()));
+            BotPersonaInfo persona = resolvePersonaById(bot.botId(), personaByBotId);
+            commands.add(chooseHeuristicCommand(bot, profile, request.serverTick(), persona));
         }
         return new BatchDecisionResponse(commands);
     }
 
-    private static BatchDecisionResponse.BotCommand chooseHeuristicCommand(BatchDecisionRequest.BotSnapshot bot,
-                                                                           ServerBehaviorProfile profile,
-                                                                           long serverTick) {
+    private BatchDecisionResponse.BotCommand chooseHeuristicCommand(BatchDecisionRequest.BotSnapshot bot,
+                                                                    ServerBehaviorProfile profile,
+                                                                    long serverTick,
+                                                                    BotPersonaInfo persona) {
         ContextVector ctx = bot.context() != null
                 ? bot.context()
                 : new ContextVector(1.0, 1.0, 1.0, 0.0, 0.0, 0.0);
 
+        double fleeWeight = resolveEffectiveWeight(StrategicState.FLEE, persona);
+        double scaledRetreatThreshold = (fleeWeight <= 0.0)
+                ? 0.0
+                : Math.min(0.65, profile.getRetreatHealthThreshold() * Math.min(2.0, Math.sqrt(fleeWeight)));
+
         if (bot.activeReflex() == ReflexState.AMBUSHED
                 || bot.activeReflex() == ReflexState.LOW_HEALTH_RETREAT
-                || ctx.getHealthRatio() <= profile.getRetreatHealthThreshold()) {
+                || (fleeWeight > 0.0 && ctx.getHealthRatio() <= scaledRetreatThreshold)) {
             return new BatchDecisionResponse.BotCommand(
                     bot.botId(), StrategicState.FLEE,
                     null, null, null,
@@ -455,8 +802,10 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
             );
         }
 
+        double eatWeight = resolveEffectiveWeight(StrategicState.EAT, persona);
         int approxFood = (int) Math.round(ctx.getFoodRatio() * 20.0);
-        if (approxFood <= profile.getEatFoodThreshold()
+        if (eatWeight > 0.0
+                && approxFood <= profile.getEatFoodThreshold()
                 && (ctx.getHeldItemCategory() >= 0.9 || approxFood <= Math.max(6, profile.getEatFoodThreshold() - 4))) {
             return new BatchDecisionResponse.BotCommand(
                     bot.botId(), StrategicState.EAT,
@@ -465,7 +814,9 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
             );
         }
 
-        if (ctx.getNearestEntityType() >= 0.45
+        double attackWeight = resolveEffectiveWeight(StrategicState.ATTACK, persona);
+        if (attackWeight > 0.0
+                && ctx.getNearestEntityType() >= 0.45
                 && ctx.getNearestEntityDist() <= 0.40
                 && Math.abs(ctx.getHeldItemCategory() - ContextVector.HeldItemCategory.WEAPON.getValue()) < 0.15) {
             return new BatchDecisionResponse.BotCommand(
@@ -484,17 +835,91 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
             );
         }
 
-        int selector = Math.abs((bot.botId() + ":" + serverTick).hashCode()) % 100;
-        double lookThreshold = profile.getIdleLookFrequency() * 100.0;
-        StrategicState idleOrWander = (selector < lookThreshold) ? StrategicState.LOOK_AROUND : StrategicState.WANDER;
+        double wanderWeight = resolveEffectiveWeight(StrategicState.WANDER, persona);
+        double lookWeight = resolveEffectiveWeight(StrategicState.LOOK_AROUND, persona) * profile.getIdleLookFrequency();
+        double idleWeight = resolveEffectiveWeight(StrategicState.IDLE, persona) * profile.getIdleLookFrequency();
+        double roamWeight = wanderWeight * Math.max(0.1, 1.0 - profile.getIdleLookFrequency());
+
+        double total = lookWeight + idleWeight + roamWeight;
+        StrategicState chosen;
+        if (total <= 0.0) {
+            chosen = StrategicState.IDLE;
+        } else {
+            double roll = (Math.abs((bot.botId() + ":" + serverTick).hashCode()) % 1000) / 1000.0;
+            double scaled = roll * total;
+            if (scaled < lookWeight) {
+                chosen = StrategicState.LOOK_AROUND;
+            } else if (scaled < lookWeight + idleWeight) {
+                chosen = StrategicState.IDLE;
+            } else {
+                chosen = StrategicState.WANDER;
+            }
+        }
+
         return new BatchDecisionResponse.BotCommand(
-                bot.botId(), idleOrWander,
+                bot.botId(), chosen,
                 null, null, null, null, null,
                 80, 0.3, "heuristic:cold_start_roam"
         );
     }
 
-    private BatchDecisionRequest.BotSnapshot buildSnapshot(Player bot, String reason, String chatSnippet) {
+    double resolveEffectiveWeight(StrategicState state, BotPersonaInfo persona) {
+        double configWeight = config.getBehaviorWeight(state);
+        if (persona == null || persona.traitWeights().isEmpty() || state == null) {
+            return configWeight;
+        }
+        Map<String, Double> traits = persona.traitWeights();
+        Double multiplier = traits.get(state.name().toLowerCase(Locale.ROOT));
+        if (multiplier == null) {
+            String category = mapStateToWeightCategory(state);
+            multiplier = traits.get(category);
+        }
+        if (multiplier == null || !Double.isFinite(multiplier) || multiplier < 0.0) {
+            return configWeight;
+        }
+        return Math.max(0.0, configWeight * multiplier);
+    }
+
+    private static String mapStateToWeightCategory(StrategicState state) {
+        return switch (state) {
+            case ATTACK -> "combat";
+            case MINE, GATHER -> "gather";
+            case WANDER, MOVE_TO, FOLLOW -> "wander";
+            case SOCIALIZE, CHAT -> "socialize";
+            case FLEE -> "flee";
+            case IDLE, LOOK_AROUND, EAT -> "idle";
+        };
+    }
+
+    private BotPersonaInfo resolvePersona(Player bot) {
+        Function<Player, BotPersonaInfo> provider = this.personaProvider;
+        if (provider == null || bot == null) {
+            return null;
+        }
+        try {
+            return provider.apply(bot);
+        } catch (Throwable t) {
+            AiDebugTracer.trace(AiDebugTracer.Category.BEHAVIOR, logger,
+                    "Persona provider failed for %s: %s", safeBotName(bot), t.getMessage());
+            return null;
+        }
+    }
+
+    private static BotPersonaInfo resolvePersonaById(String botId, Map<UUID, BotPersonaInfo> personaByBotId) {
+        if (botId == null || botId.isBlank() || personaByBotId == null || personaByBotId.isEmpty()) {
+            return null;
+        }
+        try {
+            return personaByBotId.get(UUID.fromString(botId.trim()));
+        } catch (IllegalArgumentException ignored) {
+            return null;
+        }
+    }
+
+    private BatchDecisionRequest.BotSnapshot buildSnapshot(Player bot,
+                                                           String reason,
+                                                           String chatSnippet,
+                                                           BotPersonaInfo persona) {
         UUID botId = bot.getUniqueId();
         String botName = safeBotName(bot);
         StrategicState currentState = decisionApplier.getCurrentStrategicState(botId);
@@ -527,12 +952,14 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
         );
 
         String equipmentSummary = BotPerceptionService.summarizeEquipment(bot);
+        String personality = (persona != null) ? persona.personality() : "";
+        String speakingStyle = (persona != null) ? persona.speakingStyle() : "";
 
         return new BatchDecisionRequest.BotSnapshot(
                 botId.toString(),
                 botName,
-                "",
-                "",
+                personality,
+                speakingStyle,
                 equipmentSummary,
                 currentState,
                 activeReflex,
@@ -547,6 +974,9 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
     }
 
     private static String safeBotName(Player bot) {
+        if (bot == null) {
+            return "";
+        }
         try {
             return bot.getName() != null ? bot.getName() : "";
         } catch (Throwable ignored) {
