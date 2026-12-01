@@ -245,6 +245,12 @@ public class BotExecutionContext {
         }
     }
 
+    public int getElapsedTicks() {
+        synchronized (state) {
+            return state.elapsedTicks;
+        }
+    }
+
     public int getEatTicksRemaining() {
         synchronized (state) {
             return state.eatTicksRemaining;

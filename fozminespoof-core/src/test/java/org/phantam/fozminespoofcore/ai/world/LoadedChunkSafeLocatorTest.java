@@ -290,6 +290,71 @@ class LoadedChunkSafeLocatorTest {
                 "Must stop scanning after hitting maxProbes=3");
     }
 
+    @Test
+    @DisplayName("Overworld (-64..320) avoids y=-63 bedrock trap pockets when higher surface exists")
+    void testAvoidsOverworldBedrockTrap() throws Exception {
+        AiBehaviorConfig config = writeConfig("""
+                worlds:
+                  max-location-probes-per-tick: 16
+                """);
+
+        World world = mock(World.class);
+        when(world.getName()).thenReturn("world");
+
+        // Chunk (0,0) has a dark 2-block bedrock pocket at (8,-63,8) under solid rock & ocean, while (4,4) has grass at y=64
+        InMemoryWorldAccess access = new InMemoryWorldAccess(World.Environment.NORMAL, -64, 320);
+        access.markChunkLoaded(0, 0);
+        // Center column (8,8): bedrock at y=-64, 2-block pocket at y=-63..-62, solid deepslate -61..62, water at 63..64
+        access.setColumnBlock(8, -64, 8, Material.BEDROCK);
+        for (int y = -61; y <= 62; y++) {
+            access.setColumnBlock(8, y, 8, Material.DEEPSLATE);
+        }
+        access.setColumnBlock(8, 63, 8, Material.WATER);
+        access.setColumnBlock(8, 64, 8, Material.WATER);
+        // Surround (8,8) at y=-63 with solid rock
+        access.setColumnBlock(7, -63, 8, Material.DEEPSLATE);
+        access.setColumnBlock(9, -63, 8, Material.DEEPSLATE);
+        access.setColumnBlock(8, -63, 7, Material.DEEPSLATE);
+        access.setColumnBlock(8, -63, 9, Material.DEEPSLATE);
+
+        // Corner offset (4,4) in the same chunk has a clean surface at y=64 -> ground at y=63
+        access.setColumnBlock(4, 63, 4, Material.GRASS_BLOCK);
+
+        LoadedChunkSafeLocator locator = new LoadedChunkSafeLocator(
+                config, access, uuid -> false, logger, new Random(1L));
+        Optional<Location> found = locator.findSafeLocation(world);
+
+        assertTrue(found.isPresent(), "Should locate surface at (4, 64, 4) rather than y=-63 bedrock trap");
+        assertTrue(found.get().getY() > -60, "Must avoid y=-63 bedrock trap, got y=" + found.get().getY());
+        assertEquals(64.0, found.get().getY(), 1e-6);
+
+        // Even an open bedrock floor in (8,8) with 3+ headroom is deprioritized below (4,4) surface at y=64
+        InMemoryWorldAccess openBedrockVsSurface = new InMemoryWorldAccess(World.Environment.NORMAL, -64, 320);
+        openBedrockVsSurface.markChunkLoaded(0, 0);
+        openBedrockVsSurface.setColumnBlock(8, -64, 8, Material.BEDROCK);
+        openBedrockVsSurface.setColumnBlock(4, 63, 4, Material.GRASS_BLOCK);
+        LoadedChunkSafeLocator openLocator = new LoadedChunkSafeLocator(
+                config, openBedrockVsSurface, uuid -> false, logger, new Random(1L));
+        Optional<Location> openFound = openLocator.findSafeLocation(world);
+        assertTrue(openFound.isPresent());
+        assertEquals(64.0, openFound.get().getY(), 1e-6,
+                "Must prefer higher non-bedrock surface at y=64 over open y=-63 bedrock floor");
+
+        // Also verify cramped 2-block bedrock pocket alone (with solid rock above and water surface) is rejected
+        InMemoryWorldAccess pocketOnly = new InMemoryWorldAccess(World.Environment.NORMAL, -64, 320);
+        pocketOnly.markChunkLoaded(0, 0);
+        pocketOnly.setColumnBlock(8, -64, 8, Material.BEDROCK);
+        for (int y = -61; y <= 62; y++) {
+            pocketOnly.setColumnBlock(8, y, 8, Material.DEEPSLATE);
+        }
+        pocketOnly.setColumnBlock(8, 63, 8, Material.WATER);
+        pocketOnly.setColumnBlock(8, 64, 8, Material.WATER);
+        LoadedChunkSafeLocator pocketLocator = new LoadedChunkSafeLocator(
+                config, pocketOnly, uuid -> false, logger, new Random(1L));
+        assertTrue(pocketLocator.findSafeLocation(world).isEmpty(),
+                "Cramped 2-block bedrock pocket must be rejected even when no other surface exists");
+    }
+
     /**
      * Deterministic in-memory WorldAccess test double.
      */

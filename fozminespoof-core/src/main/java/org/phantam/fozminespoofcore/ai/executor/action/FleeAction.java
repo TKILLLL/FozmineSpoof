@@ -6,11 +6,16 @@ import org.phantam.fozminespoofcore.ai.executor.world.BotPhysicsEngine;
 import org.phantam.fozminespoofcore.ai.model.ReflexState;
 import org.phantam.fozminespoofcore.ai.model.StrategicState;
 
+import java.util.Objects;
+
 /**
  * Strategic {@link StrategicState#FLEE} action: sprints away from {@code threatLocation}
- * until reaching {@link BotPhysicsEngine#FLEE_SAFE_DISTANCE}.
+ * until reaching {@link BotPhysicsEngine#FLEE_SAFE_DISTANCE} and holding for at least
+ * {@link #MIN_FLEE_HOLD_TICKS} ticks to prevent {@code IDLE <-> FLEE} thrashing.
  */
 public class FleeAction implements BotAction {
+
+    public static final int MIN_FLEE_HOLD_TICKS = 20;
 
     @Override
     public StrategicState state() {
@@ -27,26 +32,36 @@ public class FleeAction implements BotAction {
         Location threatLoc = context.getThreatLocation();
         Location fleeTarget = context.getTargetLocation();
 
-        if (threatLoc != null
-                && currentLoc.distanceSquared(threatLoc) >= BotPhysicsEngine.FLEE_SAFE_DISTANCE * BotPhysicsEngine.FLEE_SAFE_DISTANCE) {
-            context.setReflexState(ReflexState.NONE);
-            context.getWorldAdapter().setSprinting(bot, false);
-            return false;
-        }
-        if (fleeTarget == null) {
+        if (fleeTarget == null && threatLoc == null) {
             context.setReflexState(ReflexState.NONE);
             context.getWorldAdapter().setSprinting(bot, false);
             return false;
         }
 
-        if (BotExecutionContext.horizontalDistSq(currentLoc, fleeTarget) <= MoveToAction.ARRIVAL_RADIUS * MoveToAction.ARRIVAL_RADIUS
-                && threatLoc != null) {
-            fleeTarget = context.getPhysicsEngine().computeFleeDestination(currentLoc, threatLoc);
+        boolean sameWorldThreat = threatLoc != null
+                && Objects.equals(currentLoc.getWorld(), threatLoc.getWorld());
+        boolean threatStillClose = sameWorldThreat
+                && currentLoc.distanceSquared(threatLoc) < BotPhysicsEngine.FLEE_SAFE_DISTANCE * BotPhysicsEngine.FLEE_SAFE_DISTANCE;
+        boolean minHoldActive = context.getElapsedTicks() < MIN_FLEE_HOLD_TICKS;
+
+        if (!threatStillClose && !minHoldActive) {
+            context.setReflexState(ReflexState.NONE);
+            context.getWorldAdapter().setSprinting(bot, false);
+            return false;
+        }
+
+        if (fleeTarget == null
+                || BotExecutionContext.horizontalDistSq(currentLoc, fleeTarget) <= MoveToAction.ARRIVAL_RADIUS * MoveToAction.ARRIVAL_RADIUS) {
+            fleeTarget = (threatLoc != null)
+                    ? context.getPhysicsEngine().computeFleeDestination(currentLoc, threatLoc)
+                    : computeForwardFleeDestination(currentLoc);
             context.setTargetLocation(fleeTarget);
         }
 
-        context.getPhysicsEngine().stepHorizontallyToward(
-                bot, currentLoc, fleeTarget, context.getTickFrame(), context.getReflexState(), true);
+        if (fleeTarget != null) {
+            context.getPhysicsEngine().stepHorizontallyToward(
+                    bot, currentLoc, fleeTarget, context.getTickFrame(), context.getReflexState(), true);
+        }
         return true;
     }
 
@@ -54,5 +69,17 @@ public class FleeAction implements BotAction {
     public void onStop(BotExecutionContext context) {
         context.setReflexState(ReflexState.NONE);
         context.getWorldAdapter().setSprinting(context.getBot(), false);
+    }
+
+    private static Location computeForwardFleeDestination(Location botLoc) {
+        double yawRad = Math.toRadians(botLoc.getYaw());
+        double dx = -Math.sin(yawRad);
+        double dz = Math.cos(yawRad);
+        return new Location(
+                botLoc.getWorld(),
+                botLoc.getX() + dx * BotPhysicsEngine.FLEE_SAFE_DISTANCE,
+                botLoc.getY(),
+                botLoc.getZ() + dz * BotPhysicsEngine.FLEE_SAFE_DISTANCE
+        );
     }
 }

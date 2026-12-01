@@ -14,6 +14,7 @@ import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 
 /**
@@ -27,14 +28,28 @@ public class ReflexContext {
     public static final double AMBUSH_HOSTILE_RADIUS = 4.5;
     public static final int STEEP_DROP_SCAN_DEPTH = 3;
     public static final int THREAT_HOLD_TICKS = 30;
+    public static final int THREAT_RETRIGGER_COOLDOWN_TICKS = 20;
+    public static final long THREAT_RETRIGGER_COOLDOWN_MS = 1000L;
 
     public static final class ReflexTracker {
         public final Deque<double[]> positions = new ArrayDeque<>(UNSTUCK_WINDOW_TICKS + 1);
         public int threatHoldTicks = 0;
+        public int threatCooldownTicks = 0;
+        public long lastThreatTriggerMs = 0L;
+        public double lastThreatHealthRatio = 1.0;
         public ReflexState lastThreatReflex = ReflexState.NONE;
 
         public void resetWindow() {
             positions.clear();
+        }
+
+        public void tickCooldown() {
+            if (threatCooldownTicks > 0) {
+                threatCooldownTicks--;
+                if (threatCooldownTicks == 0) {
+                    lastThreatTriggerMs = 0L;
+                }
+            }
         }
     }
 
@@ -51,9 +66,11 @@ public class ReflexContext {
     private final DirtyBotNotifier dirtyBotNotifier;
     private final Predicate<UUID> activeBotPredicate;
     private final ReflexTracker tracker;
+    private final LongSupplier clockMs;
 
     private boolean threatScanned = false;
     private Entity cachedNearestThreat;
+    private boolean threatTriggerSuppressed = false;
 
     public ReflexContext(Player bot,
                          Location location,
@@ -67,6 +84,23 @@ public class ReflexContext {
                          DirtyBotNotifier dirtyBotNotifier,
                          Predicate<UUID> activeBotPredicate,
                          ReflexTracker tracker) {
+        this(bot, location, healthRatio, retreatThreshold, inBotWorld, tryingToMove, stayInsideLoadedChunks,
+                worldAdapter, executor, dirtyBotNotifier, activeBotPredicate, tracker, System::currentTimeMillis);
+    }
+
+    public ReflexContext(Player bot,
+                         Location location,
+                         double healthRatio,
+                         double retreatThreshold,
+                         boolean inBotWorld,
+                         boolean tryingToMove,
+                         boolean stayInsideLoadedChunks,
+                         BotWorldAdapter worldAdapter,
+                         BotActionExecutor executor,
+                         DirtyBotNotifier dirtyBotNotifier,
+                         Predicate<UUID> activeBotPredicate,
+                         ReflexTracker tracker,
+                         LongSupplier clockMs) {
         this.bot = bot;
         this.botId = bot != null ? bot.getUniqueId() : null;
         this.location = location;
@@ -80,6 +114,7 @@ public class ReflexContext {
         this.dirtyBotNotifier = dirtyBotNotifier;
         this.activeBotPredicate = activeBotPredicate;
         this.tracker = tracker != null ? tracker : new ReflexTracker();
+        this.clockMs = clockMs != null ? clockMs : System::currentTimeMillis;
     }
 
     public Player getBot() { return bot; }
@@ -130,6 +165,7 @@ public class ReflexContext {
     /**
      * Triggers {@link ReflexState#LOW_HEALTH_RETREAT} or {@link ReflexState#AMBUSHED},
      * interrupts the executor into {@code FLEE} if not already defensive, and marks the bot dirty once per transition.
+     * Enforces a per-bot re-trigger cooldown while already in a defensive/fleeing state unless health dropped further.
      */
     public ReflexState triggerThreatReflex(Entity threatSource, String reasonPrefix) {
         if (bot == null) {
@@ -139,8 +175,30 @@ public class ReflexContext {
                 ? ReflexState.LOW_HEALTH_RETREAT
                 : ReflexState.AMBUSHED;
 
+        long nowMs = clockMs.getAsLong();
+        if (tracker.lastThreatTriggerMs > 0L
+                && (nowMs - tracker.lastThreatTriggerMs) >= THREAT_RETRIGGER_COOLDOWN_MS) {
+            tracker.threatCooldownTicks = 0;
+        }
+
+        boolean alreadyDefensive = executor != null && executor.isInDefensiveState(botId);
+        boolean healthDropped = healthRatio < tracker.lastThreatHealthRatio - 1e-6;
+        boolean onCooldown = alreadyDefensive
+                && !healthDropped
+                && (tracker.threatCooldownTicks > 0
+                || (tracker.lastThreatTriggerMs > 0L
+                && (nowMs - tracker.lastThreatTriggerMs) < THREAT_RETRIGGER_COOLDOWN_MS));
+        if (onCooldown) {
+            threatTriggerSuppressed = true;
+            return nextReflex;
+        }
+
+        threatTriggerSuppressed = false;
         boolean wasAlreadyRetreating = tracker.threatHoldTicks > 0 && tracker.lastThreatReflex == nextReflex;
         tracker.threatHoldTicks = THREAT_HOLD_TICKS;
+        tracker.threatCooldownTicks = THREAT_RETRIGGER_COOLDOWN_TICKS;
+        tracker.lastThreatTriggerMs = nowMs;
+        tracker.lastThreatHealthRatio = healthRatio;
         tracker.lastThreatReflex = nextReflex;
 
         if (executor != null) {
@@ -157,6 +215,10 @@ public class ReflexContext {
             dirtyBotNotifier.markDirty(bot, reason);
         }
         return nextReflex;
+    }
+
+    public boolean wasThreatTriggerSuppressed() {
+        return threatTriggerSuppressed;
     }
 
     /**

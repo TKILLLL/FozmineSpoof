@@ -62,10 +62,19 @@ public class BotReflexMonitor implements Listener {
                             ProfileProvider profileProvider,
                             DirtyBotNotifier dirtyBotNotifier,
                             BotActionExecutor executor) {
+        this(config, profileProvider, dirtyBotNotifier, executor, (Logger) null);
+    }
+
+    public BotReflexMonitor(AiBehaviorConfig config,
+                            ProfileProvider profileProvider,
+                            DirtyBotNotifier dirtyBotNotifier,
+                            BotActionExecutor executor,
+                            Logger logger) {
         this(config, profileProvider, dirtyBotNotifier, executor,
                 executor != null ? (BotWorldAdapter) executor.getWorldAdapter() : new BukkitBotWorldAdapter(),
                 null,
-                null);
+                null,
+                logger);
     }
 
     public BotReflexMonitor(AiBehaviorConfig config,
@@ -74,7 +83,17 @@ public class BotReflexMonitor implements Listener {
                             BotActionExecutor executor,
                             BotActionExecutor.BotWorldAdapter worldAdapter,
                             Predicate<UUID> activeBotPredicate) {
-        this(config, profileProvider, dirtyBotNotifier, executor, (BotWorldAdapter) worldAdapter, activeBotPredicate, null);
+        this(config, profileProvider, dirtyBotNotifier, executor, (BotWorldAdapter) worldAdapter, activeBotPredicate, null, null);
+    }
+
+    public BotReflexMonitor(AiBehaviorConfig config,
+                            ProfileProvider profileProvider,
+                            DirtyBotNotifier dirtyBotNotifier,
+                            BotActionExecutor executor,
+                            BotWorldAdapter worldAdapter,
+                            Predicate<UUID> activeBotPredicate,
+                            Logger logger) {
+        this(config, profileProvider, dirtyBotNotifier, executor, worldAdapter, activeBotPredicate, null, logger);
     }
 
     public BotReflexMonitor(AiBehaviorConfig config,
@@ -84,6 +103,17 @@ public class BotReflexMonitor implements Listener {
                             BotWorldAdapter worldAdapter,
                             Predicate<UUID> activeBotPredicate,
                             List<ReflexRule> customRules) {
+        this(config, profileProvider, dirtyBotNotifier, executor, worldAdapter, activeBotPredicate, customRules, null);
+    }
+
+    public BotReflexMonitor(AiBehaviorConfig config,
+                            ProfileProvider profileProvider,
+                            DirtyBotNotifier dirtyBotNotifier,
+                            BotActionExecutor executor,
+                            BotWorldAdapter worldAdapter,
+                            Predicate<UUID> activeBotPredicate,
+                            List<ReflexRule> customRules,
+                            Logger logger) {
         this.config = config;
         this.profileProvider = profileProvider;
         this.dirtyBotNotifier = dirtyBotNotifier;
@@ -92,7 +122,7 @@ public class BotReflexMonitor implements Listener {
                 ? worldAdapter
                 : (executor != null ? executor.getWorldAdapter() : new BukkitBotWorldAdapter());
         this.activeBotPredicate = activeBotPredicate;
-        this.logger = Logger.getLogger(BotReflexMonitor.class.getName());
+        this.logger = logger != null ? logger : Logger.getLogger(BotReflexMonitor.class.getName());
         this.rules = sortRules(customRules != null && !customRules.isEmpty() ? customRules : defaultRules());
     }
 
@@ -146,6 +176,7 @@ public class BotReflexMonitor implements Listener {
         }
 
         ReflexContext.ReflexTracker tracker = trackers.computeIfAbsent(botId, ignored -> new ReflexContext.ReflexTracker());
+        tracker.tickCooldown();
         double retreatThreshold = currentProfile().getRetreatHealthThreshold();
         double healthRatio = worldAdapter.getHealthRatio(bot);
         boolean inBotWorld = executor != null && executor.isInBotWorld(bot);
@@ -178,7 +209,7 @@ public class BotReflexMonitor implements Listener {
         }
 
         setExecutorReflex(botId, triggered);
-        if (triggered != ReflexState.NONE && triggered != previous) {
+        if (triggered != ReflexState.NONE && triggered != previous && !context.wasThreatTriggerSuppressed()) {
             AiDebugTracer.trace(AiDebugTracer.Category.REFLEX, logger,
                     "Bot %s reflex triggered: %s (hp=%.2f)", bot.getName(), triggered.name(), healthRatio);
         }
@@ -212,9 +243,11 @@ public class BotReflexMonitor implements Listener {
                 tracker
         );
         ReflexState result = context.triggerThreatReflex(threatSource, reasonPrefix);
-        AiDebugTracer.trace(AiDebugTracer.Category.REFLEX, logger,
-                "Bot %s threat reflex %s (reason=%s, hp=%.2f)",
-                bot.getName(), result.name(), reasonPrefix, healthRatio);
+        if (!context.wasThreatTriggerSuppressed()) {
+            AiDebugTracer.trace(AiDebugTracer.Category.REFLEX, logger,
+                    "Bot %s threat reflex %s (reason=%s, hp=%.2f)",
+                    bot.getName(), result.name(), reasonPrefix, healthRatio);
+        }
         return result;
     }
 

@@ -22,7 +22,10 @@ import java.util.logging.Logger;
 public class BotPhysicsEngine {
 
     public static final double FLEE_SAFE_DISTANCE = 16.0;
+    private static final double PLAYER_HALF_WIDTH = 0.3;
     private static final int MAX_WANDER_CHUNK_PROBES = 8;
+    private static final double[][] SUFFOCATION_ESCAPE_DIRECTIONS = buildNormalizedDirections();
+    private static final double[] SUFFOCATION_ESCAPE_DISTANCES = {1.0, 1.5};
 
     private final AiBehaviorConfig config;
     private final BotWorldAdapter worldAdapter;
@@ -77,8 +80,93 @@ public class BotPhysicsEngine {
         return worldName != null && !worldName.isBlank() && worldName.equalsIgnoreCase(botWorldName);
     }
 
+    private boolean isBotWorld(World world) {
+        if (world == null) {
+            return false;
+        }
+        String worldName = world.getName();
+        return worldName != null && !worldName.isBlank() && worldName.equalsIgnoreCase(botWorldName);
+    }
+
     public boolean isAvoidBotworldGravity() {
         return config == null || config.isAvoidBotworldGravity();
+    }
+
+    /**
+     * Checks whether a player-sized hitbox ({@code x ± 0.3}, {@code z ± 0.3}) has loaded, passable,
+     * non-hazardous space at both {@code feetY = floor(y)} and {@code headY = floor(y) + 1}.
+     */
+    public boolean canStandAt(World world, double x, double y, double z) {
+        if (world == null) {
+            return true;
+        }
+        int feetY = (int) Math.floor(y);
+        int headY = feetY + 1;
+        int minBx = (int) Math.floor(x - PLAYER_HALF_WIDTH);
+        int maxBx = (int) Math.floor(x + PLAYER_HALF_WIDTH);
+        int minBz = (int) Math.floor(z - PLAYER_HALF_WIDTH);
+        int maxBz = (int) Math.floor(z + PLAYER_HALF_WIDTH);
+
+        for (int bx = minBx; bx <= maxBx; bx++) {
+            for (int bz = minBz; bz <= maxBz; bz++) {
+                if (!isBlockChunkLoaded(world, bx, bz)) {
+                    return false;
+                }
+                if (!worldAdapter.isPassableBlock(world, bx, feetY, bz)
+                        || worldAdapter.isHazardBlock(world, bx, feetY, bz)) {
+                    return false;
+                }
+                if (!worldAdapter.isPassableBlock(world, bx, headY, bz)
+                        || worldAdapter.isHazardBlock(world, bx, headY, bz)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /**
+     * When the bot is currently suffocating ({@link #canStandAt} fails at {@code currentLoc}),
+     * probes {@code y + 1}, {@code y + 2}, and 8 surrounding offsets (distance 1.0–1.5, loaded chunks only)
+     * for a safe standing position. Returns {@code null} when already clear or no escape is found.
+     */
+    public Location findSuffocationEscape(World world, Location currentLoc) {
+        if (world == null || currentLoc == null) {
+            return null;
+        }
+        if (canStandAt(world, currentLoc.getX(), currentLoc.getY(), currentLoc.getZ())) {
+            return null;
+        }
+        boolean requireGround = isAvoidBotworldGravity() && !isBotWorld(world);
+        double baseX = currentLoc.getX();
+        double baseY = Math.floor(currentLoc.getY());
+        double baseZ = currentLoc.getZ();
+        float yaw = currentLoc.getYaw();
+        float pitch = currentLoc.getPitch();
+
+        Location up1 = validateEscapeCandidate(world, baseX, baseY + 1.0, baseZ, yaw, pitch, requireGround);
+        if (up1 != null) {
+            return up1;
+        }
+        Location up2 = validateEscapeCandidate(world, baseX, baseY + 2.0, baseZ, yaw, pitch, requireGround);
+        if (up2 != null) {
+            return up2;
+        }
+
+        double[] yLevels = {baseY, baseY + 1.0};
+        for (double cy : yLevels) {
+            for (double dist : SUFFOCATION_ESCAPE_DISTANCES) {
+                for (double[] dir : SUFFOCATION_ESCAPE_DIRECTIONS) {
+                    double cx = baseX + dir[0] * dist;
+                    double cz = baseZ + dir[1] * dist;
+                    Location candidate = validateEscapeCandidate(world, cx, cy, cz, yaw, pitch, requireGround);
+                    if (candidate != null) {
+                        return candidate;
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     /**
@@ -143,6 +231,11 @@ public class BotPhysicsEngine {
         boolean voidGuard = isAvoidBotworldGravity();
 
         if (voidGuard && inBotWorld) {
+            if (world != null && !canStandAt(world, nextX, currentLoc.getY(), nextZ)) {
+                worldAdapter.setRotation(bot, yaw, pitch);
+                worldAdapter.setSprinting(bot, false);
+                return false;
+            }
             holdVoidWorldAltitude(bot);
             Location safeStep = new Location(world, nextX, currentLoc.getY(), nextZ, yaw, pitch);
             worldAdapter.setSprinting(bot, sprint);
@@ -151,6 +244,8 @@ public class BotPhysicsEngine {
         }
 
         if (world != null) {
+            int curBx = (int) Math.floor(currentLoc.getX());
+            int curBz = (int) Math.floor(currentLoc.getZ());
             int bx = (int) Math.floor(nextX);
             int by = (int) Math.floor(currentLoc.getY());
             int bz = (int) Math.floor(nextZ);
@@ -164,16 +259,22 @@ public class BotPhysicsEngine {
             }
 
             if (worldAdapter.isHazardBlock(world, bx, by, bz)
-                    || worldAdapter.isHazardBlock(world, bx, by - 1, bz)) {
+                    || worldAdapter.isHazardBlock(world, bx, by - 1, bz)
+                    || hasHazardFootCorner(world, nextX, by, nextZ)
+                    || hasHazardFootCorner(world, nextX, by - 1, nextZ)) {
                 worldAdapter.setRotation(bot, yaw, pitch);
                 worldAdapter.setSprinting(bot, false);
                 return false;
             }
 
-            if (worldAdapter.isSolidBlock(world, bx, by, bz)) {
-                if (worldAdapter.isPassableBlock(world, bx, by + 1, bz)
-                        && worldAdapter.isPassableBlock(world, bx, by + 2, bz)) {
-                    nextY = Math.floor(currentLoc.getY()) + 1.0;
+            boolean centerSolid = worldAdapter.isSolidBlock(world, bx, by, bz);
+            if (centerSolid || !canStandAt(world, nextX, nextY, nextZ)) {
+                double stepUpY = Math.floor(currentLoc.getY()) + 1.0;
+                boolean canStepUp = (centerSolid || hasSolidFootCorner(world, nextX, by, nextZ))
+                        && !worldAdapter.isSolidBlock(world, curBx, by + 2, curBz)
+                        && canStandAt(world, nextX, stepUpY, nextZ);
+                if (canStepUp) {
+                    nextY = stepUpY;
                 } else {
                     worldAdapter.setRotation(bot, yaw, pitch);
                     worldAdapter.setSprinting(bot, false);
@@ -222,7 +323,8 @@ public class BotPhysicsEngine {
             int by = (int) Math.floor(orientedLoc.getY());
             int bz = (int) Math.floor(nextZ);
             if (worldAdapter.isSolidBlock(world, bx, by, bz)
-                    || worldAdapter.isHazardBlock(world, bx, by, bz)) {
+                    || worldAdapter.isHazardBlock(world, bx, by, bz)
+                    || !canStandAt(world, nextX, orientedLoc.getY(), nextZ)) {
                 return;
             }
         }
@@ -262,8 +364,9 @@ public class BotPhysicsEngine {
 
         boolean safeGround = isInBotWorld(bot) || world == null || worldAdapter.hasSolidGroundBelow(safe);
         if (!isAvoidBotworldGravity() || safeGround) {
-            if (world == null || !worldAdapter.isHazardBlock(world,
-                    (int) Math.floor(nextX), (int) Math.floor(currentLoc.getY()), (int) Math.floor(nextZ))) {
+            if (world == null || (!worldAdapter.isHazardBlock(world,
+                    (int) Math.floor(nextX), (int) Math.floor(currentLoc.getY()), (int) Math.floor(nextZ))
+                    && canStandAt(world, nextX, currentLoc.getY(), nextZ))) {
                 worldAdapter.teleportAndRotate(bot, safe);
             }
         }
@@ -280,9 +383,19 @@ public class BotPhysicsEngine {
         double sideZ = Math.sin(yawRad) * 0.28;
 
         worldAdapter.setVelocity(bot, new Vector(sideX, 0.42, sideZ));
+        World world = currentLoc.getWorld();
+        if (world != null && !canStandAt(world, currentLoc.getX(), currentLoc.getY(), currentLoc.getZ())) {
+            Location escape = findSuffocationEscape(world, currentLoc);
+            if (escape != null) {
+                escape.setYaw(newYaw);
+                escape.setPitch(currentLoc.getPitch());
+                worldAdapter.teleportAndRotate(bot, escape);
+                return;
+            }
+        }
+
         double nextX = currentLoc.getX() + sideX;
         double nextZ = currentLoc.getZ() + sideZ;
-        World world = currentLoc.getWorld();
         Location candidate = new Location(world, nextX, currentLoc.getY(), nextZ, newYaw, currentLoc.getPitch());
 
         if (!isDestinationChunkLoaded(world, nextX, nextZ)) {
@@ -290,8 +403,9 @@ public class BotPhysicsEngine {
             return;
         }
 
-        boolean canStep = !isAvoidBotworldGravity() || isInBotWorld(bot)
-                || world == null || worldAdapter.hasSolidGroundBelow(candidate);
+        boolean canStep = (!isAvoidBotworldGravity() || isInBotWorld(bot)
+                || world == null || worldAdapter.hasSolidGroundBelow(candidate))
+                && canStandAt(world, nextX, currentLoc.getY(), nextZ);
         if (canStep) {
             worldAdapter.teleportAndRotate(bot, candidate);
         } else {
@@ -368,6 +482,69 @@ public class BotPhysicsEngine {
                 botLoc.getY() + dy,
                 botLoc.getZ() + Math.sin(angle) * 6.0
         );
+    }
+
+    private Location validateEscapeCandidate(World world,
+                                             double x,
+                                             double y,
+                                             double z,
+                                             float yaw,
+                                             float pitch,
+                                             boolean requireGround) {
+        if (!isDestinationChunkLoaded(world, x, z)) {
+            return null;
+        }
+        if (!canStandAt(world, x, y, z)) {
+            return null;
+        }
+        Location candidate = new Location(world, x, y, z, yaw, pitch);
+        if (requireGround && !worldAdapter.hasSolidGroundBelow(candidate)) {
+            return null;
+        }
+        return candidate;
+    }
+
+    private boolean hasSolidFootCorner(World world, double x, int y, double z) {
+        return anyFootCorner(world, x, y, z, false);
+    }
+
+    private boolean hasHazardFootCorner(World world, double x, int y, double z) {
+        return anyFootCorner(world, x, y, z, true);
+    }
+
+    private boolean anyFootCorner(World world, double x, int y, double z, boolean checkHazard) {
+        int minBx = (int) Math.floor(x - PLAYER_HALF_WIDTH);
+        int maxBx = (int) Math.floor(x + PLAYER_HALF_WIDTH);
+        int minBz = (int) Math.floor(z - PLAYER_HALF_WIDTH);
+        int maxBz = (int) Math.floor(z + PLAYER_HALF_WIDTH);
+        for (int bx = minBx; bx <= maxBx; bx++) {
+            for (int bz = minBz; bz <= maxBz; bz++) {
+                if (!isBlockChunkLoaded(world, bx, bz)) {
+                    continue;
+                }
+                boolean matched = checkHazard
+                        ? worldAdapter.isHazardBlock(world, bx, y, bz)
+                        : worldAdapter.isSolidBlock(world, bx, y, bz);
+                if (matched) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static double[][] buildNormalizedDirections() {
+        double diag = 1.0 / Math.sqrt(2.0);
+        return new double[][]{
+                {1.0, 0.0},
+                {-1.0, 0.0},
+                {0.0, 1.0},
+                {0.0, -1.0},
+                {diag, diag},
+                {diag, -diag},
+                {-diag, diag},
+                {-diag, -diag}
+        };
     }
 
     private Random random() {

@@ -274,6 +274,7 @@ public class LoadedChunkSafeLocator {
 
         int probesUsed = 0;
         Random rng = activeRandom();
+        Location bedrockFallback = null;
 
         // Pass 1: probe center column of each candidate chunk in tier order (spreads across chunks).
         // Pass 2+: probe additional corner offsets within loaded chunks if budget remains.
@@ -291,8 +292,9 @@ public class LoadedChunkSafeLocator {
                 probesUsed++;
                 int blockX = (chunk.x() << 4) + localX;
                 int blockZ = (chunk.z() << 4) + localZ;
-                Integer safeY = findSafeColumnY(targetWorld, blockX, blockZ);
-                if (safeY != null) {
+                ColumnScanResult scan = scanSafeColumnY(targetWorld, blockX, blockZ);
+                if (scan.primaryY() != null) {
+                    int safeY = scan.primaryY();
                     float yaw = rng.nextFloat() * 360.0f;
                     Location found = new Location(targetWorld, blockX + 0.5, safeY, blockZ + 0.5, yaw, 0.0f);
                     AiDebugTracer.trace(AiDebugTracer.Category.WORLD, logger,
@@ -301,7 +303,19 @@ public class LoadedChunkSafeLocator {
                             chunk.x(), chunk.z(), probesUsed, maxProbesBudget);
                     return new ProbeResult(found, probesUsed);
                 }
+                if (bedrockFallback == null && scan.bedrockFallbackY() != null) {
+                    float yaw = rng.nextFloat() * 360.0f;
+                    bedrockFallback = new Location(targetWorld, blockX + 0.5, scan.bedrockFallbackY(), blockZ + 0.5, yaw, 0.0f);
+                }
             }
+        }
+
+        if (bedrockFallback != null) {
+            AiDebugTracer.trace(AiDebugTracer.Category.WORLD, logger,
+                    "Located fallback open bedrock-zone spot in '%s' at (%d, %d, %d) probes=%d/%d",
+                    safeWorldName(targetWorld), bedrockFallback.getBlockX(), bedrockFallback.getBlockY(),
+                    bedrockFallback.getBlockZ(), probesUsed, maxProbesBudget);
+            return new ProbeResult(bedrockFallback, probesUsed);
         }
 
         AiDebugTracer.trace(AiDebugTracer.Category.WORLD, logger,
@@ -384,7 +398,15 @@ public class LoadedChunkSafeLocator {
         return result;
     }
 
+    private record ColumnScanResult(Integer primaryY, Integer bedrockFallbackY) {
+    }
+
     private Integer findSafeColumnY(World world, int x, int z) {
+        ColumnScanResult result = scanSafeColumnY(world, x, z);
+        return result.primaryY() != null ? result.primaryY() : result.bedrockFallbackY();
+    }
+
+    private ColumnScanResult scanSafeColumnY(World world, int x, int z) {
         int minHeight = worldAccess.getMinHeight(world);
         int maxHeight = worldAccess.getMaxHeight(world);
         if (maxHeight <= minHeight) {
@@ -400,27 +422,62 @@ public class LoadedChunkSafeLocator {
             maxY = Math.min(maxY, NETHER_CEILING_Y - 1);
         }
         if (maxY < minY) {
-            return null;
+            return new ColumnScanResult(null, null);
         }
 
         Material head = worldAccess.getBlockType(world, x, maxY + 1, z);
         Material feet = worldAccess.getBlockType(world, x, maxY, z);
         if (head == null || feet == null) {
-            return null;
+            return new ColumnScanResult(null, null);
         }
+
+        boolean avoidBedrockPocket = (env == World.Environment.NORMAL && minHeight < 0);
+        int bedrockCeilingY = minHeight + 3;
+        boolean sawSolidAbove = head.isSolid() || feet.isSolid();
+        Integer bedrockFallbackY = null;
 
         for (int y = maxY; y >= minY; y--) {
             Material ground = worldAccess.getBlockType(world, x, y - 1, z);
             if (ground == null) {
-                return null;
+                return new ColumnScanResult(null, bedrockFallbackY);
             }
             if (isSafeGround(ground) && isSafeAirSpace(feet) && isSafeAirSpace(head)) {
-                return y;
+                if (!avoidBedrockPocket || y > bedrockCeilingY) {
+                    return new ColumnScanResult(y, null);
+                }
+                if (bedrockFallbackY == null && !sawSolidAbove && hasOpenBedrockClearance(world, x, y, z, maxHeight)) {
+                    bedrockFallbackY = y;
+                }
+            }
+            if (ground.isSolid()) {
+                sawSolidAbove = true;
             }
             head = feet;
             feet = ground;
         }
-        return null;
+        return new ColumnScanResult(null, bedrockFallbackY);
+    }
+
+    private boolean hasOpenBedrockClearance(World world, int x, int y, int z, int maxHeight) {
+        if (y + 2 >= maxHeight) {
+            return false;
+        }
+        Material thirdAir = worldAccess.getBlockType(world, x, y + 2, z);
+        if (!isSafeAirSpace(thirdAir)) {
+            return false;
+        }
+        int[][] adj = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+        for (int[] offset : adj) {
+            int ax = x + offset[0];
+            int az = z + offset[1];
+            if (!worldAccess.isChunkLoaded(world, ax >> 4, az >> 4)) {
+                continue;
+            }
+            if (isSafeAirSpace(worldAccess.getBlockType(world, ax, y, az))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean isSafeGround(Material ground) {

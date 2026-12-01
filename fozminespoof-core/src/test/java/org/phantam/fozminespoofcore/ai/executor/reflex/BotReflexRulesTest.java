@@ -115,4 +115,49 @@ class BotReflexRulesTest {
         verify(worldAdapter, never()).isSolidBlock(any(), anyInt(), anyInt(), anyInt());
         verify(worldAdapter, never()).isPassableBlock(any(), anyInt(), anyInt(), anyInt());
     }
+
+    @Test
+    @DisplayName("Threat reflex cooldown suppresses repeated triggers while defensive unless health drops further")
+    void testThreatReflexCooldownAndHealthDropOverride() {
+        Monster zombie = mock(Zombie.class);
+        when(zombie.getUniqueId()).thenReturn(UUID.randomUUID());
+        when(zombie.isValid()).thenReturn(true);
+        when(zombie.isDead()).thenReturn(false);
+        when(zombie.getLocation()).thenReturn(new Location(world, 0.0, 64.0, 2.5));
+        when(worldAdapter.getNearbyEntities(eq(bot), anyDouble(), anyDouble(), anyDouble())).thenReturn(List.of(zombie));
+
+        ReflexContext.ReflexTracker tracker = new ReflexContext.ReflexTracker();
+        AmbushedReflexRule ambushRule = new AmbushedReflexRule();
+        long[] fakeClockMs = {1_000L};
+
+        // First trigger when not yet defensive
+        when(executor.isInDefensiveState(bot.getUniqueId())).thenReturn(false);
+        ReflexContext ctx1 = new ReflexContext(
+                bot, botLoc, 0.80, 0.30, false, true, true,
+                worldAdapter, executor, dirtyNotifier, uuid -> true, tracker, () -> fakeClockMs[0]);
+        assertEquals(ReflexState.AMBUSHED, ambushRule.evaluate(ctx1));
+        assertFalse(ctx1.wasThreatTriggerSuppressed());
+        verify(executor, times(1)).interruptForReflex(eq(bot), eq(ReflexState.AMBUSHED), any());
+
+        // Subsequent ticks while defensive and same health within cooldown -> suppressed
+        when(executor.isInDefensiveState(bot.getUniqueId())).thenReturn(true);
+        for (int t = 0; t < 5; t++) {
+            tracker.tickCooldown();
+            fakeClockMs[0] += 50L;
+            ReflexContext ctxSuppressed = new ReflexContext(
+                    bot, botLoc, 0.80, 0.30, false, true, true,
+                    worldAdapter, executor, dirtyNotifier, uuid -> true, tracker, () -> fakeClockMs[0]);
+            assertEquals(ReflexState.AMBUSHED, ambushRule.evaluate(ctxSuppressed));
+            assertTrue(ctxSuppressed.wasThreatTriggerSuppressed());
+        }
+        verify(executor, times(1)).interruptForReflex(any(), any(), any());
+
+        // Further health drop overrides cooldown immediately
+        ReflexContext ctxHealthDrop = new ReflexContext(
+                bot, botLoc, 0.50, 0.30, false, true, true,
+                worldAdapter, executor, dirtyNotifier, uuid -> true, tracker, () -> fakeClockMs[0]);
+        assertEquals(ReflexState.AMBUSHED, ambushRule.evaluate(ctxHealthDrop));
+        assertFalse(ctxHealthDrop.wasThreatTriggerSuppressed());
+        verify(executor, times(2)).interruptForReflex(eq(bot), eq(ReflexState.AMBUSHED), any());
+    }
 }

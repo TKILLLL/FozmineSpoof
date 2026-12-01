@@ -12,6 +12,7 @@ import org.bukkit.util.Vector;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofcore.ai.config.AiBehaviorConfig;
 import org.phantam.fozminespoofcore.ai.model.DirtyBotNotifier;
 import org.phantam.fozminespoofcore.ai.model.ProfileProvider;
@@ -19,9 +20,14 @@ import org.phantam.fozminespoofcore.ai.model.ReflexState;
 import org.phantam.fozminespoofcore.ai.model.ServerBehaviorProfile;
 import org.phantam.fozminespoofcore.ai.model.StrategicState;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 import java.util.UUID;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -215,6 +221,49 @@ class BotReflexMonitorTest {
         executor.cancelCurrentAction(bot);
         for (int i = 0; i < 30; i++) {
             assertEquals(ReflexState.NONE, monitor.evaluateBot(bot));
+        }
+    }
+
+    @Test
+    @DisplayName("BotReflexMonitor throttles repeated AMBUSHED/LOW_HEALTH_RETREAT logs and interrupts during cooldown")
+    void testReflexMonitorCooldownThrottlesLogSpam() {
+        List<String> logs = new ArrayList<>();
+        Logger testLogger = Logger.getLogger("BotReflexMonitorTest-" + UUID.randomUUID());
+        testLogger.setUseParentHandlers(false);
+        testLogger.setLevel(Level.ALL);
+        testLogger.addHandler(new Handler() {
+            @Override public void publish(LogRecord record) { logs.add(record.getMessage()); }
+            @Override public void flush() {}
+            @Override public void close() {}
+        });
+
+        ProfileProvider profileProvider = () -> activeProfile;
+        BotReflexMonitor loggedMonitor = new BotReflexMonitor(
+                config, profileProvider, dirtyNotifier, executor, adapter,
+                uuid -> uuid.equals(bot.getUniqueId()), testLogger);
+
+        Monster zombie = mock(Zombie.class);
+        when(zombie.getUniqueId()).thenReturn(UUID.randomUUID());
+        when(zombie.getLocation()).thenReturn(new Location(world, 0.0, 64.0, 2.5));
+        when(zombie.isValid()).thenReturn(true);
+        when(zombie.isDead()).thenReturn(false);
+        when(adapter.getNearbyEntities(eq(bot), anyDouble(), anyDouble(), anyDouble())).thenReturn(List.of(zombie));
+        when(adapter.getHealthRatio(bot)).thenReturn(0.85);
+
+        DebugLogger.setDebugEnabled(true);
+        try {
+            // Simulate 15 ticks of evaluateBot + repeated damage hits at same health
+            for (int tick = 0; tick < 15; tick++) {
+                loggedMonitor.evaluateBot(bot);
+                loggedMonitor.triggerThreatReflex(bot, zombie, 0.85, "damaged_by_entity");
+            }
+
+            long reflexTraceCount = logs.stream().filter(m -> m.contains("[AI-REFLEX]")).count();
+            assertEquals(1L, reflexTraceCount,
+                    "Cooldown must throttle per-tick AMBUSHED/threat log spam to a single initial trace, logs=" + logs);
+            verify(dirtyNotifier, times(1)).markDirty(eq(bot), anyString());
+        } finally {
+            DebugLogger.setDebugEnabled(false);
         }
     }
 }

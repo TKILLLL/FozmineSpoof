@@ -9,14 +9,20 @@ import org.bukkit.util.Vector;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofcore.ai.config.AiBehaviorConfig;
 import org.phantam.fozminespoofcore.ai.model.BatchDecisionResponse;
 import org.phantam.fozminespoofcore.ai.model.ReflexState;
 import org.phantam.fozminespoofcore.ai.model.StrategicState;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 import java.util.UUID;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -290,5 +296,82 @@ class BotActionExecutorTest {
         assertTrue(executor.isActionCompleted(bot.getUniqueId()));
         assertEquals(StrategicState.IDLE, executor.getCurrentStrategicState(bot.getUniqueId()));
         assertEquals(ReflexState.NONE, executor.getCurrentReflexState(bot.getUniqueId()));
+    }
+
+    @Test
+    @DisplayName("applyStrategicDecision logs real non-zero duration and expiry logs real maxDurationTicks")
+    void testDurationAndExpiryTraceLogging() {
+        List<String> logs = new ArrayList<>();
+        Logger testLogger = Logger.getLogger("BotActionExecutorTest-" + UUID.randomUUID());
+        testLogger.setUseParentHandlers(false);
+        testLogger.setLevel(Level.ALL);
+        testLogger.addHandler(new Handler() {
+            @Override public void publish(LogRecord record) { logs.add(record.getMessage()); }
+            @Override public void flush() {}
+            @Override public void close() {}
+        });
+
+        BotActionExecutor loggedExecutor = new BotActionExecutor(
+                config, "botworld", humanizer, adapter, new Random(1L), testLogger);
+
+        DebugLogger.setDebugEnabled(true);
+        try {
+            String id = bot.getUniqueId().toString();
+            loggedExecutor.applyStrategicDecision(bot, new BatchDecisionResponse.BotCommand(
+                    id, StrategicState.MOVE_TO, 50.0, 64.0, 0.0, null, null, 3, 0.8, "walk"));
+
+            assertTrue(logs.stream().anyMatch(m -> m.contains("IDLE -> MOVE_TO (duration=3)")),
+                    "Transition log must report non-zero duration=3, logs=" + logs);
+            assertFalse(logs.stream().anyMatch(m -> m.contains("(duration=0)")),
+                    "Transition log must never report duration=0, logs=" + logs);
+
+            loggedExecutor.tickBot(bot);
+            loggedExecutor.tickBot(bot);
+            loggedExecutor.tickBot(bot);
+            loggedExecutor.tickBot(bot);
+
+            assertTrue(logs.stream().anyMatch(m -> m.contains("expired after 3 ticks")),
+                    "Expiry log must report real maxDurationTicks=3 (never 0), logs=" + logs);
+            assertFalse(logs.stream().anyMatch(m -> m.contains("expired after 0 ticks")),
+                    "Expiry log must never report 0 ticks, logs=" + logs);
+        } finally {
+            DebugLogger.setDebugEnabled(false);
+        }
+    }
+
+    @Test
+    @DisplayName("FleeAction holds FLEE for at least 20 ticks or while threat is close without IDLE <-> FLEE ping-pong")
+    void testFleeActionSustainsEscapeWithoutPingPong() {
+        botLoc = new Location(normalWorld, 0.0, 64.0, 0.0);
+        // Even if threat starts far (>= 16 blocks), minimum 20-tick flee hold avoids 1-tick exit to IDLE
+        Location farThreat = new Location(normalWorld, 0.0, 64.0, 20.0);
+        executor.interruptForReflex(bot, ReflexState.AMBUSHED, farThreat);
+        assertEquals(StrategicState.FLEE, executor.getCurrentStrategicState(bot.getUniqueId()));
+
+        for (int tick = 0; tick < 19; tick++) {
+            executor.tickBot(bot);
+            assertEquals(StrategicState.FLEE, executor.getCurrentStrategicState(bot.getUniqueId()),
+                    "Must sustain FLEE during 20-tick hold on tick " + tick);
+        }
+
+        // Tick 20 reaches minHoldActive=false with threat far away -> exits cleanly to IDLE
+        executor.tickBot(bot);
+        assertEquals(StrategicState.IDLE, executor.getCurrentStrategicState(bot.getUniqueId()));
+    }
+
+    @Test
+    @DisplayName("tickBot rescues a bot suffocating inside a solid block")
+    void testTickBotEscapesSuffocation() {
+        botLoc = new Location(normalWorld, 4.5, 64.0, 4.5);
+        when(adapter.isPassableBlock(eq(normalWorld), anyInt(), anyInt(), anyInt())).thenReturn(true);
+        // Trap bot's head at (4, 65, 4) inside a solid block, while (4, 66, 4) and (5, 64..65, 4) are clear
+        when(adapter.isPassableBlock(normalWorld, 4, 65, 4)).thenReturn(false);
+
+        executor.wander(bot);
+        executor.tickBot(bot);
+
+        assertTrue(executor.getPhysicsEngine().canStandAt(
+                        normalWorld, botLoc.getX(), botLoc.getY(), botLoc.getZ()),
+                "Bot must be extracted out of suffocating block to a valid standing position");
     }
 }
