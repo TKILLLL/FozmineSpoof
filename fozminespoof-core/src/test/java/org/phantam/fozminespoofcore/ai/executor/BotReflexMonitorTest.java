@@ -181,18 +181,31 @@ class BotReflexMonitorTest {
     }
 
     @Test
-    @DisplayName("Lava, fire, and steep drops trigger AVOID_HAZARD")
+    @DisplayName("Lava, fire, and steep drops trigger AVOID_HAZARD with 15-tick cooldown and airborne drop suppression")
     void testHazardAvoidance() {
         // 1. Lava/fire block ahead at (0, 64, 1)
         when(adapter.isHazardBlock(world, 0, 64, 1)).thenReturn(true);
         assertEquals(ReflexState.AVOID_HAZARD, monitor.evaluateBot(bot));
+
+        // Cooldown prevents immediate AVOID_HAZARD spam on subsequent ticks
+        assertEquals(ReflexState.NONE, monitor.evaluateBot(bot));
 
         // 2. Steep drop ahead (passable at y=64, and no solid/water floor within 3 blocks down at z=1)
         when(adapter.isHazardBlock(world, 0, 64, 1)).thenReturn(false);
         when(adapter.isSolidBlock(world, 0, 63, 1)).thenReturn(false);
         when(adapter.isSolidBlock(world, 0, 62, 1)).thenReturn(false);
         when(adapter.isSolidBlock(world, 0, 61, 1)).thenReturn(false);
+
+        // Advance remaining 13 cooldown ticks -> still suppressed until cooldown reaches 0
+        for (int i = 0; i < 13; i++) {
+            assertEquals(ReflexState.NONE, monitor.evaluateBot(bot));
+        }
         assertEquals(ReflexState.AVOID_HAZARD, monitor.evaluateBot(bot));
+
+        // 3. While airborne (falling with velocity Y < -0.15), steep-drop check is suppressed so bot falls cleanly
+        monitor.removeBot(bot.getUniqueId());
+        when(adapter.getVelocity(bot)).thenReturn(new Vector(0.0, -0.35, 0.0));
+        assertEquals(ReflexState.NONE, monitor.evaluateBot(bot));
     }
 
     @Test

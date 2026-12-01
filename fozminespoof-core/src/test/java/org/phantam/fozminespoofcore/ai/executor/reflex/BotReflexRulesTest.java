@@ -160,4 +160,39 @@ class BotReflexRulesTest {
         assertFalse(ctxHealthDrop.wasThreatTriggerSuppressed());
         verify(executor, times(2)).interruptForReflex(eq(bot), eq(ReflexState.AMBUSHED), any());
     }
+
+    @Test
+    @DisplayName("HazardAvoidanceReflexRule skips steep-drop check while airborne and enforces 15-tick cooldown")
+    void testHazardAirborneSuppressionAndCooldown() {
+        // Steep drop ahead at (0, 63..61, 1)
+        when(worldAdapter.isSolidBlock(world, 0, 63, 1)).thenReturn(false);
+        when(worldAdapter.isSolidBlock(world, 0, 62, 1)).thenReturn(false);
+        when(worldAdapter.isSolidBlock(world, 0, 61, 1)).thenReturn(false);
+
+        HazardAvoidanceReflexRule hazardRule = new HazardAvoidanceReflexRule();
+        ReflexContext.ReflexTracker tracker = new ReflexContext.ReflexTracker();
+
+        // While airborne=true, steep drop is ignored so falling bot does not spin mid-air
+        ReflexContext airborneCtx = new ReflexContext(
+                bot, botLoc, 1.0, 0.30, false, true, true, true,
+                worldAdapter, executor, dirtyNotifier, uuid -> true, tracker, System::currentTimeMillis, null);
+        assertEquals(ReflexState.NONE, hazardRule.evaluate(airborneCtx));
+        assertEquals(0, tracker.hazardCooldownTicks);
+
+        // When grounded (airborne=false), steep drop triggers AVOID_HAZARD and sets 15-tick cooldown
+        ReflexContext groundCtx = new ReflexContext(
+                bot, botLoc, 1.0, 0.30, false, true, true, false,
+                worldAdapter, executor, dirtyNotifier, uuid -> true, tracker, System::currentTimeMillis, null);
+        assertEquals(ReflexState.AVOID_HAZARD, hazardRule.evaluate(groundCtx));
+        assertEquals(ReflexContext.HAZARD_COOLDOWN_TICKS, tracker.hazardCooldownTicks);
+
+        // Next 14 ticks are suppressed by cooldown, then 15th tick fires again
+        for (int i = 0; i < ReflexContext.HAZARD_COOLDOWN_TICKS - 1; i++) {
+            tracker.tickCooldown();
+            assertEquals(ReflexState.NONE, hazardRule.evaluate(groundCtx));
+        }
+        tracker.tickCooldown();
+        assertEquals(0, tracker.hazardCooldownTicks);
+        assertEquals(ReflexState.AVOID_HAZARD, hazardRule.evaluate(groundCtx));
+    }
 }

@@ -182,6 +182,7 @@ public class BotReflexMonitor implements Listener {
         boolean inBotWorld = executor != null && executor.isInBotWorld(bot);
         boolean tryingToMove = executor != null && executor.isTryingToMove(botId);
         boolean stayInsideLoadedChunks = shouldStayInsideLoadedChunks();
+        boolean airborne = isAirborne(bot, botId);
 
         ReflexContext context = new ReflexContext(
                 bot,
@@ -191,11 +192,14 @@ public class BotReflexMonitor implements Listener {
                 inBotWorld,
                 tryingToMove,
                 stayInsideLoadedChunks,
+                airborne,
                 worldAdapter,
                 executor,
                 dirtyBotNotifier,
                 activeBotPredicate,
-                tracker
+                tracker,
+                System::currentTimeMillis,
+                config
         );
 
         ReflexState previous = executor != null ? executor.getCurrentReflexState(botId) : ReflexState.NONE;
@@ -236,11 +240,14 @@ public class BotReflexMonitor implements Listener {
                 executor != null && executor.isInBotWorld(bot),
                 executor != null && executor.isTryingToMove(botId),
                 shouldStayInsideLoadedChunks(),
+                isAirborne(bot, botId),
                 worldAdapter,
                 executor,
                 dirtyBotNotifier,
                 activeBotPredicate,
-                tracker
+                tracker,
+                System::currentTimeMillis,
+                config
         );
         ReflexState result = context.triggerThreatReflex(threatSource, reasonPrefix);
         if (!context.wasThreatTriggerSuppressed()) {
@@ -296,6 +303,14 @@ public class BotReflexMonitor implements Listener {
 
     private boolean shouldStayInsideLoadedChunks() {
         return config == null || config.isStayInsideLoadedChunks();
+    }
+
+    private boolean isAirborne(Player bot, UUID botId) {
+        if (executor != null && executor.isBotAirborne(botId)) {
+            return true;
+        }
+        org.bukkit.util.Vector vel = (worldAdapter != null && bot != null) ? worldAdapter.getVelocity(bot) : null;
+        return vel != null && vel.getY() < -0.15;
     }
 
     private boolean isTrackedActiveBot(UUID uuid) {

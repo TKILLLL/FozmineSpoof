@@ -20,9 +20,16 @@ public class HazardAvoidanceReflexRule implements ReflexRule {
         if (context == null) {
             return ReflexState.NONE;
         }
+        ReflexContext.ReflexTracker tracker = context.getTracker();
+        if (tracker != null && tracker.hazardCooldownTicks > 0) {
+            return ReflexState.NONE;
+        }
         if (hasHazardAhead(context.getWorldAdapter(), context.getLocation(),
-                context.isInBotWorld(), context.isStayInsideLoadedChunks())) {
-            context.getTracker().resetWindow();
+                context.isInBotWorld(), context.isStayInsideLoadedChunks(), context.isAirborne())) {
+            if (tracker != null) {
+                tracker.resetWindow();
+                tracker.hazardCooldownTicks = ReflexContext.HAZARD_COOLDOWN_TICKS;
+            }
             return ReflexState.AVOID_HAZARD;
         }
         return ReflexState.NONE;
@@ -32,6 +39,14 @@ public class HazardAvoidanceReflexRule implements ReflexRule {
                                          Location loc,
                                          boolean inBotWorld,
                                          boolean stayInsideLoadedChunks) {
+        return hasHazardAhead(worldAdapter, loc, inBotWorld, stayInsideLoadedChunks, false);
+    }
+
+    public static boolean hasHazardAhead(BotWorldAdapter worldAdapter,
+                                         Location loc,
+                                         boolean inBotWorld,
+                                         boolean stayInsideLoadedChunks,
+                                         boolean airborne) {
         if (worldAdapter == null || loc == null || loc.getWorld() == null) {
             return false;
         }
@@ -57,7 +72,7 @@ public class HazardAvoidanceReflexRule implements ReflexRule {
             return true;
         }
 
-        if (inBotWorld || !aheadLoaded) {
+        if (inBotWorld || !aheadLoaded || airborne) {
             return false;
         }
 

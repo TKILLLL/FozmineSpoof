@@ -1,12 +1,14 @@
 package org.phantam.fozminespoofcore.ai.executor.world;
 
 import org.bukkit.Location;
+import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.entity.Player;
 import org.bukkit.util.Vector;
 import org.phantam.fozminespoofcore.ai.config.AiBehaviorConfig;
 import org.phantam.fozminespoofcore.ai.debug.AiDebugTracer;
 import org.phantam.fozminespoofcore.ai.executor.BotMotionHumanizer;
+import org.phantam.fozminespoofcore.ai.executor.action.BotExecutionContext;
 import org.phantam.fozminespoofcore.ai.model.MotionClip;
 import org.phantam.fozminespoofcore.ai.model.ReflexState;
 
@@ -181,8 +183,138 @@ public class BotPhysicsEngine {
     }
 
     /**
+     * Simulates per-tick real-player vertical gravity, water drag, ceiling clearance, ground collision
+     * snapping, and Minecraft fall damage for fake players in active survival worlds.
+     */
+    public Location tickVerticalPhysics(Player bot, Location currentLoc, BotExecutionContext.BotState state) {
+        if (bot == null || currentLoc == null || currentLoc.getWorld() == null || state == null) {
+            return currentLoc;
+        }
+        if (isAvoidBotworldGravity() && isInBotWorld(bot)) {
+            return currentLoc;
+        }
+        World world = currentLoc.getWorld();
+        double x = currentLoc.getX();
+        double currentY = currentLoc.getY();
+        double z = currentLoc.getZ();
+        if (!isDestinationChunkLoaded(world, x, z)) {
+            return currentLoc;
+        }
+
+        boolean groundBeneath = hasSolidFootCorner(world, x, (int) Math.floor(currentY - 0.05), z);
+        Vector adapterVel = worldAdapter.getVelocity(bot);
+        double vx = adapterVel != null ? adapterVel.getX() : 0.0;
+        double vz = adapterVel != null ? adapterVel.getZ() : 0.0;
+
+        double vy;
+        boolean wasOnGround;
+        synchronized (state) {
+            if (state.onGround && groundBeneath && state.verticalVelocity <= 0.0) {
+                state.verticalVelocity = 0.0;
+                state.fallDistance = 0.0;
+                if (adapterVel != null && adapterVel.getY() > 0.08) {
+                    state.verticalVelocity = adapterVel.getY();
+                    state.onGround = false;
+                } else {
+                    return currentLoc;
+                }
+            } else {
+                if (state.onGround && adapterVel != null && adapterVel.getY() > 0.08) {
+                    state.verticalVelocity = adapterVel.getY();
+                }
+                if (!groundBeneath) {
+                    state.onGround = false;
+                }
+            }
+            vy = state.verticalVelocity;
+            wasOnGround = state.onGround;
+        }
+
+        if (wasOnGround && vy <= 0.0) {
+            return currentLoc;
+        }
+
+        int feetBx = (int) Math.floor(x);
+        int feetBy = (int) Math.floor(currentY);
+        int feetBz = (int) Math.floor(z);
+        boolean inWaterAtFeet = isBlockChunkLoaded(world, feetBx, feetBz)
+                && worldAdapter.isWater(world, feetBx, feetBy, feetBz);
+
+        if (inWaterAtFeet) {
+            vy = Math.max(-0.12, vy - 0.02);
+        } else {
+            vy = Math.max(-3.92, (vy - 0.08) * 0.98);
+        }
+
+        if (vy > 0.0) {
+            double nextY = currentY + vy;
+            Double ceilingTop = findCeilingHitY(world, x, currentY, nextY, z);
+            if (ceilingTop != null) {
+                nextY = Math.max(currentY, ceilingTop - 1.8);
+                vy = 0.0;
+            }
+            synchronized (state) {
+                if (inWaterAtFeet) {
+                    state.fallDistance = 0.0;
+                }
+                state.verticalVelocity = vy;
+                state.onGround = false;
+            }
+            Location nextLoc = new Location(world, x, nextY, z, currentLoc.getYaw(), currentLoc.getPitch());
+            worldAdapter.teleportAndRotate(bot, nextLoc);
+            worldAdapter.setVelocity(bot, new Vector(vx, vy, vz));
+            return nextLoc;
+        }
+
+        double rawNextY = currentY + vy;
+        Double groundY = findGroundHitY(world, x, currentY, rawNextY, z);
+        if (groundY != null) {
+            double nextY = groundY;
+            boolean softLanding = inWaterAtFeet || isSoftLanding(world, x, nextY, z);
+            double totalFall;
+            synchronized (state) {
+                if (softLanding) {
+                    state.fallDistance = 0.0;
+                } else {
+                    state.fallDistance += Math.max(0.0, currentY - nextY);
+                }
+                totalFall = state.fallDistance;
+                state.onGround = true;
+                state.verticalVelocity = 0.0;
+                state.fallDistance = 0.0;
+            }
+
+            boolean godMode = config != null && config.isGodMode();
+            boolean enableFallDamage = config == null || config.isEnableFallDamage();
+            if (totalFall > 3.0 && !godMode && enableFallDamage && !softLanding) {
+                worldAdapter.applyFallDamage(bot, totalFall - 3.0);
+            }
+
+            Location landed = new Location(world, x, nextY, z, currentLoc.getYaw(), currentLoc.getPitch());
+            worldAdapter.teleportAndRotate(bot, landed);
+            worldAdapter.setVelocity(bot, new Vector(vx, 0.0, vz));
+            return landed;
+        }
+
+        boolean nextInWater = inWaterAtFeet || isWaterAtFootCorner(world, x, (int) Math.floor(rawNextY), z);
+        synchronized (state) {
+            if (nextInWater) {
+                state.fallDistance = 0.0;
+            } else {
+                state.fallDistance += Math.max(0.0, currentY - rawNextY);
+            }
+            state.verticalVelocity = vy;
+            state.onGround = false;
+        }
+        Location falling = new Location(world, x, rawNextY, z, currentLoc.getYaw(), currentLoc.getPitch());
+        worldAdapter.teleportAndRotate(bot, falling);
+        worldAdapter.setVelocity(bot, new Vector(vx, vy, vz));
+        return falling;
+    }
+
+    /**
      * Advances {@code bot} horizontally toward {@code targetLoc} while enforcing loaded-chunk boundaries,
-     * void-world altitude safety, hazard avoidance, and 1-block step-up / jumping.
+     * void-world altitude safety, safe ledge drops, hazard avoidance, and 1-block step-up / jumping.
      */
     public boolean stepHorizontallyToward(Player bot,
                                           Location currentLoc,
@@ -251,10 +383,9 @@ public class BotPhysicsEngine {
             int bz = (int) Math.floor(nextZ);
 
             Location candidateFoot = new Location(world, nextX, nextY, nextZ, yaw, pitch);
-            if (voidGuard && !worldAdapter.hasSolidGroundBelow(candidateFoot)) {
+            if (voidGuard && !worldAdapter.hasSolidGroundBelow(candidateFoot) && !hasWaterLandingBelow(world, bx, by, bz)) {
                 worldAdapter.setRotation(bot, yaw, pitch);
                 worldAdapter.setSprinting(bot, false);
-                holdVoidWorldAltitude(bot);
                 return false;
             }
 
@@ -280,10 +411,17 @@ public class BotPhysicsEngine {
                     worldAdapter.setSprinting(bot, false);
                     return false;
                 }
-            } else if (reflex == ReflexState.STEP_JUMP || (frame != null && frame.jumping())) {
-                Vector vel = worldAdapter.getVelocity(bot);
-                double upVy = Math.max(vel != null ? vel.getY() : 0.0, 0.38);
-                worldAdapter.setVelocity(bot, new Vector(dirX * stepDist, upVy, dirZ * stepDist));
+            } else {
+                if (hasUnsafeCliffDrop(world, curBx, curBz, bx, by, bz)) {
+                    worldAdapter.setRotation(bot, yaw, pitch);
+                    worldAdapter.setSprinting(bot, false);
+                    return false;
+                }
+                if (reflex == ReflexState.STEP_JUMP || (frame != null && frame.jumping())) {
+                    Vector vel = worldAdapter.getVelocity(bot);
+                    double upVy = Math.max(vel != null ? vel.getY() : 0.0, 0.38);
+                    worldAdapter.setVelocity(bot, new Vector(dirX * stepDist, upVy, dirZ * stepDist));
+                }
             }
         }
 
@@ -502,6 +640,122 @@ public class BotPhysicsEngine {
             return null;
         }
         return candidate;
+    }
+
+    private Double findCeilingHitY(World world, double x, double currentY, double nextY, double z) {
+        int minHeadY = (int) Math.floor(currentY + 1.8);
+        int maxHeadY = Math.floor(nextY + 1.8) > minHeadY
+                ? (int) Math.floor(nextY + 1.8)
+                : Math.max(minHeadY, (int) Math.floor(currentY + 2.0));
+        for (int cy = minHeadY; cy <= maxHeadY; cy++) {
+            if (hasSolidFootCorner(world, x, cy, z) && (cy - 1.8) <= nextY + 0.05) {
+                return (double) cy;
+            }
+        }
+        return null;
+    }
+
+    private Double findGroundHitY(World world, double x, double currentY, double rawNextY, double z) {
+        int startBlockY = (int) Math.floor(currentY - 1e-6);
+        int endBlockY = (int) Math.floor(rawNextY - 1e-6);
+        for (int by = startBlockY; by >= endBlockY; by--) {
+            double topY = by + 1.0;
+            if (topY > currentY + 0.05) {
+                continue;
+            }
+            if (hasSolidFootCorner(world, x, by, z)) {
+                return topY;
+            }
+        }
+        return null;
+    }
+
+    private boolean isSoftLanding(World world, double x, double groundY, double z) {
+        int feetY = (int) Math.floor(groundY);
+        int blockBelowY = feetY - 1;
+        int minBx = (int) Math.floor(x - PLAYER_HALF_WIDTH);
+        int maxBx = (int) Math.floor(x + PLAYER_HALF_WIDTH);
+        int minBz = (int) Math.floor(z - PLAYER_HALF_WIDTH);
+        int maxBz = (int) Math.floor(z + PLAYER_HALF_WIDTH);
+        for (int bx = minBx; bx <= maxBx; bx++) {
+            for (int bz = minBz; bz <= maxBz; bz++) {
+                if (!isBlockChunkLoaded(world, bx, bz)) {
+                    continue;
+                }
+                if (worldAdapter.isWater(world, bx, feetY, bz)
+                        || worldAdapter.isWater(world, bx, blockBelowY, bz)
+                        || isFallMitigatingMaterial(worldAdapter.getBlockType(world, bx, feetY, bz))
+                        || isFallMitigatingMaterial(worldAdapter.getBlockType(world, bx, blockBelowY, bz))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean isFallMitigatingMaterial(Material mat) {
+        return mat == Material.WATER
+                || mat == Material.HAY_BLOCK
+                || mat == Material.SLIME_BLOCK
+                || mat == Material.COBWEB;
+    }
+
+    private boolean isWaterAtFootCorner(World world, double x, int y, double z) {
+        int minBx = (int) Math.floor(x - PLAYER_HALF_WIDTH);
+        int maxBx = (int) Math.floor(x + PLAYER_HALF_WIDTH);
+        int minBz = (int) Math.floor(z - PLAYER_HALF_WIDTH);
+        int maxBz = (int) Math.floor(z + PLAYER_HALF_WIDTH);
+        for (int bx = minBx; bx <= maxBx; bx++) {
+            for (int bz = minBz; bz <= maxBz; bz++) {
+                if (isBlockChunkLoaded(world, bx, bz) && worldAdapter.isWater(world, bx, y, bz)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean hasWaterLandingBelow(World world, int bx, int by, int bz) {
+        if (!isBlockChunkLoaded(world, bx, bz)) {
+            return false;
+        }
+        for (int d = 0; d <= 16; d++) {
+            int checkY = by - d;
+            if (worldAdapter.isWater(world, bx, checkY, bz)) {
+                return true;
+            }
+            if (d > 0 && worldAdapter.isSolidBlock(world, bx, checkY, bz)) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    private boolean hasUnsafeCliffDrop(World world, int curBx, int curBz, int bx, int by, int bz) {
+        if (!isBlockChunkLoaded(world, bx, bz)) {
+            return false;
+        }
+        // Safe if solid or water exists at current level or within 4-block drop (d = 1..5 -> up to 4 blocks down)
+        for (int d = 1; d <= 5; d++) {
+            int checkY = by - d;
+            if (worldAdapter.isSolidBlock(world, bx, checkY, bz)
+                    || worldAdapter.isWater(world, bx, checkY, bz)) {
+                return false;
+            }
+        }
+        // Deeper than 4 blocks: allow only if water landing exists above solid floor
+        for (int d = 6; d <= 16; d++) {
+            int checkY = by - d;
+            if (worldAdapter.isWater(world, bx, checkY, bz)) {
+                return false;
+            }
+            if (worldAdapter.isSolidBlock(world, bx, checkY, bz)) {
+                return true;
+            }
+        }
+        // If current column had solid ground right under feet, a >16-block chasm without water is unsafe
+        return isBlockChunkLoaded(world, curBx, curBz)
+                && worldAdapter.isSolidBlock(world, curBx, by - 1, curBz);
     }
 
     private boolean hasSolidFootCorner(World world, double x, int y, double z) {

@@ -5,7 +5,11 @@ import org.bukkit.World;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Monster;
 import org.bukkit.entity.Player;
+import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.PlayerInventory;
+import org.phantam.fozminespoofcore.ai.config.AiBehaviorConfig;
 import org.phantam.fozminespoofcore.ai.executor.BotActionExecutor;
+import org.phantam.fozminespoofcore.ai.executor.equipment.EquipmentScorer;
 import org.phantam.fozminespoofcore.ai.executor.world.BotWorldAdapter;
 import org.phantam.fozminespoofcore.ai.model.DirtyBotNotifier;
 import org.phantam.fozminespoofcore.ai.model.ReflexState;
@@ -13,6 +17,7 @@ import org.phantam.fozminespoofcore.ai.model.ReflexState;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
@@ -30,11 +35,13 @@ public class ReflexContext {
     public static final int THREAT_HOLD_TICKS = 30;
     public static final int THREAT_RETRIGGER_COOLDOWN_TICKS = 20;
     public static final long THREAT_RETRIGGER_COOLDOWN_MS = 1000L;
+    public static final int HAZARD_COOLDOWN_TICKS = 15;
 
     public static final class ReflexTracker {
         public final Deque<double[]> positions = new ArrayDeque<>(UNSTUCK_WINDOW_TICKS + 1);
         public int threatHoldTicks = 0;
         public int threatCooldownTicks = 0;
+        public int hazardCooldownTicks = 0;
         public long lastThreatTriggerMs = 0L;
         public double lastThreatHealthRatio = 1.0;
         public ReflexState lastThreatReflex = ReflexState.NONE;
@@ -50,6 +57,9 @@ public class ReflexContext {
                     lastThreatTriggerMs = 0L;
                 }
             }
+            if (hazardCooldownTicks > 0) {
+                hazardCooldownTicks--;
+            }
         }
     }
 
@@ -61,12 +71,14 @@ public class ReflexContext {
     private final boolean inBotWorld;
     private final boolean tryingToMove;
     private final boolean stayInsideLoadedChunks;
+    private final boolean airborne;
     private final BotWorldAdapter worldAdapter;
     private final BotActionExecutor executor;
     private final DirtyBotNotifier dirtyBotNotifier;
     private final Predicate<UUID> activeBotPredicate;
     private final ReflexTracker tracker;
     private final LongSupplier clockMs;
+    private final AiBehaviorConfig config;
 
     private boolean threatScanned = false;
     private Entity cachedNearestThreat;
@@ -101,6 +113,25 @@ public class ReflexContext {
                          Predicate<UUID> activeBotPredicate,
                          ReflexTracker tracker,
                          LongSupplier clockMs) {
+        this(bot, location, healthRatio, retreatThreshold, inBotWorld, tryingToMove, stayInsideLoadedChunks,
+                false, worldAdapter, executor, dirtyBotNotifier, activeBotPredicate, tracker, clockMs, null);
+    }
+
+    public ReflexContext(Player bot,
+                         Location location,
+                         double healthRatio,
+                         double retreatThreshold,
+                         boolean inBotWorld,
+                         boolean tryingToMove,
+                         boolean stayInsideLoadedChunks,
+                         boolean airborne,
+                         BotWorldAdapter worldAdapter,
+                         BotActionExecutor executor,
+                         DirtyBotNotifier dirtyBotNotifier,
+                         Predicate<UUID> activeBotPredicate,
+                         ReflexTracker tracker,
+                         LongSupplier clockMs,
+                         AiBehaviorConfig config) {
         this.bot = bot;
         this.botId = bot != null ? bot.getUniqueId() : null;
         this.location = location;
@@ -109,12 +140,14 @@ public class ReflexContext {
         this.inBotWorld = inBotWorld;
         this.tryingToMove = tryingToMove;
         this.stayInsideLoadedChunks = stayInsideLoadedChunks;
+        this.airborne = airborne;
         this.worldAdapter = worldAdapter;
         this.executor = executor;
         this.dirtyBotNotifier = dirtyBotNotifier;
         this.activeBotPredicate = activeBotPredicate;
         this.tracker = tracker != null ? tracker : new ReflexTracker();
         this.clockMs = clockMs != null ? clockMs : System::currentTimeMillis;
+        this.config = config;
     }
 
     public Player getBot() { return bot; }
@@ -125,6 +158,7 @@ public class ReflexContext {
     public boolean isInBotWorld() { return inBotWorld; }
     public boolean isTryingToMove() { return tryingToMove; }
     public boolean isStayInsideLoadedChunks() { return stayInsideLoadedChunks; }
+    public boolean isAirborne() { return airborne; }
     public BotWorldAdapter getWorldAdapter() { return worldAdapter; }
     public BotActionExecutor getExecutor() { return executor; }
     public ReflexTracker getTracker() { return tracker; }
@@ -205,7 +239,11 @@ public class ReflexContext {
             Location threatLoc = (threatSource != null)
                     ? threatSource.getLocation()
                     : (worldAdapter != null ? worldAdapter.getLocation(bot) : location);
-            executor.interruptForReflex(bot, nextReflex, threatLoc);
+            if (shouldCounterAttack(threatSource, threatLoc, nextReflex, reasonPrefix)) {
+                executor.interruptForReflex(bot, nextReflex, threatSource, threatLoc, true);
+            } else {
+                executor.interruptForReflex(bot, nextReflex, threatLoc);
+            }
         }
 
         if (dirtyBotNotifier != null && !wasAlreadyRetreating) {
@@ -252,6 +290,62 @@ public class ReflexContext {
         int dx = (int) Math.round(-Math.sin(rad) * distance);
         int dz = (int) Math.round(Math.cos(rad) * distance);
         return new int[]{dx, dz};
+    }
+
+    private boolean shouldCounterAttack(Entity threatSource,
+                                        Location threatLoc,
+                                        ReflexState nextReflex,
+                                        String reasonPrefix) {
+        if (nextReflex != ReflexState.AMBUSHED || threatSource == null) {
+            return false;
+        }
+        if (reasonPrefix == null || !reasonPrefix.contains("damaged_by_entity")) {
+            return false;
+        }
+        if (healthRatio <= retreatThreshold + 0.25) {
+            return false;
+        }
+        if (!threatSource.isValid() || threatSource.isDead() || Objects.equals(botId, threatSource.getUniqueId())) {
+            return false;
+        }
+        AiBehaviorConfig cfg = (config != null) ? config : (executor != null ? executor.getConfig() : null);
+        if (cfg != null && !cfg.isAllowCombatDamage()) {
+            return false;
+        }
+        if (location == null || threatLoc == null || !Objects.equals(location.getWorld(), threatLoc.getWorld())) {
+            return false;
+        }
+        if (location.distanceSquared(threatLoc) > 64.0) {
+            return false;
+        }
+        if (hasWeaponInInventory(bot)) {
+            return true;
+        }
+        double combatWeight = (cfg != null) ? cfg.getCombatWeight() : 1.0;
+        double fleeWeight = (cfg != null) ? cfg.getFleeWeight() : 1.0;
+        return combatWeight >= fleeWeight;
+    }
+
+    private static boolean hasWeaponInInventory(Player bot) {
+        if (bot == null) {
+            return false;
+        }
+        try {
+            PlayerInventory inv = bot.getInventory();
+            if (inv == null) {
+                return false;
+            }
+            int limit = inv.getSize() > 0 ? Math.min(36, inv.getSize()) : 36;
+            for (int slot = 0; slot < limit; slot++) {
+                ItemStack stack = inv.getItem(slot);
+                if (EquipmentScorer.scoreWeapon(stack) > 0.0) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+            return false;
+        }
+        return false;
     }
 
     private boolean isTrackedActiveBot(UUID uuid) {

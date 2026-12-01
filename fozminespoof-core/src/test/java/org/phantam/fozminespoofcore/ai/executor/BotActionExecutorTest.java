@@ -1,10 +1,13 @@
 package org.phantam.fozminespoofcore.ai.executor;
 
 import org.bukkit.Location;
+import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
+import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.PlayerInventory;
 import org.bukkit.util.Vector;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -14,6 +17,9 @@ import org.phantam.fozminespoofcore.ai.config.AiBehaviorConfig;
 import org.phantam.fozminespoofcore.ai.model.BatchDecisionResponse;
 import org.phantam.fozminespoofcore.ai.model.ReflexState;
 import org.phantam.fozminespoofcore.ai.model.StrategicState;
+import org.phantam.fozminespoofcore.ai.plan.BotGoalPlan;
+import org.phantam.fozminespoofcore.ai.plan.BotPlanController;
+import org.phantam.fozminespoofcore.ai.plan.GoalType;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -73,6 +79,7 @@ class BotActionExecutorTest {
         when(adapter.getHealthRatio(bot)).thenReturn(1.0);
         when(adapter.getFoodLevel(bot)).thenReturn(20);
         when(adapter.hasSolidGroundBelow(any(Location.class))).thenReturn(true);
+        when(adapter.isSolidBlock(any(World.class), anyInt(), eq(63), anyInt())).thenReturn(true);
         when(adapter.isPassableBlock(any(World.class), anyInt(), anyInt(), anyInt())).thenReturn(true);
 
         doAnswer(inv -> {
@@ -373,5 +380,153 @@ class BotActionExecutorTest {
         assertTrue(executor.getPhysicsEngine().canStandAt(
                         normalWorld, botLoc.getX(), botLoc.getY(), botLoc.getZ()),
                 "Bot must be extracted out of suffocating block to a valid standing position");
+    }
+
+    @Test
+    @DisplayName("Sequence chaining executes multi-step commands in order and periodically collects drops")
+    void testSequenceChainingAndPeriodicDropCollection() {
+        BotPlanController controller = new BotPlanController(config);
+        executor.setPlanController(controller);
+
+        String id = bot.getUniqueId().toString();
+        BatchDecisionResponse.BotCommand seqCmd = new BatchDecisionResponse.BotCommand(
+                id,
+                StrategicState.LOOK_AROUND,
+                null, null, null, null, null, 2, 0.8, "multi-step",
+                List.of(
+                        new BatchDecisionResponse.PlannedStep(
+                                StrategicState.LOOK_AROUND, 5.0, 64.0, 5.0, null, null, 2, "look"),
+                        new BatchDecisionResponse.PlannedStep(
+                                StrategicState.GATHER, 20.0, 64.0, 0.0, null, null, 11, "gather"),
+                        new BatchDecisionResponse.PlannedStep(
+                                StrategicState.CHAT, null, null, null, null, "sequence complete", 2, "announce")
+                ),
+                null, null
+        );
+
+        executor.applyStrategicDecision(bot, seqCmd);
+        assertEquals(StrategicState.LOOK_AROUND, executor.getCurrentStrategicState(bot.getUniqueId()));
+        assertEquals(2, controller.getQueuedStepCount(bot.getUniqueId()));
+
+        // Step 0 expires after 2 ticks -> chains automatically into Step 1 (GATHER)
+        executor.tickBot(bot);
+        executor.tickBot(bot);
+        executor.tickBot(bot);
+        assertEquals(StrategicState.GATHER, executor.getCurrentStrategicState(bot.getUniqueId()));
+        assertEquals(1, controller.getQueuedStepCount(bot.getUniqueId()));
+
+        // Run GATHER for 10+ ticks -> periodic drop collection fires at tick 10, then Step 2 (CHAT) starts
+        for (int i = 0; i < 12; i++) {
+            executor.tickBot(bot);
+        }
+        verify(adapter, atLeastOnce()).collectNearbyDrops(bot, 3.5);
+        assertEquals(StrategicState.CHAT, executor.getCurrentStrategicState(bot.getUniqueId()));
+
+        // CHAT finishes and leaves bot IDLE with empty queue
+        executor.tickBot(bot);
+        assertEquals(StrategicState.IDLE, executor.getCurrentStrategicState(bot.getUniqueId()));
+        verify(adapter).sendChat(bot, "sequence complete");
+    }
+
+    @Test
+    @DisplayName("External attack triggers smart Fight vs Flee, suspends BUILD goal, and auto-resumes when safe")
+    void testCombatInterruptSuspendAndAutoResumeBuild() {
+        when(config.isAllowBuilding()).thenReturn(true);
+        when(config.isAllowBlockPlace()).thenReturn(true);
+        when(config.isAllowSurvivalCrafting()).thenReturn(true);
+        when(config.getBuildPlaceIntervalTicks()).thenReturn(1);
+        when(config.getCombatWeight()).thenReturn(1.5);
+        when(config.getFleeWeight()).thenReturn(1.0);
+        when(normalWorld.getMinHeight()).thenReturn(-64);
+        when(normalWorld.getMaxHeight()).thenReturn(320);
+
+        // Give bot planks in inventory and mock world blocks for placement
+        ItemStack[] slots = new ItemStack[36];
+        slots[0] = new ItemStack(Material.OAK_PLANKS, 64);
+        PlayerInventory inv = mock(PlayerInventory.class);
+        when(inv.getSize()).thenReturn(36);
+        when(inv.getItem(anyInt())).thenAnswer(i -> {
+            int s = i.getArgument(0);
+            return (s >= 0 && s < slots.length) ? slots[s] : null;
+        });
+        doAnswer(i -> {
+            int s = i.getArgument(0);
+            if (s >= 0 && s < slots.length) slots[s] = i.getArgument(1);
+            return null;
+        }).when(inv).setItem(anyInt(), any());
+        when(inv.getStorageContents()).thenReturn(slots);
+        when(bot.getInventory()).thenReturn(inv);
+        when(adapter.getBlockType(eq(normalWorld), anyInt(), anyInt(), anyInt())).thenReturn(Material.AIR);
+        when(adapter.placeBlock(eq(bot), anyInt(), anyInt(), anyInt(), any(Material.class))).thenReturn(true);
+
+        BotPlanController controller = new BotPlanController(config);
+        executor.setPlanController(controller);
+
+        BotReflexMonitor monitor = new BotReflexMonitor(
+                config,
+                () -> new org.phantam.fozminespoofcore.ai.model.ServerBehaviorProfile(
+                        "SURVIVAL", 0.35, 0.30, 14, 0.4, 0.3, List.of(), "casual", 10),
+                null,
+                executor,
+                adapter,
+                uuid -> uuid.equals(bot.getUniqueId())
+        );
+
+        // Start BUILD_SHELTER goal via decision
+        String id = bot.getUniqueId().toString();
+        executor.applyStrategicDecision(bot, new BatchDecisionResponse.BotCommand(
+                id, StrategicState.BUILD, 0.0, 64.0, 0.0, null, null, 0, 0.9, "shelter",
+                List.of(), "BUILD_SHELTER", "tiny_shelter"));
+
+        // Run 5 ticks: PLANNING -> SURVEYING -> BUILDING (places initial blocks)
+        for (int i = 0; i < 5; i++) {
+            executor.tickBot(bot);
+        }
+        BotGoalPlan plan = controller.getActiveGoal(bot.getUniqueId());
+        assertNotNull(plan);
+        assertEquals(BotGoalPlan.Phase.BUILDING, plan.getPhase());
+        int placedBeforeCombat = plan.totalBlockCount() - plan.remainingBlockCount();
+        assertTrue(placedBeforeCombat > 0, "Bot should have placed initial blocks before interrupt");
+
+        // Healthy bot attacked within 8 blocks -> counter-ATTACK & suspend BUILD_SHELTER!
+        Player attacker = mock(Player.class);
+        when(attacker.getUniqueId()).thenReturn(UUID.randomUUID());
+        when(attacker.getLocation()).thenReturn(new Location(normalWorld, 2.0, 64.0, 0.0));
+        when(attacker.isValid()).thenReturn(true);
+        when(attacker.isDead()).thenReturn(false);
+
+        when(adapter.getHealthRatio(bot)).thenReturn(0.95);
+        monitor.triggerThreatReflex(bot, attacker, 0.90, "damaged_by_entity");
+
+        assertEquals(StrategicState.ATTACK, executor.getCurrentStrategicState(bot.getUniqueId()),
+                "Healthy bot within 8 blocks with combatWeight>=fleeWeight must counter-ATTACK");
+        assertTrue(plan.isSuspended(), "Active build plan must be suspended during combat");
+        assertNull(controller.getActiveGoal(bot.getUniqueId()));
+        assertSame(plan, controller.getSuspendedGoal(bot.getUniqueId()));
+
+        // Tick combat once, then attacker dies -> ATTACK ends -> suspended BUILD_SHELTER resumes seamlessly!
+        executor.tickBot(bot);
+        verify(adapter, atLeastOnce()).attackEntity(bot, attacker, true);
+
+        when(attacker.isValid()).thenReturn(false);
+        when(attacker.isDead()).thenReturn(true);
+        executor.tickBot(bot);
+
+        assertFalse(plan.isSuspended(), "Suspended build plan must auto-resume once combat ends");
+        assertSame(plan, controller.getActiveGoal(bot.getUniqueId()));
+        assertEquals(StrategicState.BUILD, executor.getCurrentStrategicState(bot.getUniqueId()));
+        assertEquals(placedBeforeCombat, plan.totalBlockCount() - plan.remainingBlockCount(),
+                "Exact build progress must be preserved across combat suspend/resume");
+
+        // Low health attack -> switches to FLEE instead of counter-attack
+        when(adapter.getHealthRatio(bot)).thenReturn(0.25);
+        Player attacker2 = mock(Player.class);
+        when(attacker2.getUniqueId()).thenReturn(UUID.randomUUID());
+        when(attacker2.getLocation()).thenReturn(new Location(normalWorld, 3.0, 64.0, 0.0));
+        when(attacker2.isValid()).thenReturn(true);
+        when(attacker2.isDead()).thenReturn(false);
+        monitor.triggerThreatReflex(bot, attacker2, 0.25, "damaged_by_entity");
+        assertEquals(StrategicState.FLEE, executor.getCurrentStrategicState(bot.getUniqueId()),
+                "Low-health bot must FLEE rather than counter-attack");
     }
 }

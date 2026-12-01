@@ -102,6 +102,7 @@ class BotActionStrategyTest {
         when(adapter.getFoodLevel(bot)).thenReturn(12);
         when(adapter.isChunkLoaded(eq(world), anyInt(), anyInt())).thenReturn(true);
         when(adapter.hasSolidGroundBelow(any(Location.class))).thenReturn(true);
+        when(adapter.isSolidBlock(any(World.class), anyInt(), eq(63), anyInt())).thenReturn(true);
         when(adapter.isPassableBlock(any(World.class), anyInt(), anyInt(), anyInt())).thenReturn(true);
 
         doAnswer(i -> {

@@ -1,6 +1,7 @@
 package org.phantam.fozminespoofcore.ai.executor;
 
 import org.bukkit.Location;
+import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.entity.Entity;
@@ -25,6 +26,9 @@ import org.phantam.fozminespoofcore.ai.model.DecisionApplier;
 import org.phantam.fozminespoofcore.ai.model.MotionClip;
 import org.phantam.fozminespoofcore.ai.model.ReflexState;
 import org.phantam.fozminespoofcore.ai.model.StrategicState;
+import org.phantam.fozminespoofcore.ai.plan.BotGoalPlan;
+import org.phantam.fozminespoofcore.ai.plan.BotPlanController;
+import org.phantam.fozminespoofcore.ai.plan.GoalType;
 import org.phantam.fozminespoofcore.config.ConfigManager;
 
 import java.util.Collection;
@@ -81,6 +85,7 @@ public class BotActionExecutor implements DecisionApplier {
     private final ConcurrentHashMap<UUID, BotExecutionContext.BotState> botStates = new ConcurrentHashMap<>();
 
     private volatile BiConsumer<Player, String> behaviorChatHandler;
+    private volatile BotPlanController planController;
 
     public BotActionExecutor(AiBehaviorConfig config,
                              ConfigManager coreConfig,
@@ -220,6 +225,31 @@ public class BotActionExecutor implements DecisionApplier {
 
     public void setBehaviorChatHandler(BiConsumer<Player, String> behaviorChatHandler) {
         this.behaviorChatHandler = behaviorChatHandler;
+    }
+
+    public void setPlanController(BotPlanController planController) {
+        this.planController = planController;
+    }
+
+    public BotPlanController getPlanController() {
+        return planController;
+    }
+
+    public AiBehaviorConfig getConfig() {
+        return config;
+    }
+
+    public boolean isBotAirborne(UUID botId) {
+        if (botId == null) {
+            return false;
+        }
+        BotExecutionContext.BotState state = botStates.get(botId);
+        if (state == null) {
+            return false;
+        }
+        synchronized (state) {
+            return !state.onGround || state.verticalVelocity < -0.15;
+        }
     }
 
     // --- Ready-made action primitives ---
@@ -373,14 +403,32 @@ public class BotActionExecutor implements DecisionApplier {
     }
 
     public void interruptForReflex(Player bot, ReflexState reflexState, Location threatLoc) {
+        interruptForReflex(bot, reflexState, null, threatLoc, false);
+    }
+
+    public void interruptForReflex(Player bot,
+                                   ReflexState reflexState,
+                                   Entity threatEntity,
+                                   Location threatLoc,
+                                   boolean counterAttack) {
         if (bot == null) {
             return;
         }
         UUID botId = bot.getUniqueId();
         ReflexState next = (reflexState != null) ? reflexState : ReflexState.NONE;
-        if ((next == ReflexState.AMBUSHED || next == ReflexState.LOW_HEALTH_RETREAT)
-                && !isInDefensiveState(botId)) {
-            flee(bot, threatLoc != null ? threatLoc : worldAdapter.getLocation(bot), DEFAULT_REFLEX_FLEE_DURATION_TICKS);
+        if (next == ReflexState.AMBUSHED || next == ReflexState.LOW_HEALTH_RETREAT) {
+            BotPlanController controller = this.planController;
+            if (controller != null) {
+                controller.suspendForInterrupt(botId, next.name());
+            }
+            if (counterAttack && threatEntity != null && next == ReflexState.AMBUSHED) {
+                if (getCurrentStrategicState(botId) != StrategicState.ATTACK) {
+                    attack(bot, threatEntity, 80);
+                }
+            } else if (!isInDefensiveState(botId)
+                    || (next == ReflexState.LOW_HEALTH_RETREAT && getCurrentStrategicState(botId) == StrategicState.ATTACK)) {
+                flee(bot, threatLoc != null ? threatLoc : worldAdapter.getLocation(bot), DEFAULT_REFLEX_FLEE_DURATION_TICKS);
+            }
         }
         setReflexState(botId, next);
     }
@@ -404,18 +452,103 @@ public class BotActionExecutor implements DecisionApplier {
             return;
         }
         Location botLoc = worldAdapter.getLocation(bot);
-        StrategicState targetState = command.state() != null ? command.state() : StrategicState.IDLE;
-        int durationTicks = command.durationTicks();
+        UUID botId = bot.getUniqueId();
+        BotPlanController controller = this.planController;
 
+        GoalType goalType = GoalType.fromString(command.goalType());
+        if (goalType != GoalType.NONE && controller != null) {
+            if (goalType.isBuildGoal()) {
+                if (config == null || config.isAllowBuilding()) {
+                    BotGoalPlan existing = controller.getActiveGoal(botId);
+                    if (existing == null || existing.getGoalType() != goalType
+                            || existing.getPhase() == BotGoalPlan.Phase.COMPLETED
+                            || existing.getPhase() == BotGoalPlan.Phase.FAILED) {
+                        controller.startGoal(botId, goalType, command.blueprintId());
+                    }
+                    Location dest = resolveTargetLocation(botLoc, command.targetX(), command.targetY(), command.targetZ());
+                    executeBuildState(bot, botLoc, dest, command.durationTicks());
+                }
+                return;
+            }
+            controller.startGoal(botId, goalType, command.blueprintId());
+        }
+
+        if (command.sequence() != null && !command.sequence().isEmpty() && controller != null) {
+            List<BatchDecisionResponse.PlannedStep> seq = command.sequence();
+            if (seq.size() > 1) {
+                controller.enqueueSequence(botId, seq.subList(1, seq.size()), true);
+            } else {
+                controller.enqueueSequence(botId, List.of(), true);
+            }
+            applyPlannedStep(bot, seq.get(0));
+            return;
+        }
+
+        executeCommandState(
+                bot,
+                botLoc,
+                command.state() != null ? command.state() : StrategicState.IDLE,
+                command.targetX(),
+                command.targetY(),
+                command.targetZ(),
+                command.targetEntity(),
+                command.chatMessage(),
+                command.durationTicks()
+        );
+    }
+
+    private void applyPlannedStep(Player bot, BatchDecisionResponse.PlannedStep step) {
+        if (bot == null || step == null) {
+            return;
+        }
+        Location botLoc = worldAdapter.getLocation(bot);
+        StrategicState stepState = step.state() != null ? step.state() : StrategicState.IDLE;
+        if (stepState == StrategicState.IDLE && step.durationTicks() > 0) {
+            BotExecutionContext.BotState state = getOrCreateState(bot.getUniqueId());
+            transitionAction(bot, state, StrategicState.IDLE, step.durationTicks(), s -> {
+                s.actionCompleted = false;
+            });
+            return;
+        }
+        executeCommandState(
+                bot,
+                botLoc,
+                stepState,
+                step.targetX(),
+                step.targetY(),
+                step.targetZ(),
+                step.targetEntity(),
+                step.chatMessage(),
+                step.durationTicks()
+        );
+    }
+
+    private void executeBuildState(Player bot, Location botLoc, Location dest, int durationTicks) {
+        BotExecutionContext.BotState state = getOrCreateState(bot.getUniqueId());
+        transitionAction(bot, state, StrategicState.BUILD, durationTicks, s -> {
+            s.targetLocation = dest != null ? dest : botLoc;
+            s.actionCompleted = false;
+        });
+    }
+
+    private void executeCommandState(Player bot,
+                                     Location botLoc,
+                                     StrategicState targetState,
+                                     Double targetX,
+                                     Double targetY,
+                                     Double targetZ,
+                                     String targetEntity,
+                                     String chatMessage,
+                                     int durationTicks) {
         switch (targetState) {
             case IDLE -> cancelCurrentAction(bot);
             case MOVE_TO -> {
-                Location dest = resolveTargetLocation(botLoc, command);
+                Location dest = resolveTargetLocation(botLoc, targetX, targetY, targetZ);
                 moveTo(bot, dest, durationTicks);
             }
             case WANDER -> {
-                if (command.targetX() != null || command.targetZ() != null) {
-                    Location dest = resolveTargetLocation(botLoc, command);
+                if (targetX != null || targetZ != null) {
+                    Location dest = resolveTargetLocation(botLoc, targetX, targetY, targetZ);
                     BotExecutionContext.BotState state = getOrCreateState(bot.getUniqueId());
                     transitionAction(bot, state, StrategicState.WANDER, durationTicks, s -> {
                         s.targetLocation = dest;
@@ -426,7 +559,7 @@ public class BotActionExecutor implements DecisionApplier {
                 }
             }
             case MINE -> {
-                Location targetLoc = resolveTargetLocation(botLoc, command);
+                Location targetLoc = resolveTargetLocation(botLoc, targetX, targetY, targetZ);
                 Block block = null;
                 if (targetLoc != null && targetLoc.getWorld() != null
                         && physicsEngine.isBlockChunkLoaded(targetLoc.getWorld(), targetLoc.getBlockX(), targetLoc.getBlockZ())) {
@@ -444,7 +577,7 @@ public class BotActionExecutor implements DecisionApplier {
                 }
             }
             case GATHER -> {
-                Location dest = resolveTargetLocation(botLoc, command);
+                Location dest = resolveTargetLocation(botLoc, targetX, targetY, targetZ);
                 BotExecutionContext.BotState state = getOrCreateState(bot.getUniqueId());
                 transitionAction(bot, state, StrategicState.GATHER, durationTicks, s -> {
                     s.targetLocation = dest != null ? dest : physicsEngine.pickWanderDestination(botLoc);
@@ -452,7 +585,7 @@ public class BotActionExecutor implements DecisionApplier {
                 });
             }
             case ATTACK -> {
-                Entity target = resolveTargetEntity(bot, command);
+                Entity target = resolveTargetEntity(bot, targetEntity);
                 if (target != null) {
                     attack(bot, target, durationTicks);
                 } else {
@@ -460,46 +593,44 @@ public class BotActionExecutor implements DecisionApplier {
                 }
             }
             case FLEE -> {
-                Entity threatEntity = resolveTargetEntity(bot, command);
+                Entity threatEntity = resolveTargetEntity(bot, targetEntity);
                 Location threat = (threatEntity != null)
                         ? threatEntity.getLocation()
-                        : resolveTargetLocation(botLoc, command);
+                        : resolveTargetLocation(botLoc, targetX, targetY, targetZ);
                 flee(bot, threat, durationTicks);
             }
             case EAT -> eat(bot, durationTicks);
-            case CHAT -> chat(bot, command.chatMessage(), durationTicks);
+            case CHAT -> chat(bot, chatMessage, durationTicks);
             case LOOK_AROUND -> {
-                Location lookTarget = (command.targetX() != null || command.targetY() != null || command.targetZ() != null)
-                        ? resolveTargetLocation(botLoc, command)
+                Location lookTarget = (targetX != null || targetY != null || targetZ != null)
+                        ? resolveTargetLocation(botLoc, targetX, targetY, targetZ)
                         : physicsEngine.pickRandomLookLocation(botLoc);
                 lookAt(bot, lookTarget, durationTicks);
             }
             case FOLLOW -> {
-                Entity target = resolveTargetEntity(bot, command);
+                Entity target = resolveTargetEntity(bot, targetEntity);
                 BotExecutionContext.BotState state = getOrCreateState(bot.getUniqueId());
                 transitionAction(bot, state, StrategicState.FOLLOW, durationTicks, s -> {
                     s.targetEntity = target;
-                    s.targetLocation = (target != null) ? target.getLocation() : resolveTargetLocation(botLoc, command);
+                    s.targetLocation = (target != null) ? target.getLocation()
+                            : resolveTargetLocation(botLoc, targetX, targetY, targetZ);
                     s.actionCompleted = (target == null && s.targetLocation == null);
                 });
             }
             case SOCIALIZE -> {
-                Entity target = resolveTargetEntity(bot, command);
+                Entity target = resolveTargetEntity(bot, targetEntity);
                 BotExecutionContext.BotState state = getOrCreateState(bot.getUniqueId());
                 transitionAction(bot, state, StrategicState.SOCIALIZE, durationTicks > 0 ? durationTicks : 40, s -> {
                     s.targetEntity = target;
-                    s.targetLocation = (target != null) ? target.getLocation() : physicsEngine.pickRandomLookLocation(botLoc);
-                    s.pendingChatMessage = command.chatMessage();
+                    s.targetLocation = (target != null) ? target.getLocation()
+                            : physicsEngine.pickRandomLookLocation(botLoc);
+                    s.pendingChatMessage = chatMessage;
                     s.actionCompleted = false;
                 });
             }
             case BUILD -> {
-                Location dest = resolveTargetLocation(botLoc, command);
-                BotExecutionContext.BotState state = getOrCreateState(bot.getUniqueId());
-                transitionAction(bot, state, StrategicState.BUILD, durationTicks, s -> {
-                    s.targetLocation = dest != null ? dest : botLoc;
-                    s.actionCompleted = false;
-                });
+                Location dest = resolveTargetLocation(botLoc, targetX, targetY, targetZ);
+                executeBuildState(bot, botLoc, dest, durationTicks);
             }
         }
     }
@@ -568,6 +699,10 @@ public class BotActionExecutor implements DecisionApplier {
             motionHumanizer.removeBot(botId);
             equipmentManager.removeBot(botId);
             chatCooldowns.removeBot(botId);
+            BotPlanController controller = this.planController;
+            if (controller != null) {
+                controller.removeBot(botId);
+            }
         }
     }
 
@@ -590,7 +725,8 @@ public class BotActionExecutor implements DecisionApplier {
     }
 
     /**
-     * Executes one server tick of periodic equipment checks, reflex overrides, motion playback, and active action strategy.
+     * Executes one server tick of vertical physics, periodic equipment checks, reflex overrides,
+     * motion playback, active action strategy, and sequence/goal advancement.
      */
     public void tickBot(Player bot) {
         if (bot == null || !worldAdapter.isBotAliveAndOnline(bot)) {
@@ -608,6 +744,10 @@ public class BotActionExecutor implements DecisionApplier {
         if (currentLoc == null) {
             return;
         }
+
+        BotExecutionContext.BotState state = getOrCreateState(botId);
+        currentLoc = physicsEngine.tickVerticalPhysics(bot, currentLoc, state);
+
         if (currentLoc.getWorld() != null
                 && !physicsEngine.canStandAt(currentLoc.getWorld(), currentLoc.getX(), currentLoc.getY(), currentLoc.getZ())) {
             Location escape = physicsEngine.findSuffocationEscape(currentLoc.getWorld(), currentLoc);
@@ -620,32 +760,51 @@ public class BotActionExecutor implements DecisionApplier {
             }
         }
 
-        BotExecutionContext.BotState state = botStates.get(botId);
-        if (state == null) {
-            return;
-        }
-
-        StrategicState strategicSnapshot;
-        ReflexState reflexSnapshot;
+        StrategicState strategicSnapshot = StrategicState.IDLE;
+        ReflexState reflexSnapshot = ReflexState.NONE;
+        StrategicState expiredState = null;
+        int expiredDuration = 0;
+        int elapsedSnapshot = 0;
 
         synchronized (state) {
             if (state.maxDurationTicks > 0 && state.elapsedTicks >= state.maxDurationTicks) {
-                StrategicState expiredState = state.strategicState;
-                int expiredDuration = state.maxDurationTicks;
+                expiredState = state.strategicState;
+                expiredDuration = state.maxDurationTicks;
+            } else {
+                state.elapsedTicks++;
+                if (state.attackCooldownTicks > 0) {
+                    state.attackCooldownTicks--;
+                }
+                strategicSnapshot = state.strategicState;
+                reflexSnapshot = state.reflexState;
+                elapsedSnapshot = state.elapsedTicks;
+            }
+        }
+
+        if (expiredState != null) {
+            if (expiredState != StrategicState.IDLE) {
+                actionRegistry.get(expiredState).onStop(createContext(bot, state));
+            }
+            synchronized (state) {
                 state.resetForAction(StrategicState.IDLE, 0);
+                if (expiredState == StrategicState.ATTACK || expiredState == StrategicState.FLEE) {
+                    state.reflexState = ReflexState.NONE;
+                }
                 state.actionCompleted = true;
-                worldAdapter.setSprinting(bot, false);
-                AiDebugTracer.trace(AiDebugTracer.Category.ACTION, logger,
-                        "Bot %s action %s expired after %d ticks",
-                        bot.getName(), expiredState.name(), expiredDuration);
-                return;
             }
-            state.elapsedTicks++;
-            if (state.attackCooldownTicks > 0) {
-                state.attackCooldownTicks--;
-            }
-            strategicSnapshot = state.strategicState;
-            reflexSnapshot = state.reflexState;
+            worldAdapter.setSprinting(bot, false);
+            AiDebugTracer.trace(AiDebugTracer.Category.ACTION, logger,
+                    "Bot %s action %s expired after %d ticks",
+                    bot.getName(), expiredState.name(), expiredDuration);
+            advancePlanAfterActionFinish(bot, expiredState, "expired");
+            return;
+        }
+
+        if ((strategicSnapshot == StrategicState.MINE
+                || strategicSnapshot == StrategicState.GATHER
+                || strategicSnapshot == StrategicState.BUILD)
+                && (elapsedSnapshot % 10 == 0)) {
+            worldAdapter.collectNearbyDrops(bot, 3.5);
         }
 
         ContextVector contextVector = buildLightweightContext(bot, currentLoc);
@@ -684,11 +843,51 @@ public class BotActionExecutor implements DecisionApplier {
             synchronized (state) {
                 if (state.strategicState == strategicSnapshot) {
                     state.resetForAction(StrategicState.IDLE, 0);
+                    if (strategicSnapshot == StrategicState.ATTACK || strategicSnapshot == StrategicState.FLEE) {
+                        state.reflexState = ReflexState.NONE;
+                    }
                     state.actionCompleted = true;
                 }
             }
             AiDebugTracer.trace(AiDebugTracer.Category.ACTION, logger,
                     "Bot %s finished action %s -> IDLE", bot.getName(), strategicSnapshot.name());
+            advancePlanAfterActionFinish(bot, strategicSnapshot, "completed");
+        } else if (strategicSnapshot == StrategicState.IDLE) {
+            advancePlanAfterActionFinish(bot, null, null);
+        }
+    }
+
+    private void advancePlanAfterActionFinish(Player bot, StrategicState finishedState, String outcome) {
+        BotPlanController controller = this.planController;
+        if (controller == null || bot == null) {
+            return;
+        }
+        UUID botId = bot.getUniqueId();
+        if (finishedState != null && finishedState != StrategicState.IDLE) {
+            controller.recordActionOutcome(botId, finishedState.name(), "", outcome != null ? outcome : "ok");
+        }
+        if (isInDefensiveState(botId)) {
+            return;
+        }
+
+        BatchDecisionResponse.PlannedStep nextStep = controller.pollNextStep(botId);
+        if (nextStep != null) {
+            applyPlannedStep(bot, nextStep);
+            return;
+        }
+
+        if (controller.resumeSuspendedIfSafe(botId)) {
+            BatchDecisionResponse.PlannedStep resumedStep = controller.pollNextStep(botId);
+            if (resumedStep != null) {
+                applyPlannedStep(bot, resumedStep);
+                return;
+            }
+            BotGoalPlan resumedGoal = controller.getActiveGoal(botId);
+            if (resumedGoal != null && resumedGoal.getGoalType().isBuildGoal()
+                    && resumedGoal.getPhase() != BotGoalPlan.Phase.COMPLETED
+                    && resumedGoal.getPhase() != BotGoalPlan.Phase.FAILED) {
+                executeBuildState(bot, worldAdapter.getLocation(bot), null, 0);
+            }
         }
     }
 
@@ -789,7 +988,8 @@ public class BotActionExecutor implements DecisionApplier {
                 behaviorBank,
                 chatCooldowns,
                 behaviorChatHandler,
-                logger
+                logger,
+                planController
         );
     }
 
@@ -810,19 +1010,19 @@ public class BotActionExecutor implements DecisionApplier {
         return false;
     }
 
-    private Location resolveTargetLocation(Location origin, BatchDecisionResponse.BotCommand cmd) {
+    private Location resolveTargetLocation(Location origin, Double targetX, Double targetY, Double targetZ) {
         if (origin == null) {
             return null;
         }
-        double x = cmd.targetX() != null ? cmd.targetX() : origin.getX();
-        double y = cmd.targetY() != null ? cmd.targetY() : origin.getY();
-        double z = cmd.targetZ() != null ? cmd.targetZ() : origin.getZ();
+        double x = targetX != null ? targetX : origin.getX();
+        double y = targetY != null ? targetY : origin.getY();
+        double z = targetZ != null ? targetZ : origin.getZ();
         return new Location(origin.getWorld(), x, y, z, origin.getYaw(), origin.getPitch());
     }
 
-    private Entity resolveTargetEntity(Player bot, BatchDecisionResponse.BotCommand cmd) {
-        if (cmd.targetEntity() != null) {
-            return worldAdapter.findEntity(bot, cmd.targetEntity(), 24.0);
+    private Entity resolveTargetEntity(Player bot, String targetEntity) {
+        if (targetEntity != null) {
+            return worldAdapter.findEntity(bot, targetEntity, 24.0);
         }
         return null;
     }
@@ -885,6 +1085,11 @@ public class BotActionExecutor implements DecisionApplier {
             @Override public String getWorldName(Player bot) { return adapter.getWorldName(bot); }
             @Override public double getHealthRatio(Player bot) { return adapter.getHealthRatio(bot); }
             @Override public int getFoodLevel(Player bot) { return adapter.getFoodLevel(bot); }
+            @Override public Material getBlockType(World world, int x, int y, int z) { return adapter.getBlockType(world, x, y, z); }
+            @Override public boolean placeBlock(Player bot, int x, int y, int z, Material material) { return adapter.placeBlock(bot, x, y, z, material); }
+            @Override public int collectNearbyDrops(Player bot, double radius) { return adapter.collectNearbyDrops(bot, radius); }
+            @Override public void applyFallDamage(Player bot, double damage) { adapter.applyFallDamage(bot, damage); }
+            @Override public boolean craftPlanksFromLogs(Player bot, int targetPlanks) { return adapter.craftPlanksFromLogs(bot, targetPlanks); }
         };
     }
 }

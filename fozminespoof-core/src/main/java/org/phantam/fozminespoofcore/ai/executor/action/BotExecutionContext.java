@@ -13,6 +13,7 @@ import org.phantam.fozminespoofcore.ai.model.BehaviorBankView;
 import org.phantam.fozminespoofcore.ai.model.MotionClip;
 import org.phantam.fozminespoofcore.ai.model.ReflexState;
 import org.phantam.fozminespoofcore.ai.model.StrategicState;
+import org.phantam.fozminespoofcore.ai.plan.BotPlanController;
 
 import java.util.List;
 import java.util.Locale;
@@ -101,6 +102,10 @@ public class BotExecutionContext {
         public int eatTicksRemaining = 0;
         public int mineTicksRemaining = 0;
         public int attackCooldownTicks = 0;
+        public int buildPlaceCooldownTicks = 0;
+        public double verticalVelocity = 0.0;
+        public double fallDistance = 0.0;
+        public boolean onGround = true;
         public boolean actionCompleted = true;
 
         public void resetForAction(StrategicState nextState, int maxDurationTicks) {
@@ -115,6 +120,8 @@ public class BotExecutionContext {
             this.eatTicksRemaining = 0;
             this.mineTicksRemaining = 0;
             this.attackCooldownTicks = 0;
+            this.buildPlaceCooldownTicks = 0;
+            // Preserve verticalVelocity, fallDistance, and onGround across strategic action transitions.
             this.actionCompleted = (this.strategicState == StrategicState.IDLE);
         }
     }
@@ -130,6 +137,7 @@ public class BotExecutionContext {
     private final ChatCooldownTracker chatCooldowns;
     private final BiConsumer<Player, String> behaviorChatHandler;
     private final Logger logger;
+    private final BotPlanController planController;
 
     private Location currentLocation;
     private MotionClip.TickFrame tickFrame;
@@ -145,6 +153,22 @@ public class BotExecutionContext {
                                ChatCooldownTracker chatCooldowns,
                                BiConsumer<Player, String> behaviorChatHandler,
                                Logger logger) {
+        this(bot, state, worldAdapter, physicsEngine, equipmentManager, motionHumanizer,
+                config, behaviorBank, chatCooldowns, behaviorChatHandler, logger, null);
+    }
+
+    public BotExecutionContext(Player bot,
+                               BotState state,
+                               BotWorldAdapter worldAdapter,
+                               BotPhysicsEngine physicsEngine,
+                               BotEquipmentManager equipmentManager,
+                               BotMotionHumanizer motionHumanizer,
+                               AiBehaviorConfig config,
+                               BehaviorBankView behaviorBank,
+                               ChatCooldownTracker chatCooldowns,
+                               BiConsumer<Player, String> behaviorChatHandler,
+                               Logger logger,
+                               BotPlanController planController) {
         this.bot = Objects.requireNonNull(bot, "bot");
         this.state = Objects.requireNonNull(state, "state");
         this.worldAdapter = Objects.requireNonNull(worldAdapter, "worldAdapter");
@@ -156,6 +180,7 @@ public class BotExecutionContext {
         this.chatCooldowns = chatCooldowns != null ? chatCooldowns : new ChatCooldownTracker();
         this.behaviorChatHandler = behaviorChatHandler;
         this.logger = logger != null ? logger : Logger.getLogger(BotExecutionContext.class.getName());
+        this.planController = planController;
     }
 
     public Player getBot() { return bot; }
@@ -168,6 +193,7 @@ public class BotExecutionContext {
     public AiBehaviorConfig getConfig() { return config; }
     public BehaviorBankView getBehaviorBank() { return behaviorBank; }
     public Logger getLogger() { return logger; }
+    public BotPlanController getPlanController() { return planController; }
 
     public Location getCurrentLocation() {
         return currentLocation != null ? currentLocation : worldAdapter.getLocation(bot);
@@ -224,6 +250,12 @@ public class BotExecutionContext {
     public Block getTargetBlock() {
         synchronized (state) {
             return state.targetBlock;
+        }
+    }
+
+    public void setTargetBlock(Block targetBlock) {
+        synchronized (state) {
+            state.targetBlock = targetBlock;
         }
     }
 
@@ -284,6 +316,18 @@ public class BotExecutionContext {
     public void setAttackCooldownTicks(int ticks) {
         synchronized (state) {
             state.attackCooldownTicks = Math.max(0, ticks);
+        }
+    }
+
+    public int getBuildPlaceCooldownTicks() {
+        synchronized (state) {
+            return state.buildPlaceCooldownTicks;
+        }
+    }
+
+    public void setBuildPlaceCooldownTicks(int ticks) {
+        synchronized (state) {
+            state.buildPlaceCooldownTicks = Math.max(0, ticks);
         }
     }
 
