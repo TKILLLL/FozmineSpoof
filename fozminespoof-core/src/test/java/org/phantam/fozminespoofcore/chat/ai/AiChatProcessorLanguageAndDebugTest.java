@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Handler;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
@@ -314,6 +315,86 @@ class AiChatProcessorLanguageAndDebugTest {
             processor.shutdown();
             DebugLogger.setDebugEnabled(prevDebug);
             logger.removeHandler(handler);
+        }
+    }
+
+    @Test
+    @DisplayName("Private messages bypass global anti-repetition and invoke pmReplyCallback while public chat still blocks duplicates")
+    void testPrivateMessageBypassesAntiRepetitionAndInvokesCallback() {
+        Logger logger = Logger.getLogger("AiPmAntiRepTest-" + UUID.randomUUID());
+        logger.setUseParentHandlers(false);
+
+        AiConfig aiConfig = mockActiveAiConfig();
+        AiPersonalityManager pm = new AiPersonalityManager(
+                null, logger, List.of("chill miner"), List.of("never uses any capital letters"));
+        AiProviderService provider = mock(AiProviderService.class);
+
+        String sharedLine = "yo whats up bro";
+        when(provider.fetchAiResponseAsync(any(), any(), any(), eq("public ping")))
+                .thenReturn(CompletableFuture.completedFuture(sharedLine));
+        when(provider.fetchAiResponseAsync(any(), any(), any(), eq("pm ping")))
+                .thenReturn(CompletableFuture.completedFuture(sharedLine));
+
+        FozmineSpoofCore plugin = mock(FozmineSpoofCore.class);
+        when(plugin.isEnabled()).thenReturn(true);
+        when(plugin.getLogger()).thenReturn(logger);
+
+        FakePlayerManager fpm = mock(FakePlayerManager.class);
+        when(plugin.getFakePlayerManager()).thenReturn(fpm);
+
+        UUID senderUuid = UUID.randomUUID();
+        Player sender = mock(Player.class);
+        when(sender.getUniqueId()).thenReturn(senderUuid);
+        when(sender.getName()).thenReturn("T_KILL");
+        when(sender.isOnline()).thenReturn(true);
+
+        Player otherBot = mock(Player.class);
+        when(otherBot.getUniqueId()).thenReturn(UUID.randomUUID());
+        when(otherBot.getName()).thenReturn("OtherBot");
+        when(otherBot.isOnline()).thenReturn(true);
+        when(fpm.isBotOnline("OtherBot")).thenReturn(true);
+        when(fpm.getOnlineBotEntity("OtherBot")).thenReturn(otherBot);
+
+        Player scar = mock(Player.class);
+        when(scar.getUniqueId()).thenReturn(UUID.randomUUID());
+        when(scar.getName()).thenReturn("Scar");
+        when(scar.isOnline()).thenReturn(true);
+        when(fpm.isBotOnline("Scar")).thenReturn(true);
+        when(fpm.getOnlineBotEntity("Scar")).thenReturn(scar);
+
+        AiChatProcessor processor = new AiChatProcessor(
+                plugin, aiConfig, pm, provider, null, null, null, null, false);
+        AtomicReference<UUID> callbackUuid = new AtomicReference<>();
+        AtomicReference<String> callbackBot = new AtomicReference<>();
+        processor.setPmReplyCallback((uuid, botName) -> {
+            callbackUuid.set(uuid);
+            callbackBot.set(botName);
+        });
+
+        try (MockedStatic<Bukkit> bukkitMock = Mockito.mockStatic(Bukkit.class)) {
+            BukkitScheduler scheduler = mock(BukkitScheduler.class);
+            bukkitMock.when(Bukkit::getScheduler).thenReturn(scheduler);
+            when(scheduler.runTaskLater(eq(plugin), any(Runnable.class), anyLong())).thenAnswer(inv -> {
+                Runnable r = inv.getArgument(1);
+                r.run();
+                return null;
+            });
+
+            // 1. OtherBot says "yo whats up bro" in public chat -> recorded in antiRepetitionMemory
+            processor.processPlayerToAiChatAsync(sender, otherBot, "public ping", false, false);
+            bukkitMock.verify(() -> Bukkit.broadcastMessage(contains(sharedLine)), times(1));
+
+            // 2. Scar says exact same line in public chat -> STILL blocked by anti-repetition
+            processor.processPlayerToAiChatAsync(sender, scar, "public ping", false, false);
+            bukkitMock.verify(() -> Bukkit.broadcastMessage(contains(sharedLine)), times(1));
+
+            // 3. Scar says exact same line in 1-on-1 PM -> NOT blocked, delivered to sender, callback fires!
+            processor.processPlayerToAiChatAsync(sender, scar, "pm ping", false, true);
+            verify(sender, times(1)).sendMessage(contains(sharedLine));
+            assertEquals(senderUuid, callbackUuid.get());
+            assertEquals("Scar", callbackBot.get());
+        } finally {
+            processor.shutdown();
         }
     }
 }

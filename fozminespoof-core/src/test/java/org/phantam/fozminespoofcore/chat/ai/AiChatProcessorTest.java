@@ -935,6 +935,8 @@ class AiChatProcessorTest {
 
             verify(bot, times(1)).addAttachment(plugin);
             verify(attachment, times(1)).setPermission("essentials.msg", true);
+            verify(attachment, times(1)).setPermission("essentials.msg.color", true);
+            verify(attachment, times(1)).setPermission("essentials.msg.format", true);
             verify(attachment, times(1)).setPermission("minecraft.command.msg", true);
             verify(attachment, times(1)).setPermission("bukkit.command.tell", true);
             verify(attachment, never()).setPermission(eq("essentials.msg.url"), anyBoolean());
@@ -955,17 +957,22 @@ class AiChatProcessorTest {
             assertFalse(hasEssentialsUrl.get(), "Transient url permission must be removed after dispatch");
             verify(sender, never()).sendMessage(anyString());
 
-            // 3. Fallback to pmIncomingFormat when performCommand throws (and attachment STILL removed in finally)
+            // 3. Fallback to pmIncomingFormat when performCommand throws OR returns false (and attachment STILL removed in finally)
             when(bot.performCommand("msg T_KILL fallback test")).thenThrow(new RuntimeException("cmd error"));
             processor.dispatchBotReply(sender, bot, "fallback test", true, false);
             verify(bot, times(3)).removeAttachment(attachment);
             assertFalse(hasEssentialsMsg.get());
             verify(sender, times(1)).sendMessage(contains("fallback test"));
 
+            when(bot.performCommand("msg T_KILL false fallback")).thenReturn(false);
+            processor.dispatchBotReply(sender, bot, "false fallback", true, false);
+            verify(bot, times(4)).removeAttachment(attachment);
+            verify(sender, times(1)).sendMessage(contains("false fallback"));
+
             // 4. method: custom skips native performCommand completely
             when(config.getChatFormatMethod()).thenReturn("custom");
             processor.dispatchBotReply(sender, bot, "custom pm", true, false);
-            verify(bot, times(3)).addAttachment(plugin); // unchanged
+            verify(bot, times(4)).addAttachment(plugin); // unchanged
             verify(sender, times(1)).sendMessage(contains("custom pm"));
         } finally {
             processor.shutdown();

@@ -41,6 +41,7 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.logging.Logger;
@@ -128,6 +129,7 @@ public class AiChatProcessor {
     private final AiAntiRepetitionMemory antiRepetitionMemory;
     private final MessageCoalescer messageCoalescer;
     private final BukkitTask cleanupTask;
+    private volatile BiConsumer<UUID, String> pmReplyCallback;
 
     // Fallback per-player rate limiting tracking (used only if AiTrafficController is unavailable)
     private final Map<UUID, Deque<Long>> rateLimits = new ConcurrentHashMap<>();
@@ -443,6 +445,10 @@ public class AiChatProcessor {
 
     AiAntiRepetitionMemory getAntiRepetitionMemory() {
         return antiRepetitionMemory;
+    }
+
+    public void setPmReplyCallback(BiConsumer<UUID, String> pmReplyCallback) {
+        this.pmReplyCallback = pmReplyCallback;
     }
 
     public void resetRuntimeState() {
@@ -875,7 +881,7 @@ public class AiChatProcessor {
                                 botName, targetLang, response.length(), finalReply.length(),
                                 AiDebugTracer.truncate(response, 60), AiDebugTracer.truncate(finalReply, 60));
 
-                        if (!isHelpMode) {
+                        if (!isHelpMode && !isPrivateMsg) {
                             AiAntiRepetitionMemory.CheckResult rep = antiRepetitionMemory.checkAndRecord(botName, finalReply);
                             if (rep.repetitive()) {
                                 AiDebugTracer.trace(category, logger,
@@ -1844,9 +1850,11 @@ public class AiChatProcessor {
     void dispatchBotReply(Player sender, Player bot, String text, boolean isPrivateMsg, boolean isHelpMode) {
         AiDebugTracer.Category category = resolveChatCategory(isHelpMode, isPrivateMsg);
         if (isPrivateMsg) {
+            boolean delivered = false;
             if (isCustomChatFormat()) {
                 String formattedPm = formatColoredTemplate(aiConfig.getPmIncomingFormat(), bot.getName(), text);
                 sender.sendMessage(formattedPm);
+                delivered = true;
                 AiDebugTracer.trace(category, logger, "Dispatched custom PM %s -> %s", bot.getName(), sender.getName());
             } else {
                 String cmdPrefix = "msg " + sender.getName() + " ";
@@ -1863,6 +1871,20 @@ public class AiChatProcessor {
                         AiDebugTracer.trace(category, logger, "Dispatched native /msg %s -> %s",
                                 bot.getName(), sender.getName());
                     }
+                    delivered = true;
+                } else if (text != null && !text.isBlank()) {
+                    AiDebugTracer.trace(category, logger,
+                            "Native /msg payload empty after sanitization for %s -> %s; falling back to pmIncomingFormat.",
+                            bot.getName(), sender.getName());
+                    String formattedPm = formatColoredTemplate(aiConfig.getPmIncomingFormat(), bot.getName(), text);
+                    sender.sendMessage(formattedPm);
+                    delivered = true;
+                }
+            }
+            if (delivered && sender.getUniqueId() != null) {
+                BiConsumer<UUID, String> callback = this.pmReplyCallback;
+                if (callback != null) {
+                    callback.accept(sender.getUniqueId(), bot.getName());
                 }
             }
             return;
@@ -1881,11 +1903,16 @@ public class AiChatProcessor {
     private boolean dispatchNativePrivateMessage(Player sender, Player bot, String commandLine, boolean isHelpMode) {
         PermissionAttachment tempAtt = null;
         try {
-            boolean needsUrl = isHelpMode && isEssentialsEnabled() && !bot.hasPermission("essentials.msg.url");
-            if (!canBotUseMsgCommand(bot) || needsUrl) {
+            boolean essentialsEnabled = isEssentialsEnabled();
+            boolean needsUrl = isHelpMode && essentialsEnabled && !bot.hasPermission("essentials.msg.url");
+            boolean needsFormatPerms = essentialsEnabled && !bot.isOp()
+                    && (!bot.hasPermission("essentials.msg.color") || !bot.hasPermission("essentials.msg.format"));
+            if (!canBotUseMsgCommand(bot) || needsUrl || needsFormatPerms) {
                 tempAtt = bot.addAttachment(plugin);
                 if (tempAtt != null) {
                     tempAtt.setPermission("essentials.msg", true);
+                    tempAtt.setPermission("essentials.msg.color", true);
+                    tempAtt.setPermission("essentials.msg.format", true);
                     tempAtt.setPermission("minecraft.command.msg", true);
                     tempAtt.setPermission("bukkit.command.tell", true);
                     if (isHelpMode) {
