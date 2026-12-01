@@ -114,8 +114,102 @@ class AiApiClientTest {
             JsonObject sent = JsonParser.parseString(capturedBody.get()).getAsJsonObject();
             JsonObject genConfig = sent.getAsJsonObject("generationConfig");
             assertEquals("application/json", genConfig.get("responseMimeType").getAsString());
+            assertTrue(genConfig.has("responseSchema"));
+            assertEquals("OBJECT", genConfig.getAsJsonObject("responseSchema").get("type").getAsString());
             assertEquals(512, genConfig.get("maxOutputTokens").getAsInt());
             assertEquals(0, genConfig.getAsJsonObject("thinkingConfig").get("thinkingBudget").getAsInt());
+        } finally {
+            client.shutdown();
+            server.stop(0);
+        }
+    }
+
+    @Test
+    @DisplayName("Wire test: Gemini batch scales maxOutputTokens with bot count and logs finishReason + redacted preview on failed domain parse")
+    void testGeminiTokenScalingAndFinishReasonTraceOnParseFailure() throws Exception {
+        List<Integer> capturedMaxTokens = new ArrayList<>();
+        AtomicReference<String> serverReplyText = new AtomicReference<>("{\"decisions\":[{\"botId\":\"b1\",\"state\":\"IDLE\"}]}");
+        AtomicReference<String> serverFinishReason = new AtomicReference<>("STOP");
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/models/", exchange -> {
+            String reqBody = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            JsonObject sent = JsonParser.parseString(reqBody).getAsJsonObject();
+            capturedMaxTokens.add(sent.getAsJsonObject("generationConfig").get("maxOutputTokens").getAsInt());
+
+            JsonObject textPart = new JsonObject();
+            textPart.addProperty("text", serverReplyText.get());
+            JsonObject content = new JsonObject();
+            content.add("parts", JsonParser.parseString("[]").getAsJsonArray());
+            content.getAsJsonArray("parts").add(textPart);
+            JsonObject cand = new JsonObject();
+            cand.addProperty("finishReason", serverFinishReason.get());
+            cand.add("content", content);
+            JsonObject resp = new JsonObject();
+            resp.add("candidates", JsonParser.parseString("[]").getAsJsonArray());
+            resp.getAsJsonArray("candidates").add(cand);
+
+            byte[] respBytes = resp.toString().getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, respBytes.length);
+            exchange.getResponseBody().write(respBytes);
+            exchange.close();
+        });
+        server.start();
+        int port = server.getAddress().getPort();
+
+        List<String> logs = new ArrayList<>();
+        DebugLogger.setDebugEnabled(true);
+        AiBehaviorConfig config = writeConfig("""
+                enabled: true
+                api:
+                  provider: "GEMINI"
+                  api-key: "AIzaSecretScalingKey"
+                  model: "gemini-2.5-flash"
+                  max-tokens: 512
+                  max-requests-per-minute: 30
+                """);
+        AiApiClient client = new AiApiClient(
+                config,
+                capturingAllLogger("scaling-trace", logs),
+                "http://127.0.0.1:" + port + "/openai",
+                "http://127.0.0.1:" + port + "/groq",
+                "http://127.0.0.1:" + port + "/models/"
+        );
+        try {
+            // 10 bots -> 320 + 10 * 180 = 2120
+            List<BatchDecisionRequest.BotSnapshot> tenBots = new ArrayList<>();
+            ContextVector ctx = new ContextVector(1.0, 1.0, 1.0, 0.0, 0.0, 0.0);
+            for (int i = 0; i < 10; i++) {
+                tenBots.add(new BatchDecisionRequest.BotSnapshot(
+                        UUID.randomUUID().toString(), "Bot" + i, "", "", "",
+                        StrategicState.IDLE, ReflexState.NONE, "", ctx, "world", 0, 64, 0, "PLAINS", "", ""
+                ));
+            }
+            assertNotNull(client.requestBatchDecisions(
+                    new BatchDecisionRequest(ServerBehaviorProfile.coldStartDefault(), 1L, "DAY", tenBots)
+            ).get(5, TimeUnit.SECONDS));
+
+            // 25 bots -> capped at 4096, and simulate MAX_TOKENS parse failure with secret in preview
+            serverFinishReason.set("MAX_TOKENS");
+            serverReplyText.set("{\"decisions\":[{\"botId\":\"Bot0\",\"state\":\"MINE\",\"reason\":\"AIzaSecretScalingKey truncated");
+            List<BatchDecisionRequest.BotSnapshot> twentyFiveBots = new ArrayList<>(tenBots);
+            for (int i = 10; i < 25; i++) {
+                twentyFiveBots.add(new BatchDecisionRequest.BotSnapshot(
+                        UUID.randomUUID().toString(), "Bot" + i, "", "", "",
+                        StrategicState.IDLE, ReflexState.NONE, "", ctx, "world", 0, 64, 0, "PLAINS", "", ""
+                ));
+            }
+            assertNull(client.requestBatchDecisions(
+                    new BatchDecisionRequest(ServerBehaviorProfile.coldStartDefault(), 2L, "DAY", twentyFiveBots)
+            ).get(5, TimeUnit.SECONDS));
+
+            assertEquals(List.of(2120, 4096), capturedMaxTokens);
+            assertTrue(logs.stream().anyMatch(m -> m.contains("[AI-BEHAVIOR]")
+                            && m.contains("failed domain parse")
+                            && m.contains("finishReason=MAX_TOKENS")
+                            && m.contains("[REDACTED]")
+                            && !m.contains("AIzaSecretScalingKey")),
+                    "Expected finishReason=MAX_TOKENS and redacted preview in logs: " + logs);
         } finally {
             client.shutdown();
             server.stop(0);

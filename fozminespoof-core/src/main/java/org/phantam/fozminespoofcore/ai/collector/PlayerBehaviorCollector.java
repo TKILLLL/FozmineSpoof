@@ -57,6 +57,8 @@ public class PlayerBehaviorCollector implements Listener {
 
     private static final int MAX_PENDING_QUEUE_SIZE = 4096;
     private static final int MAX_CHAT_SNIPPET_LENGTH = 140;
+    static final int COMMIT_TRACE_MIN_OBSERVATIONS = 25;
+    static final long COMMIT_TRACE_INTERVAL_MS = 30_000L;
     private static final Pattern CONTROL_CHARS_PATTERN = Pattern.compile("[\\p{Cntrl}]+");
     private static final Pattern MULTI_SPACE_PATTERN = Pattern.compile("\\s+");
     private static final Pattern SECTION_COLOR_PATTERN = Pattern.compile("(?i)\\u00A7[0-9a-fk-orx]");
@@ -71,6 +73,18 @@ public class PlayerBehaviorCollector implements Listener {
             "pm", "m", "emsg", "epm", "etell", "ewhisper", "er"
     );
 
+    private static final Set<String> IGNORED_ADMIN_COMMANDS = Set.of(
+            "fp", "spoof", "fozminespoof", "sp",
+            "tp", "teleport",
+            "gmc", "gms", "gma", "gmsp", "gamemode",
+            "invsee", "endersee", "enchant", "give", "i", "item",
+            "op", "deop", "ban", "tempban", "unban", "pardon", "kick", "mute",
+            "reload", "rl", "stop", "restart",
+            "spark", "timings", "lp", "luckperms", "pex", "debug",
+            "kill", "summon", "setblock", "fill", "we", "worldedit",
+            "vanish", "v", "fly", "god", "heal", "feed"
+    );
+
     private final FozmineSpoofCore plugin;
     private final AiBehaviorConfig config;
     private final LocalBehaviorBank bank;
@@ -82,6 +96,14 @@ public class PlayerBehaviorCollector implements Listener {
     private final ConcurrentLinkedQueue<PendingObservation> pendingObservations = new ConcurrentLinkedQueue<>();
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean flushInFlight = new AtomicBoolean(false);
+    private final Object commitTraceLock = new Object();
+    private int pendingTraceObservations = 0;
+    private int pendingTraceClips = 0;
+    private int pendingTraceEat = 0;
+    private int pendingTraceRetreat = 0;
+    private int pendingTraceCommands = 0;
+    private int pendingTraceChats = 0;
+    private long lastCommitTraceMs = Long.MIN_VALUE;
 
     private volatile BukkitTask samplerTask;
     private volatile BukkitTask drainTask;
@@ -176,6 +198,15 @@ public class PlayerBehaviorCollector implements Listener {
         }
         motionRecorder.clear();
         noiseFilter.clear();
+        synchronized (commitTraceLock) {
+            pendingTraceObservations = 0;
+            pendingTraceClips = 0;
+            pendingTraceEat = 0;
+            pendingTraceRetreat = 0;
+            pendingTraceCommands = 0;
+            pendingTraceChats = 0;
+            lastCommitTraceMs = Long.MIN_VALUE;
+        }
         if (wasRunning) {
             AiDebugTracer.trace(AiDebugTracer.Category.COLLECT, logger, "Collector stopped");
         }
@@ -350,7 +381,7 @@ public class PlayerBehaviorCollector implements Listener {
             return;
         }
         Player player = event.getPlayer();
-        if (shouldSkipRealtimeEvent(player)) {
+        if (shouldSkipRealtimeEvent(player) || isOpPlayer(player)) {
             return;
         }
         String safeCommand = filterAndNormalizeCommand(event.getMessage());
@@ -462,10 +493,49 @@ public class PlayerBehaviorCollector implements Listener {
         if (!clipBatch.isEmpty()) {
             bank.addClips(clipBatch);
         }
-        if (processed > 0) {
+        long now = clockMillis.getAsLong();
+        int logTotal = 0;
+        int logClips = 0;
+        int logEat = 0;
+        int logRetreat = 0;
+        int logCmd = 0;
+        int logChat = 0;
+        boolean emitCommitTrace = false;
+        synchronized (commitTraceLock) {
+            if (processed > 0) {
+                if (lastCommitTraceMs == Long.MIN_VALUE) {
+                    lastCommitTraceMs = now;
+                }
+                pendingTraceObservations += processed;
+                pendingTraceClips += clipBatch.size();
+                pendingTraceEat += eatCount;
+                pendingTraceRetreat += retreatCount;
+                pendingTraceCommands += commandCount;
+                pendingTraceChats += chatCount;
+            }
+            if (pendingTraceObservations > 0
+                    && (pendingTraceObservations >= COMMIT_TRACE_MIN_OBSERVATIONS
+                    || (lastCommitTraceMs != Long.MIN_VALUE && (now - lastCommitTraceMs) >= COMMIT_TRACE_INTERVAL_MS))) {
+                logTotal = pendingTraceObservations;
+                logClips = pendingTraceClips;
+                logEat = pendingTraceEat;
+                logRetreat = pendingTraceRetreat;
+                logCmd = pendingTraceCommands;
+                logChat = pendingTraceChats;
+                pendingTraceObservations = 0;
+                pendingTraceClips = 0;
+                pendingTraceEat = 0;
+                pendingTraceRetreat = 0;
+                pendingTraceCommands = 0;
+                pendingTraceChats = 0;
+                lastCommitTraceMs = now;
+                emitCommitTrace = true;
+            }
+        }
+        if (emitCommitTrace) {
             AiDebugTracer.trace(AiDebugTracer.Category.COLLECT, logger,
                     "Committed %d observations to bank (clips=%d, eat=%d, retreat=%d, cmd=%d, chat=%d, bankSize=%d)",
-                    processed, clipBatch.size(), eatCount, retreatCount, commandCount, chatCount, bank.size());
+                    logTotal, logClips, logEat, logRetreat, logCmd, logChat, bank.size());
         }
         return processed;
     }
@@ -539,8 +609,24 @@ public class PlayerBehaviorCollector implements Listener {
     }
 
     /**
-     * Filters out sensitive auth/PM commands and strips arguments, returning the normalized base command
-     * (e.g. {@code "/spawn"}) or {@code null} if excluded or invalid.
+     * Returns {@code true} if the raw command string matches an excluded sensitive, admin, moderation,
+     * or debug command.
+     */
+    public static boolean isIgnoredCommand(String rawMessage) {
+        if (rawMessage == null || rawMessage.isBlank()) {
+            return false;
+        }
+        String trimmed = rawMessage.trim();
+        if (!trimmed.startsWith("/")) {
+            return false;
+        }
+        String base = extractCommandLabel(trimmed);
+        return base != null && isExcludedCommandLabel(base);
+    }
+
+    /**
+     * Filters out sensitive auth/PM and admin/moderation/debug commands and strips arguments, returning
+     * the normalized base command (e.g. {@code "/spawn"}) or {@code null} if excluded or invalid.
      */
     public static String filterAndNormalizeCommand(String rawMessage) {
         if (rawMessage == null || rawMessage.isBlank()) {
@@ -551,10 +637,27 @@ public class PlayerBehaviorCollector implements Listener {
             return null;
         }
         String label = extractCommandLabel(trimmed);
-        if (label == null || label.isEmpty() || SENSITIVE_COMMANDS.contains(label)) {
+        if (label == null || label.isEmpty() || isExcludedCommandLabel(label)) {
             return null;
         }
         return "/" + label;
+    }
+
+    private static boolean isExcludedCommandLabel(String label) {
+        return label.startsWith("/")
+                || SENSITIVE_COMMANDS.contains(label)
+                || IGNORED_ADMIN_COMMANDS.contains(label);
+    }
+
+    private static boolean isOpPlayer(Player player) {
+        if (player == null) {
+            return false;
+        }
+        try {
+            return player.isOp();
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static String extractCommandLabel(String trimmedCommand) {

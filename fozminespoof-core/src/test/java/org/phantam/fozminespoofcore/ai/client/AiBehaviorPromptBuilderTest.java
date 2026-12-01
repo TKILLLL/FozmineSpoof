@@ -121,4 +121,47 @@ class AiBehaviorPromptBuilderTest {
         assertEquals(1, observed.getAsJsonObject("command_counts").size());
         assertEquals(1, observed.getAsJsonArray("recent_chat_samples").size());
     }
+
+    @Test
+    @DisplayName("Outbound batch user prompt uses compact botId, omits empty fields, and schemas cover all states/fields")
+    void testCompactBotIdsAndResponseSchemas() {
+        String sysPrompt = AiBehaviorPromptBuilder.buildBatchDecisionSystemPrompt(null);
+        assertTrue(sysPrompt.contains("max 5 short words"));
+        assertTrue(sysPrompt.contains("no newlines"));
+
+        UUID uuid1 = UUID.randomUUID();
+        UUID uuid2 = UUID.randomUUID();
+        ContextVector ctx = new ContextVector(1.0, 1.0, 1.0, 0.0, false, ContextVector.HeldItemCategory.EMPTY);
+        BatchDecisionRequest.BotSnapshot namedBot = new BatchDecisionRequest.BotSnapshot(
+                uuid1.toString(), "OakBot", "", "", "",
+                StrategicState.IDLE, ReflexState.NONE, "", ctx, "world", 1.234, 64.0, -2.567, "", "", ""
+        );
+        BatchDecisionRequest.BotSnapshot unnamedBot = new BatchDecisionRequest.BotSnapshot(
+                uuid2.toString(), "", "", "", "",
+                StrategicState.WANDER, ReflexState.NONE, "", ctx, "world", 0.0, 64.0, 0.0, "", "", ""
+        );
+        String userPrompt = AiBehaviorPromptBuilder.buildBatchDecisionUserPrompt(
+                new BatchDecisionRequest(ServerBehaviorProfile.coldStartDefault(), 10L, "DAY", List.of(namedBot, unnamedBot))
+        );
+
+        assertFalse(userPrompt.contains(uuid1.toString()));
+        assertFalse(userPrompt.contains(uuid2.toString()));
+        assertTrue(userPrompt.contains("\"botId\":\"OakBot\""));
+        assertTrue(userPrompt.contains("\"botId\":\"b2\""));
+        assertFalse(userPrompt.contains("\"personality\""));
+        assertFalse(userPrompt.contains("\"activeReflex\""));
+        assertFalse(userPrompt.contains("\"recentChatSnippet\""));
+
+        JsonObject batchSchema = AiBehaviorPromptBuilder.buildBatchDecisionResponseSchema();
+        assertEquals("OBJECT", batchSchema.get("type").getAsString());
+        JsonObject itemProps = batchSchema.getAsJsonObject("properties")
+                .getAsJsonObject("decisions")
+                .getAsJsonObject("items")
+                .getAsJsonObject("properties");
+        assertEquals(StrategicState.values().length, itemProps.getAsJsonObject("state").getAsJsonArray("enum").size());
+
+        JsonObject profileSchema = AiBehaviorPromptBuilder.buildProfileSynthesisResponseSchema();
+        assertEquals(9, profileSchema.getAsJsonObject("properties").size());
+        assertEquals(9, profileSchema.getAsJsonArray("required").size());
+    }
 }

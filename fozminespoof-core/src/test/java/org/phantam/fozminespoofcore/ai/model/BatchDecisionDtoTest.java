@@ -160,4 +160,29 @@ class BatchDecisionDtoTest {
         assertTrue(BatchDecisionResponse.parseLenient("").decisions().isEmpty());
         assertTrue(BatchDecisionResponse.parseLenient(null).decisions().isEmpty());
     }
+
+    @Test
+    @DisplayName("BatchDecisionResponse.parseLenient recovers complete decision objects from truncated JSON responses")
+    void testParseLenientPartialJsonRecovery() {
+        String truncatedWithUnclosedFence = """
+                ```json
+                {"decisions":[
+                  {"botId":"AlexBot","state":"WANDER","durationTicks":80,"urgency":0.5,"reason":"roam plains"},
+                  {"botId":"SteveBot","state":"CHAT","chatMessage":"hi } \\"friend\\"","durationTicks":40,"urgency":0.6,"reason":"greet"},
+                  {"botId":"MinerBot","state":"MINE","durationTicks":120,"reason":"dig
+                """;
+        BatchDecisionResponse recovered = BatchDecisionResponse.parseLenient(truncatedWithUnclosedFence);
+        assertEquals(2, recovered.decisions().size());
+        assertEquals("AlexBot", recovered.decisions().get(0).botId());
+        assertEquals(StrategicState.WANDER, recovered.decisions().get(0).state());
+        assertEquals("SteveBot", recovered.decisions().get(1).botId());
+        assertEquals(StrategicState.CHAT, recovered.decisions().get(1).state());
+        assertEquals("hi } \"friend\"", recovered.decisions().get(1).chatMessage());
+
+        String truncatedBareArray = "[{\"botId\":\"b1\",\"state\":\"FLEE\",\"durationTicks\":60},{\"botId\":\"b2\",\"state\":\"AT";
+        BatchDecisionResponse bareRecovered = BatchDecisionResponse.parseLenient(truncatedBareArray);
+        assertEquals(1, bareRecovered.decisions().size());
+        assertEquals("b1", bareRecovered.decisions().get(0).botId());
+        assertEquals(StrategicState.FLEE, bareRecovered.decisions().get(0).state());
+    }
 }

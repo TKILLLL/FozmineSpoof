@@ -125,6 +125,32 @@ public class OpenAiCompatibleProviderAdapter implements AiProviderAdapter {
         return parseOpenAiText(responseBody, providerLabel, logger);
     }
 
+    @Override
+    public String extractFinishReason(String responseBody) {
+        if (responseBody == null || responseBody.isBlank()) {
+            return null;
+        }
+        try {
+            JsonElement parsed = JsonParser.parseString(responseBody);
+            if (!parsed.isJsonObject()) {
+                return null;
+            }
+            JsonElement choicesEl = parsed.getAsJsonObject().get("choices");
+            if (choicesEl == null || !choicesEl.isJsonArray() || choicesEl.getAsJsonArray().isEmpty()) {
+                return null;
+            }
+            JsonObject first = choicesEl.getAsJsonArray().get(0).getAsJsonObject();
+            JsonElement reasonEl = first.get("finish_reason");
+            if (reasonEl != null && reasonEl.isJsonPrimitive()) {
+                String reason = reasonEl.getAsString();
+                return reason.isBlank() ? null : reason.trim();
+            }
+            return null;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
     static JsonObject buildRequestBody(String modelName,
                                        String systemPrompt,
                                        String userPrompt,

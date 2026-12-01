@@ -1,5 +1,6 @@
 package org.phantam.fozminespoofcore.ai.client;
 
+import com.google.gson.JsonObject;
 import org.phantam.fozminespoofcore.ai.debug.AiDebugTracer;
 
 import java.net.URI;
@@ -36,7 +37,23 @@ public interface AiProviderAdapter {
                                  double temperature,
                                  Duration timeout);
 
+    default PreparedRequest buildRequest(String apiKey,
+                                         String endpoint,
+                                         String model,
+                                         String systemPrompt,
+                                         String userPrompt,
+                                         int maxTokens,
+                                         double temperature,
+                                         Duration timeout,
+                                         JsonObject responseSchema) {
+        return buildRequest(apiKey, endpoint, model, systemPrompt, userPrompt, maxTokens, temperature, timeout);
+    }
+
     String extractResponseText(String responseBody, Logger logger);
+
+    default String extractFinishReason(String responseBody) {
+        return null;
+    }
 
     static boolean isValidHttpUri(String rawUrl) {
         if (rawUrl == null || rawUrl.isBlank()) {

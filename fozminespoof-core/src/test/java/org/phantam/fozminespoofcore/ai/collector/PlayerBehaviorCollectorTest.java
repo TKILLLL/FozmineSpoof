@@ -24,6 +24,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.phantam.fozminespoofapi.FozminespoofApi;
+import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofcore.FozmineSpoofCore;
 import org.phantam.fozminespoofcore.ai.config.AiBehaviorConfig;
 import org.phantam.fozminespoofcore.ai.model.BehaviorSummarySnapshot;
@@ -33,10 +34,14 @@ import org.phantam.fozminespoofcore.manager.FakePlayerManager;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
 import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -95,6 +100,7 @@ class PlayerBehaviorCollectorTest {
 
     @AfterEach
     void tearDown() {
+        DebugLogger.setDebugEnabled(false);
         if (bukkitMock != null) {
             bukkitMock.close();
             bukkitMock = null;
@@ -365,5 +371,114 @@ class PlayerBehaviorCollectorTest {
 
         // Quit cleans up tracking state safely
         collector.onPlayerQuit(new PlayerQuitEvent(realPlayer, "left"));
+    }
+
+    @Test
+    @DisplayName("Admin/OP commands are filtered while normal player commands like /spawn and /is are kept")
+    void testAdminAndOpCommandFiltering() {
+        List<String> adminCommands = List.of(
+                "/fp list", "/spoof ai status", "/fozminespoof reload", "/sp help",
+                "/tp Alex", "/teleport Alex 0 64 0",
+                "/gmc", "/gms", "/gma", "/gmsp", "/gamemode creative",
+                "/invsee Steve", "/endersee Steve", "/enchant sharpness 5",
+                "/give Steve diamond 64", "/i stone 64", "/item oak_log",
+                "/op Steve", "/deop Steve", "/ban Steve", "/tempban Steve 1d",
+                "/unban Steve", "/pardon Steve", "/kick Steve", "/mute Steve",
+                "/reload", "/rl", "/stop", "/restart",
+                "/spark profiler", "/timings report", "/lp user Steve", "/luckperms info",
+                "/pex user", "/debug start", "/kill @e", "/summon zombie",
+                "/setblock 0 64 0 stone", "/fill 0 64 0 1 65 1 air",
+                "/we", "/worldedit version", "//wand",
+                "/vanish", "/v", "/fly", "/god", "/heal", "/feed"
+        );
+        for (String cmd : adminCommands) {
+            assertNull(PlayerBehaviorCollector.filterAndNormalizeCommand(cmd), "Must exclude admin command: " + cmd);
+        }
+
+        List<String> playerCommands = List.of("/spawn", "/is", "/home base", "/warp shop", "/kit starter", "/shop", "/ah", "/bal", "/tpa Steve", "/tpahere Steve");
+        for (String cmd : playerCommands) {
+            assertNotNull(PlayerBehaviorCollector.filterAndNormalizeCommand(cmd), "Must keep player command: " + cmd);
+        }
+
+        org.bukkit.Server server = mock(org.bukkit.Server.class);
+        when(server.getOnlinePlayers()).thenReturn(List.of());
+
+        Player opPlayer = mock(Player.class);
+        when(opPlayer.getServer()).thenReturn(server);
+        when(opPlayer.getUniqueId()).thenReturn(UUID.randomUUID());
+        when(opPlayer.getName()).thenReturn("AdminOP");
+        when(opPlayer.getGameMode()).thenReturn(GameMode.SURVIVAL);
+        when(opPlayer.getPing()).thenReturn(15);
+        when(opPlayer.isOp()).thenReturn(true);
+
+        Player normalPlayer = mock(Player.class);
+        when(normalPlayer.getServer()).thenReturn(server);
+        when(normalPlayer.getUniqueId()).thenReturn(UUID.randomUUID());
+        when(normalPlayer.getName()).thenReturn("NormalPlayer");
+        when(normalPlayer.getGameMode()).thenReturn(GameMode.SURVIVAL);
+        when(normalPlayer.getPing()).thenReturn(25);
+        when(normalPlayer.isOp()).thenReturn(false);
+
+        collector.onPlayerCommandPreprocess(new PlayerCommandPreprocessEvent(opPlayer, "/spawn"));
+        collector.onPlayerCommandPreprocess(new PlayerCommandPreprocessEvent(normalPlayer, "/is home"));
+        collector.onPlayerCommandPreprocess(new PlayerCommandPreprocessEvent(normalPlayer, "/spoof add Bot1"));
+        collector.drainPendingToBank();
+
+        BehaviorSummarySnapshot snap = bank.snapshotSummary();
+        assertEquals(1, snap.commandCounts().size());
+        assertEquals(1, snap.commandCounts().get("/is"));
+    }
+
+    @Test
+    @DisplayName("Coalesces AI-COLLECT commit logs until >= 25 observations or >= 30s elapsed")
+    void testCoalescedCommitLogging() {
+        List<String> logs = new ArrayList<>();
+        Logger capturingLogger = newSilentLogger();
+        capturingLogger.setLevel(Level.ALL);
+        capturingLogger.addHandler(new Handler() {
+            @Override
+            public void publish(LogRecord record) {
+                logs.add(record.getMessage());
+            }
+
+            @Override
+            public void flush() {}
+
+            @Override
+            public void close() {}
+        });
+
+        PlayerBehaviorCollector tracedCollector = new PlayerBehaviorCollector(plugin, config, bank, capturingLogger, clock::get);
+        org.bukkit.Server server = mock(org.bukkit.Server.class);
+        when(server.getOnlinePlayers()).thenReturn(List.of());
+        Player human = mock(Player.class);
+        when(human.getServer()).thenReturn(server);
+        when(human.getUniqueId()).thenReturn(UUID.randomUUID());
+        when(human.getName()).thenReturn("Human1");
+        when(human.getGameMode()).thenReturn(GameMode.SURVIVAL);
+        when(human.getPing()).thenReturn(20);
+        when(human.isOp()).thenReturn(false);
+
+        DebugLogger.setDebugEnabled(true);
+
+        // Drain 2 commands at t=10_000 -> below 25 and 0ms elapsed -> no commit log yet
+        tracedCollector.onPlayerCommandPreprocess(new PlayerCommandPreprocessEvent(human, "/spawn"));
+        tracedCollector.onPlayerCommandPreprocess(new PlayerCommandPreprocessEvent(human, "/home"));
+        assertEquals(2, tracedCollector.drainPendingToBank());
+        assertEquals(0, logs.stream().filter(m -> m.contains("Committed ")).count());
+
+        // Advance >= 30_000ms -> next drain emits coalesced summary of the buffered observations
+        clock.addAndGet(30_000L);
+        tracedCollector.onPlayerCommandPreprocess(new PlayerCommandPreprocessEvent(human, "/is"));
+        assertEquals(1, tracedCollector.drainPendingToBank());
+        assertEquals(1, logs.stream().filter(m -> m.contains("Committed 3 observations to bank")).count());
+
+        // Drain >= 25 observations within 1 second -> emits immediately on count threshold
+        clock.addAndGet(500L);
+        for (int i = 0; i < 25; i++) {
+            tracedCollector.onPlayerCommandPreprocess(new PlayerCommandPreprocessEvent(human, "/spawn"));
+        }
+        assertEquals(25, tracedCollector.drainPendingToBank());
+        assertEquals(1, logs.stream().filter(m -> m.contains("Committed 25 observations to bank")).count());
     }
 }

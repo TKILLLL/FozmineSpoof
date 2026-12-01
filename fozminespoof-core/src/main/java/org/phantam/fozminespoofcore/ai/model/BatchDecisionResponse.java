@@ -26,6 +26,12 @@ public record BatchDecisionResponse(List<BotCommand> decisions) {
             "```(?:[a-zA-Z0-9_-]+)?\\s*([\\s\\S]*?)```",
             Pattern.MULTILINE
     );
+    private static final Pattern UNCLOSED_CODE_FENCE_PREFIX = Pattern.compile(
+            "^```(?:[a-zA-Z0-9_-]+)?\\s*"
+    );
+    private static final Pattern DECISIONS_ARRAY_START_PATTERN = Pattern.compile(
+            "\"decisions\"\\s*:\\s*\\["
+    );
 
     public BatchDecisionResponse {
         decisions = (decisions != null) ? List.copyOf(decisions) : List.of();
@@ -53,7 +59,8 @@ public record BatchDecisionResponse(List<BotCommand> decisions) {
             }
         }
         if (root == null) {
-            return new BatchDecisionResponse(List.of());
+            List<BotCommand> recovered = recoverPartialDecisions(candidate);
+            return new BatchDecisionResponse(recovered);
         }
 
         JsonArray array = null;
@@ -91,7 +98,80 @@ public record BatchDecisionResponse(List<BotCommand> decisions) {
                 return inside.trim();
             }
         }
+        Matcher unclosed = UNCLOSED_CODE_FENCE_PREFIX.matcher(text);
+        if (unclosed.find()) {
+            return text.substring(unclosed.end()).trim();
+        }
         return text;
+    }
+
+    /**
+     * Recovers complete {@code {...}} decision objects from a truncated JSON response before the
+     * truncation point inside {@code "decisions":[...]} or a bare JSON array.
+     */
+    private static List<BotCommand> recoverPartialDecisions(String text) {
+        if (text == null || text.isBlank()) {
+            return List.of();
+        }
+        int arrContentStart = -1;
+        Matcher decisionsMatcher = DECISIONS_ARRAY_START_PATTERN.matcher(text);
+        if (decisionsMatcher.find()) {
+            arrContentStart = decisionsMatcher.end();
+        } else {
+            int firstObj = text.indexOf('{');
+            int firstArr = text.indexOf('[');
+            if (firstArr >= 0 && (firstObj < 0 || firstArr < firstObj)) {
+                arrContentStart = firstArr + 1;
+            }
+        }
+        if (arrContentStart < 0 || arrContentStart >= text.length()) {
+            return List.of();
+        }
+
+        List<BotCommand> recovered = new ArrayList<>();
+        boolean inString = false;
+        boolean escaped = false;
+        int braceDepth = 0;
+        int objStart = -1;
+
+        for (int i = arrContentStart; i < text.length(); i++) {
+            char ch = text.charAt(i);
+            if (inString) {
+                if (escaped) {
+                    escaped = false;
+                } else if (ch == '\\') {
+                    escaped = true;
+                } else if (ch == '"') {
+                    inString = false;
+                }
+                continue;
+            }
+            if (ch == '"') {
+                inString = true;
+            } else if (ch == '{') {
+                if (braceDepth == 0) {
+                    objStart = i;
+                }
+                braceDepth++;
+            } else if (ch == '}') {
+                if (braceDepth > 0) {
+                    braceDepth--;
+                    if (braceDepth == 0 && objStart >= 0) {
+                        JsonElement el = tryParseJson(text.substring(objStart, i + 1));
+                        if (el != null && el.isJsonObject()) {
+                            BotCommand cmd = parseBotCommand(el.getAsJsonObject());
+                            if (cmd != null && !cmd.botId().isEmpty()) {
+                                recovered.add(cmd);
+                            }
+                        }
+                        objStart = -1;
+                    }
+                }
+            } else if (ch == ']' && braceDepth == 0) {
+                break;
+            }
+        }
+        return recovered;
     }
 
     private static String extractJsonSlice(String text) {

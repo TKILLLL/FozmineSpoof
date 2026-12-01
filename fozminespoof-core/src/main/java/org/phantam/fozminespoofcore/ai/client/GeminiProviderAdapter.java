@@ -57,6 +57,19 @@ public class GeminiProviderAdapter implements AiProviderAdapter {
                                         int maxTokens,
                                         double temperature,
                                         Duration timeout) {
+        return buildRequest(apiKey, endpoint, model, systemPrompt, userPrompt, maxTokens, temperature, timeout, null);
+    }
+
+    @Override
+    public PreparedRequest buildRequest(String apiKey,
+                                        String endpoint,
+                                        String model,
+                                        String systemPrompt,
+                                        String userPrompt,
+                                        int maxTokens,
+                                        double temperature,
+                                        Duration timeout,
+                                        JsonObject responseSchema) {
         String effectiveModel = normalizeModelName(model);
         if (effectiveModel == null) {
             effectiveModel = DEFAULT_GEMINI_MODEL;
@@ -66,7 +79,7 @@ public class GeminiProviderAdapter implements AiProviderAdapter {
                 ? endpoint.trim()
                 : modelsBaseUrl + encodedModel + ":generateContent";
 
-        JsonObject body = buildRequestBody(effectiveModel, systemPrompt, userPrompt, maxTokens, temperature);
+        JsonObject body = buildRequestBody(effectiveModel, systemPrompt, userPrompt, maxTokens, temperature, responseSchema);
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create(url))
                 .header("Content-Type", "application/json")
@@ -88,11 +101,25 @@ public class GeminiProviderAdapter implements AiProviderAdapter {
         return parseGeminiText(responseBody, logger);
     }
 
+    @Override
+    public String extractFinishReason(String responseBody) {
+        return parseGeminiFinishReason(responseBody);
+    }
+
     static JsonObject buildRequestBody(String modelName,
                                        String systemPrompt,
                                        String userPrompt,
                                        int maxTokens,
                                        double temperature) {
+        return buildRequestBody(modelName, systemPrompt, userPrompt, maxTokens, temperature, null);
+    }
+
+    static JsonObject buildRequestBody(String modelName,
+                                       String systemPrompt,
+                                       String userPrompt,
+                                       int maxTokens,
+                                       double temperature,
+                                       JsonObject responseSchema) {
         JsonObject root = new JsonObject();
 
         if (systemPrompt != null && !systemPrompt.isBlank()) {
@@ -141,11 +168,51 @@ public class GeminiProviderAdapter implements AiProviderAdapter {
         }
 
         genConfig.addProperty("responseMimeType", "application/json");
+        if (responseSchema != null) {
+            genConfig.add("responseSchema", responseSchema);
+        }
         genConfig.addProperty("maxOutputTokens", effectiveMaxTokens);
         genConfig.addProperty("temperature", temperature);
         root.add("generationConfig", genConfig);
 
         return root;
+    }
+
+    static String parseGeminiFinishReason(String json) {
+        if (json == null || json.isBlank()) {
+            return null;
+        }
+        try {
+            JsonElement parsed = JsonParser.parseString(json);
+            if (!parsed.isJsonObject()) {
+                return null;
+            }
+            JsonObject root = parsed.getAsJsonObject();
+            JsonElement candidatesEl = root.get("candidates");
+            if (candidatesEl != null && candidatesEl.isJsonArray() && !candidatesEl.getAsJsonArray().isEmpty()) {
+                JsonObject first = candidatesEl.getAsJsonArray().get(0).getAsJsonObject();
+                JsonElement reasonEl = first.get("finishReason");
+                if (reasonEl != null && reasonEl.isJsonPrimitive()) {
+                    String reason = reasonEl.getAsString();
+                    if (!reason.isBlank()) {
+                        return reason.trim();
+                    }
+                }
+            }
+            JsonElement feedbackEl = root.get("promptFeedback");
+            if (feedbackEl != null && feedbackEl.isJsonObject()) {
+                JsonElement blockEl = feedbackEl.getAsJsonObject().get("blockReason");
+                if (blockEl != null && blockEl.isJsonPrimitive()) {
+                    String block = blockEl.getAsString();
+                    if (!block.isBlank()) {
+                        return "PROMPT_BLOCKED:" + block.trim();
+                    }
+                }
+            }
+            return null;
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     static String normalizeModelName(String rawModelName) {

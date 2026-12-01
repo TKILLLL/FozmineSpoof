@@ -599,6 +599,63 @@ class MultiBotAiDispatcherTest {
         }
     }
 
+    @Test
+    @DisplayName("Matches incoming BotCommand.botId by case-insensitive botName, UUID, and compact alias")
+    void testMatchesCommandsByBotNameUuidAndCompactAlias() throws Exception {
+        AiBehaviorConfig config = writeConfig("""
+                enabled: true
+                api:
+                  provider: "GEMINI"
+                  api-key: "AIzaMatchIdsKey"
+                dispatcher:
+                  enabled: true
+                  min-decision-cooldown-ticks: 0
+                """);
+
+        UUID bot1Id = UUID.randomUUID();
+        UUID bot2Id = UUID.randomUUID();
+        UUID bot3Id = UUID.randomUUID();
+        Player bot1 = mockBot(bot1Id, "MinerAlex", 20.0, 20, Material.IRON_PICKAXE);
+        Player bot2 = mockBot(bot2Id, "FarmerSam", 20.0, 20, Material.WOODEN_HOE);
+        Player bot3 = mockBot(bot3Id, "", 20.0, 20, Material.AIR);
+
+        AiApiClient mockClient = mock(AiApiClient.class);
+        when(mockClient.isConfigured()).thenReturn(true);
+        when(mockClient.isRateLimited()).thenReturn(false);
+        when(mockClient.requestBatchDecisions(any())).thenReturn(CompletableFuture.completedFuture(
+                new BatchDecisionResponse(List.of(
+                        new BatchDecisionResponse.BotCommand("mineralex", StrategicState.MINE, null, null, null, null, null, 80, 0.7, "dig"),
+                        new BatchDecisionResponse.BotCommand(bot2Id.toString(), StrategicState.GATHER, null, null, null, null, null, 60, 0.6, "crops"),
+                        new BatchDecisionResponse.BotCommand("b3", StrategicState.WANDER, null, null, null, null, null, 50, 0.4, "roam")
+                ))
+        ));
+
+        DecisionApplier applier = mock(DecisionApplier.class);
+        when(applier.getCurrentStrategicState(any())).thenReturn(StrategicState.IDLE);
+        when(applier.getCurrentReflexState(any())).thenReturn(ReflexState.NONE);
+
+        AtomicLong tickClock = new AtomicLong(100L);
+        MultiBotAiDispatcher dispatcher = new MultiBotAiDispatcher(
+                config, mockClient, ServerBehaviorProfile::coldStartDefault, applier,
+                () -> List.of(bot1, bot2, bot3), () -> "DAY", () -> "", Runnable::run, tickClock::get, silentLogger()
+        );
+        try {
+            dispatcher.markDirty(bot1, "INIT");
+            tickClock.incrementAndGet();
+            dispatcher.markDirty(bot2, "INIT");
+            tickClock.incrementAndGet();
+            dispatcher.markDirty(bot3, "INIT");
+            BatchDecisionResponse applied = dispatcher.flushBatchCycle().get(5, TimeUnit.SECONDS);
+
+            assertEquals(3, applied.decisions().size());
+            verify(applier).applyStrategicDecision(eq(bot1), argThat(c -> c.state() == StrategicState.MINE));
+            verify(applier).applyStrategicDecision(eq(bot2), argThat(c -> c.state() == StrategicState.GATHER));
+            verify(applier).applyStrategicDecision(eq(bot3), argThat(c -> c.state() == StrategicState.WANDER));
+        } finally {
+            dispatcher.stop();
+        }
+    }
+
     private AiBehaviorConfig writeConfig(String yaml) throws Exception {
         Files.writeString(tempDir.resolve("ai-behavior.yml"), yaml);
         return new AiBehaviorConfig(tempDir.toFile(), silentLogger(), null);

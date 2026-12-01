@@ -166,11 +166,14 @@ public class AiApiClient {
         }
         String systemPrompt = AiBehaviorPromptBuilder.buildBatchDecisionSystemPrompt(config);
         String userPayload = AiBehaviorPromptBuilder.buildBatchDecisionUserPrompt(request);
+        int effectiveMaxTokens = Math.min(4096, Math.max(config.getMaxTokens(), 320 + request.bots().size() * 180));
         return executeStructuredJsonRequest(
                 AiDebugTracer.Category.BEHAVIOR,
                 AiTrafficController.Priority.BEHAVIOR_BATCH,
                 systemPrompt,
                 userPayload,
+                effectiveMaxTokens,
+                AiBehaviorPromptBuilder.buildBatchDecisionResponseSchema(),
                 rawText -> {
                     BatchDecisionResponse parsed = BatchDecisionResponse.parseLenient(rawText);
                     return (parsed != null && !parsed.decisions().isEmpty()) ? parsed : null;
@@ -194,6 +197,8 @@ public class AiApiClient {
                 AiTrafficController.Priority.PROFILE_LEARN,
                 systemPrompt,
                 userPrompt,
+                Math.max(1, config.getMaxTokens()),
+                AiBehaviorPromptBuilder.buildProfileSynthesisResponseSchema(),
                 AiApiClient::parseProfileResponse
         );
     }
@@ -252,6 +257,8 @@ public class AiApiClient {
                                                                   AiTrafficController.Priority priority,
                                                                   String systemPrompt,
                                                                   String userPrompt,
+                                                                  int maxTokens,
+                                                                  JsonObject responseSchema,
                                                                   Function<String, T> domainParser) {
         if (closed) {
             return CompletableFuture.completedFuture(null);
@@ -280,9 +287,10 @@ public class AiApiClient {
                     config.getEffectiveModel(),
                     systemPrompt,
                     userPrompt,
-                    Math.max(1, config.getMaxTokens()),
+                    Math.max(1, maxTokens),
                     config.getTemperature(),
-                    timeout
+                    timeout,
+                    responseSchema
             );
             if (prepared == null) {
                 return CompletableFuture.completedFuture(null);
@@ -295,17 +303,21 @@ public class AiApiClient {
 
         Function<String, T> safeParser = body -> {
             String text = adapter.extractResponseText(body, logger);
+            String finishReason = adapter.extractFinishReason(body);
             if (text == null || text.isBlank()) {
                 AiDebugTracer.trace(domainCategory, logger,
-                        "%s returned empty structured text (host=%s, model=%s) -> fallback",
-                        prepared.providerLabel(), prepared.targetHost(), prepared.modelName());
+                        "%s returned empty structured text (host=%s, model=%s, finishReason=%s) -> fallback",
+                        prepared.providerLabel(), prepared.targetHost(), prepared.modelName(),
+                        finishReason != null ? finishReason : "unknown");
                 return null;
             }
             T parsed = domainParser.apply(text);
             if (parsed == null) {
                 AiDebugTracer.trace(domainCategory, logger,
-                        "%s response failed domain parse (host=%s, model=%s) -> fallback",
-                        prepared.providerLabel(), prepared.targetHost(), prepared.modelName());
+                        "%s response failed domain parse (host=%s, model=%s, finishReason=%s, preview=%s) -> fallback",
+                        prepared.providerLabel(), prepared.targetHost(), prepared.modelName(),
+                        finishReason != null ? finishReason : "unknown",
+                        formatPreview(text, apiKey));
             }
             return parsed;
         };
@@ -707,6 +719,20 @@ public class AiApiClient {
 
     static String redactSecret(String text, String secret) {
         return AiProviderAdapter.redactSecret(text, secret);
+    }
+
+    static String formatPreview(String text, String secret) {
+        if (text == null || text.isBlank()) {
+            return "<empty>";
+        }
+        String singleLine = text.replaceAll("[\\r\\n]+", " ").trim();
+        String redacted = AiDebugTracer.redactSecrets(redactSecret(singleLine, secret));
+        if (redacted.length() <= 240) {
+            return redacted;
+        }
+        String head = AiDebugTracer.truncate(redacted, 120);
+        String tail = redacted.substring(redacted.length() - 120);
+        return head + " " + tail;
     }
 
     private static String normalizeProvider(String raw) {

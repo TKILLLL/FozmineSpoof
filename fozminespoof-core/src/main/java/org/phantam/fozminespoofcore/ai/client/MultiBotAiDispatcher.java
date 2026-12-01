@@ -499,7 +499,7 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
             String chatSnippet = safeTrim(recentChatSupplier.get());
 
             List<BatchDecisionRequest.BotSnapshot> snapshots = new ArrayList<>(selected.size());
-            Map<String, Player> lookupByIdOrName = new HashMap<>(selected.size() * 2);
+            Map<String, Player> lookupByIdOrName = new HashMap<>(selected.size() * 3);
             Map<UUID, BotPersonaInfo> personaByBotId = new HashMap<>(selected.size());
             for (SelectedBot sb : selected) {
                 Player bot = sb.bot();
@@ -512,8 +512,11 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
                 snapshots.add(snap);
                 lookupByIdOrName.put(botId.toString().toLowerCase(Locale.ROOT), bot);
                 if (bot.getName() != null && !bot.getName().isBlank()) {
-                    lookupByIdOrName.put(bot.getName().toLowerCase(Locale.ROOT), bot);
+                    lookupByIdOrName.put(bot.getName().trim().toLowerCase(Locale.ROOT), bot);
                 }
+            }
+            for (int i = 0; i < selected.size(); i++) {
+                lookupByIdOrName.putIfAbsent("b" + (i + 1), selected.get(i).bot());
             }
 
             BatchDecisionRequest request = new BatchDecisionRequest(profile, currentTick, worldTimePhase, snapshots);
@@ -576,8 +579,11 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
                         if (cmd == null || cmd.botId().isBlank()) {
                             continue;
                         }
-                        Player target = lookupByIdOrName.get(cmd.botId().toLowerCase(Locale.ROOT));
+                        Player target = lookupByIdOrName.get(cmd.botId().trim().toLowerCase(Locale.ROOT));
                         if (target == null) {
+                            AiDebugTracer.trace(AiDebugTracer.Category.BEHAVIOR, logger,
+                                    "Ignored decision for unmatched botId=%s",
+                                    AiDebugTracer.truncate(cmd.botId(), 36));
                             continue;
                         }
                         BatchDecisionResponse.BotCommand effectiveCmd = applyChatGuardsAndDelegation(

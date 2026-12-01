@@ -50,6 +50,7 @@ class AiProviderAdapterTest {
         String respJson = """
                 {
                   "candidates": [{
+                    "finishReason": "STOP",
                     "content": {
                       "parts": [
                         {"thought": true, "text": "internal thinking"},
@@ -60,6 +61,18 @@ class AiProviderAdapterTest {
                 }
                 """;
         assertEquals("{\"decisions\":[]}", adapter.extractResponseText(respJson, Logger.getAnonymousLogger()));
+        assertEquals("STOP", adapter.extractFinishReason(respJson));
+        assertEquals("MAX_TOKENS", adapter.extractFinishReason("{\"candidates\":[{\"finishReason\":\"MAX_TOKENS\"}]}"));
+        assertEquals("PROMPT_BLOCKED:SAFETY", adapter.extractFinishReason("{\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}"));
+
+        JsonObject schema = AiBehaviorPromptBuilder.buildBatchDecisionResponseSchema();
+        AiProviderAdapter.PreparedRequest schemaReq = adapter.buildRequest(
+                "AIzaSecret123", "", "gemini-2.5-flash", "sys", "usr", 512, 0.2, Duration.ofSeconds(10), schema
+        );
+        JsonObject schemaBody = JsonParser.parseString(readBody(schemaReq.request())).getAsJsonObject();
+        JsonObject schemaGenConfig = schemaBody.getAsJsonObject("generationConfig");
+        assertTrue(schemaGenConfig.has("responseSchema"));
+        assertEquals("OBJECT", schemaGenConfig.getAsJsonObject("responseSchema").get("type").getAsString());
     }
 
     @Test

@@ -6,9 +6,15 @@ import com.google.gson.JsonParser;
 import org.phantam.fozminespoofcore.ai.config.AiBehaviorConfig;
 import org.phantam.fozminespoofcore.ai.model.BatchDecisionRequest;
 import org.phantam.fozminespoofcore.ai.model.BehaviorSummarySnapshot;
+import org.phantam.fozminespoofcore.ai.model.ContextVector;
+import org.phantam.fozminespoofcore.ai.model.ReflexState;
 import org.phantam.fozminespoofcore.ai.model.ServerBehaviorProfile;
+import org.phantam.fozminespoofcore.ai.model.StrategicState;
 
+import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * Constructs structured system and user prompts for batch bot strategic decisions and
@@ -59,21 +65,182 @@ public final class AiBehaviorPromptBuilder {
                 Behavior-weights guidance (higher means prefer more often; 0.0 means avoid): combat=%.2f, gather=%.2f, wander=%.2f, socialize=%.2f, flee=%.2f, idle=%.2f.
                 Match each bot's action choice to its personality, equipmentSummary, biome, world, and context.
                 %sRespond strictly with valid JSON matching:
-                {"decisions":[{"botId":"...","state":"IDLE|WANDER|MOVE_TO|MINE|GATHER|ATTACK|FLEE|EAT|CHAT|LOOK_AROUND|FOLLOW|SOCIALIZE","targetX":0.0,"targetY":64.0,"targetZ":0.0,"targetEntity":null,"chatMessage":null,"durationTicks":80,"urgency":0.5,"reason":"..."}]}
-                Keep targetX/Y/Z null unless state is MOVE_TO, MINE, GATHER, or FLEE.
+                {"decisions":[{"botId":"...","state":"IDLE|WANDER|MOVE_TO|MINE|GATHER|ATTACK|FLEE|EAT|CHAT|LOOK_AROUND|FOLLOW|SOCIALIZE","targetX":0.0,"targetY":64.0,"targetZ":0.0,"targetEntity":null,"chatMessage":null,"durationTicks":80,"urgency":0.5,"reason":"max 5 short words"}]}
+                Echo each bot's "botId" exactly. Keep targetX/Y/Z null unless state is MOVE_TO, MINE, GATHER, or FLEE. Keep "reason" <= 5 short words, single-line JSON with no newlines or verbose prose.
                 """.trim(),
                 combat, gather, wander, socialize, flee, idle, chatGuidance);
     }
 
     /**
-     * Serializes the {@link BatchDecisionRequest} (preserving schema compatibility with
-     * {@link BatchDecisionRequest#fromJson(String)}) for the LLM user message.
+     * Serializes the {@link BatchDecisionRequest} compactly for the LLM user message, using short
+     * {@code botId} identifiers ({@code botName} or {@code b1..bN} when blank) and omitting empty fields
+     * while preserving schema compatibility with {@link BatchDecisionRequest#fromJson(String)}.
      */
     public static String buildBatchDecisionUserPrompt(BatchDecisionRequest request) {
         if (request == null) {
             return "{}";
         }
-        return request.toJson();
+        JsonObject root = new JsonObject();
+        root.add("serverProfile", JsonParser.parseString(request.serverProfile().toJson()));
+        root.addProperty("serverTick", request.serverTick());
+        root.addProperty("worldTimePhase", request.worldTimePhase());
+
+        JsonArray botsArr = new JsonArray();
+        List<BatchDecisionRequest.BotSnapshot> bots = request.bots();
+        Set<String> usedIds = new HashSet<>(bots.size() * 2);
+        for (int i = 0; i < bots.size(); i++) {
+            BatchDecisionRequest.BotSnapshot bot = bots.get(i);
+            JsonObject botObj = new JsonObject();
+            String compactId = resolveCompactBotId(bot, i, usedIds);
+            usedIds.add(compactId.toLowerCase(Locale.ROOT));
+
+            botObj.addProperty("botId", compactId);
+            addIfNonBlank(botObj, "botName", bot.botName());
+            addIfNonBlank(botObj, "personality", bot.personality());
+            addIfNonBlank(botObj, "speakingStyle", bot.speakingStyle());
+            addIfNonBlank(botObj, "equipmentSummary", bot.equipmentSummary());
+            botObj.addProperty("currentState", bot.currentState().name());
+            if (bot.activeReflex() != null && bot.activeReflex() != ReflexState.NONE) {
+                botObj.addProperty("activeReflex", bot.activeReflex().name());
+            }
+            addIfNonBlank(botObj, "triggerReason", bot.triggerReason());
+            if (bot.context() != null) {
+                ContextVector ctx = bot.context();
+                JsonObject ctxObj = new JsonObject();
+                ctxObj.addProperty("healthRatio", round2(ctx.getHealthRatio()));
+                ctxObj.addProperty("foodRatio", round2(ctx.getFoodRatio()));
+                ctxObj.addProperty("nearestEntityDist", round2(ctx.getNearestEntityDist()));
+                ctxObj.addProperty("nearestEntityType", round2(ctx.getNearestEntityType()));
+                ctxObj.addProperty("frontBlocked", round2(ctx.getFrontBlocked()));
+                ctxObj.addProperty("heldItemCategory", round2(ctx.getHeldItemCategory()));
+                botObj.add("context", ctxObj);
+            }
+            addIfNonBlank(botObj, "world", bot.world());
+            botObj.addProperty("x", round2(bot.x()));
+            botObj.addProperty("y", round2(bot.y()));
+            botObj.addProperty("z", round2(bot.z()));
+            addIfNonBlank(botObj, "biome", bot.biome());
+            addIfNonBlank(botObj, "nearestEntityName", bot.nearestEntityName());
+            addIfNonBlank(botObj, "recentChatSnippet", bot.recentChatSnippet());
+            botsArr.add(botObj);
+        }
+        root.add("bots", botsArr);
+        return root.toString();
+    }
+
+    /**
+     * Builds the Gemini-compatible OpenAPI JSON schema for {@link org.phantam.fozminespoofcore.ai.model.BatchDecisionResponse}.
+     */
+    public static JsonObject buildBatchDecisionResponseSchema() {
+        JsonObject itemProps = new JsonObject();
+        itemProps.add("botId", schemaType("STRING"));
+
+        JsonObject stateSchema = schemaType("STRING");
+        JsonArray stateEnum = new JsonArray();
+        for (StrategicState s : StrategicState.values()) {
+            stateEnum.add(s.name());
+        }
+        stateSchema.add("enum", stateEnum);
+        itemProps.add("state", stateSchema);
+
+        itemProps.add("targetX", schemaNullable("NUMBER"));
+        itemProps.add("targetY", schemaNullable("NUMBER"));
+        itemProps.add("targetZ", schemaNullable("NUMBER"));
+        itemProps.add("targetEntity", schemaNullable("STRING"));
+        itemProps.add("chatMessage", schemaNullable("STRING"));
+        itemProps.add("durationTicks", schemaType("INTEGER"));
+        itemProps.add("urgency", schemaType("NUMBER"));
+        itemProps.add("reason", schemaType("STRING"));
+
+        JsonObject itemSchema = schemaObject(itemProps, "botId", "state", "durationTicks", "urgency", "reason");
+
+        JsonObject decisionsArray = new JsonObject();
+        decisionsArray.addProperty("type", "ARRAY");
+        decisionsArray.add("items", itemSchema);
+
+        JsonObject rootProps = new JsonObject();
+        rootProps.add("decisions", decisionsArray);
+        return schemaObject(rootProps, "decisions");
+    }
+
+    /**
+     * Builds the Gemini-compatible OpenAPI JSON schema for {@link ServerBehaviorProfile}.
+     */
+    public static JsonObject buildProfileSynthesisResponseSchema() {
+        JsonObject props = new JsonObject();
+        props.add("detected_gamemode_style", schemaType("STRING"));
+        props.add("sprint_jump_probability", schemaType("NUMBER"));
+        props.add("retreat_health_threshold", schemaType("NUMBER"));
+        props.add("eat_food_threshold", schemaType("INTEGER"));
+        props.add("avg_combat_strafe_intensity", schemaType("NUMBER"));
+        props.add("idle_look_frequency", schemaType("NUMBER"));
+
+        JsonObject commandsArray = new JsonObject();
+        commandsArray.addProperty("type", "ARRAY");
+        commandsArray.add("items", schemaType("STRING"));
+        props.add("common_commands", commandsArray);
+
+        props.add("chat_tone_summary", schemaType("STRING"));
+        props.add("sample_count", schemaType("INTEGER"));
+
+        return schemaObject(
+                props,
+                "detected_gamemode_style",
+                "sprint_jump_probability",
+                "retreat_health_threshold",
+                "eat_food_threshold",
+                "avg_combat_strafe_intensity",
+                "idle_look_frequency",
+                "common_commands",
+                "chat_tone_summary",
+                "sample_count"
+        );
+    }
+
+    private static String resolveCompactBotId(BatchDecisionRequest.BotSnapshot bot, int index, Set<String> usedIds) {
+        if (bot != null && bot.botName() != null && !bot.botName().isBlank()) {
+            String candidate = bot.botName().trim();
+            if (!usedIds.contains(candidate.toLowerCase(Locale.ROOT))) {
+                return candidate;
+            }
+        }
+        return "b" + (index + 1);
+    }
+
+    private static void addIfNonBlank(JsonObject obj, String key, String value) {
+        if (value != null && !value.isBlank()) {
+            obj.addProperty(key, value);
+        }
+    }
+
+    private static double round2(double value) {
+        return Double.isFinite(value) ? (Math.round(value * 100.0) / 100.0) : 0.0;
+    }
+
+    private static JsonObject schemaType(String type) {
+        JsonObject obj = new JsonObject();
+        obj.addProperty("type", type);
+        return obj;
+    }
+
+    private static JsonObject schemaNullable(String type) {
+        JsonObject obj = schemaType(type);
+        obj.addProperty("nullable", true);
+        return obj;
+    }
+
+    private static JsonObject schemaObject(JsonObject properties, String... requiredFields) {
+        JsonObject obj = new JsonObject();
+        obj.addProperty("type", "OBJECT");
+        obj.add("properties", properties);
+        if (requiredFields != null && requiredFields.length > 0) {
+            JsonArray req = new JsonArray();
+            for (String field : requiredFields) {
+                req.add(field);
+            }
+            obj.add("required", req);
+        }
+        return obj;
     }
 
     public static String buildProfileSynthesisSystemPrompt() {
