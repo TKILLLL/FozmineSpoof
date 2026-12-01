@@ -229,7 +229,7 @@ public record BehaviorTraitProfile(
         }
         return switch (state) {
             case ATTACK -> combatWeight;
-            case MINE, GATHER -> gatherWeight;
+            case MINE, GATHER, BUILD -> gatherWeight;
             case WANDER, MOVE_TO, FOLLOW -> wanderWeight;
             case SOCIALIZE, CHAT -> socializeWeight;
             case FLEE -> fleeWeight;

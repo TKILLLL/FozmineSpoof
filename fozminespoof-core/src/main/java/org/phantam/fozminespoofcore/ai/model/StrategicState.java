@@ -17,7 +17,8 @@ public enum StrategicState {
     CHAT,
     LOOK_AROUND,
     FOLLOW,
-    SOCIALIZE;
+    SOCIALIZE,
+    BUILD;
 
     /**
      * Parses a strategic state name case-insensitively, defaulting to {@link #IDLE} when blank or unrecognized.

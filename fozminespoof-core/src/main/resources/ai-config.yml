@@ -153,6 +153,7 @@ executor:
   walk-speed-blocks-per-tick: 0.215
   sprint-speed-blocks-per-tick: 0.28
   allow-block-break: false
+  allow-block-place: true
   allow-combat-damage: true
   allow-commands: false
   allowed-commands:
@@ -160,3 +161,18 @@ executor:
     - "/is"
     - "/home"
   avoid-botworld-gravity: true
+
+# ------------------------------------------------------------------------------------ #
+# 11. MULTI-STEP AUTONOMOUS PLANNING & COLLABORATIVE BUILDING                          #
+# ------------------------------------------------------------------------------------ #
+planning:
+  enabled: true
+  proactive-autonomy: true
+  sequence-min-steps: 3
+  sequence-max-steps: 6
+  sequence-duration-seconds: "45-150"
+  memory-log-size: 12
+  allow-building: true
+  allow-survival-crafting: true
+  build-place-interval-ticks: 14
+  resource-scan-radius: 20

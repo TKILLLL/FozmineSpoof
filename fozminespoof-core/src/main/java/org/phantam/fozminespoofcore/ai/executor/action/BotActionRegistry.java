@@ -29,6 +29,7 @@ public class BotActionRegistry {
         register(map, new LookAroundAction());
         register(map, new FollowAction());
         register(map, new SocializeAction());
+        register(map, new BuildAction());
         this.actions = Collections.unmodifiableMap(map);
         this.fallbackAction = idle;
     }

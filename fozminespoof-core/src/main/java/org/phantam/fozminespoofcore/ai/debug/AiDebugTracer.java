@@ -28,7 +28,8 @@ public final class AiDebugTracer {
         WORLD,
         EQUIP,
         REFLEX,
-        ACTION
+        ACTION,
+        PLAN
     }
 
     private static final Pattern BEARER_PATTERN = Pattern.compile("(?i)\\bBearer\\s+(?!\\[REDACTED\\])[^\\s,;\"'\\]\\)]+");

@@ -217,6 +217,9 @@ public record BatchDecisionResponse(List<BotCommand> decisions) {
         int durationTicks = getInt(obj, 0, "durationTicks", "duration_ticks");
         double urgency = getDouble(obj, 0.5, "urgency");
         String reason = getString(obj, "reason");
+        List<PlannedStep> sequence = parseSequence(obj.get("sequence"));
+        String goalType = getString(obj, "goalType", "goal_type");
+        String blueprintId = getString(obj, "blueprintId", "blueprint_id");
 
         return new BotCommand(
                 botId,
@@ -228,8 +231,47 @@ public record BatchDecisionResponse(List<BotCommand> decisions) {
                 chatMessage,
                 durationTicks,
                 urgency,
-                reason
+                reason,
+                sequence,
+                goalType,
+                blueprintId
         );
+    }
+
+    private static List<PlannedStep> parseSequence(JsonElement sequenceEl) {
+        if (sequenceEl == null || !sequenceEl.isJsonArray()) {
+            return List.of();
+        }
+        JsonArray arr = sequenceEl.getAsJsonArray();
+        if (arr.isEmpty()) {
+            return List.of();
+        }
+        List<PlannedStep> steps = new ArrayList<>(arr.size());
+        for (JsonElement el : arr) {
+            if (el == null || !el.isJsonObject()) {
+                continue;
+            }
+            JsonObject stepObj = el.getAsJsonObject();
+            StrategicState stepState = StrategicState.fromString(getString(stepObj, "state"));
+            Double stepX = getFiniteDouble(stepObj, "targetX", "target_x");
+            Double stepY = getFiniteDouble(stepObj, "targetY", "target_y");
+            Double stepZ = getFiniteDouble(stepObj, "targetZ", "target_z");
+            String stepEntity = getString(stepObj, "targetEntity", "target_entity");
+            String stepChat = getString(stepObj, "chatMessage", "chat_message");
+            int stepDuration = getInt(stepObj, 0, "durationTicks", "duration_ticks");
+            String stepReason = getString(stepObj, "reason");
+            steps.add(new PlannedStep(
+                    stepState,
+                    stepX,
+                    stepY,
+                    stepZ,
+                    stepEntity,
+                    stepChat,
+                    stepDuration,
+                    stepReason
+            ));
+        }
+        return steps.isEmpty() ? List.of() : List.copyOf(steps);
     }
 
     private static String getString(JsonObject obj, String... keys) {
@@ -279,6 +321,51 @@ public record BatchDecisionResponse(List<BotCommand> decisions) {
     }
 
     /**
+     * Individual step inside a multi-step strategic action sequence.
+     */
+    public record PlannedStep(
+            StrategicState state,
+            Double targetX,
+            Double targetY,
+            Double targetZ,
+            String targetEntity,
+            String chatMessage,
+            int durationTicks,
+            String reason
+    ) {
+        public PlannedStep {
+            state = (state != null) ? state : StrategicState.IDLE;
+            targetX = (targetX != null && Double.isFinite(targetX)) ? targetX : null;
+            targetY = (targetY != null && Double.isFinite(targetY)) ? targetY : null;
+            targetZ = (targetZ != null && Double.isFinite(targetZ)) ? targetZ : null;
+            targetEntity = (targetEntity != null && !targetEntity.isBlank()) ? targetEntity.trim() : null;
+            chatMessage = (chatMessage != null && !chatMessage.isBlank()) ? chatMessage.trim() : null;
+            durationTicks = Math.max(0, durationTicks);
+            reason = (reason != null && !reason.isBlank()) ? reason.trim() : "";
+        }
+
+        public PlannedStep(
+                String state,
+                Double targetX,
+                Double targetY,
+                Double targetZ,
+                String targetEntity,
+                String chatMessage,
+                int durationTicks,
+                String reason
+        ) {
+            this(StrategicState.fromString(state),
+                    targetX,
+                    targetY,
+                    targetZ,
+                    targetEntity,
+                    chatMessage,
+                    durationTicks,
+                    reason);
+        }
+    }
+
+    /**
      * Individual strategic directive assigned to one bot.
      */
     public record BotCommand(
@@ -291,7 +378,10 @@ public record BatchDecisionResponse(List<BotCommand> decisions) {
             String chatMessage,
             int durationTicks,
             double urgency,
-            String reason
+            String reason,
+            List<PlannedStep> sequence,
+            String goalType,
+            String blueprintId
     ) {
         public BotCommand {
             botId = (botId != null) ? botId.trim() : "";
@@ -304,6 +394,36 @@ public record BatchDecisionResponse(List<BotCommand> decisions) {
             durationTicks = Math.max(0, durationTicks);
             urgency = Double.isFinite(urgency) ? Math.max(0.0, Math.min(1.0, urgency)) : 0.5;
             reason = (reason != null && !reason.isBlank()) ? reason.trim() : "";
+            sequence = (sequence != null) ? List.copyOf(sequence) : List.of();
+            goalType = (goalType != null && !goalType.isBlank()) ? goalType.trim() : null;
+            blueprintId = (blueprintId != null && !blueprintId.isBlank()) ? blueprintId.trim() : null;
+        }
+
+        public BotCommand(
+                String botId,
+                StrategicState state,
+                Double targetX,
+                Double targetY,
+                Double targetZ,
+                String targetEntity,
+                String chatMessage,
+                int durationTicks,
+                double urgency,
+                String reason
+        ) {
+            this(botId,
+                    state,
+                    targetX,
+                    targetY,
+                    targetZ,
+                    targetEntity,
+                    chatMessage,
+                    durationTicks,
+                    urgency,
+                    reason,
+                    List.of(),
+                    null,
+                    null);
         }
 
         public BotCommand(
@@ -327,7 +447,10 @@ public record BatchDecisionResponse(List<BotCommand> decisions) {
                     chatMessage,
                     durationTicks,
                     urgency,
-                    reason);
+                    reason,
+                    List.of(),
+                    null,
+                    null);
         }
     }
 }

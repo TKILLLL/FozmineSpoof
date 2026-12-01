@@ -319,4 +319,29 @@ public class BukkitBotWorldAdapter implements BotWorldAdapter {
     public int getFoodLevel(Player bot) {
         return bot != null ? bot.getFoodLevel() : 20;
     }
+
+    @Override
+    public Material getBlockType(World world, int x, int y, int z) {
+        return BotWorldAdapter.super.getBlockType(world, x, y, z);
+    }
+
+    @Override
+    public boolean placeBlock(Player bot, int x, int y, int z, Material material) {
+        return BotWorldAdapter.super.placeBlock(bot, x, y, z, material);
+    }
+
+    @Override
+    public int collectNearbyDrops(Player bot, double radius) {
+        return BotWorldAdapter.super.collectNearbyDrops(bot, radius);
+    }
+
+    @Override
+    public void applyFallDamage(Player bot, double damage) {
+        BotWorldAdapter.super.applyFallDamage(bot, damage);
+    }
+
+    @Override
+    public boolean craftPlanksFromLogs(Player bot, int targetPlanks) {
+        return BotWorldAdapter.super.craftPlanksFromLogs(bot, targetPlanks);
+    }
 }

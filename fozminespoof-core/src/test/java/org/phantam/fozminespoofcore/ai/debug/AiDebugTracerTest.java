@@ -104,9 +104,9 @@ class AiDebugTracerTest {
     }
 
     @Test
-    @DisplayName("All 15 Category enum constants exist and truncate handles boundary lengths safely")
+    @DisplayName("All 16 Category enum constants exist and truncate handles boundary lengths safely")
     void testCategoriesAndTruncate() {
-        assertEquals(15, AiDebugTracer.Category.values().length);
+        assertEquals(16, AiDebugTracer.Category.values().length);
         assertEquals("", AiDebugTracer.truncate(null, 10));
         assertEquals("", AiDebugTracer.truncate("hello", 0));
         assertEquals("he", AiDebugTracer.truncate("hello", 2));

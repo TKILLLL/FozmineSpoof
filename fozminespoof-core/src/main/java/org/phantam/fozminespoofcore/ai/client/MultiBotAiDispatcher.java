@@ -893,7 +893,7 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
     private static String mapStateToWeightCategory(StrategicState state) {
         return switch (state) {
             case ATTACK -> "combat";
-            case MINE, GATHER -> "gather";
+            case MINE, GATHER, BUILD -> "gather";
             case WANDER, MOVE_TO, FOLLOW -> "wander";
             case SOCIALIZE, CHAT -> "socialize";
             case FLEE -> "flee";

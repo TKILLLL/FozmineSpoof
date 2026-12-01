@@ -142,6 +142,7 @@ class AiBehaviorConfigTest {
         assertEquals(1.0, config.getFleeWeight(), 1e-6);
         assertEquals(1.0, config.getIdleWeight(), 1e-6);
         assertEquals(1.2, config.getBehaviorWeight(StrategicState.WANDER), 1e-6);
+        assertEquals(1.0, config.getBehaviorWeight(StrategicState.BUILD), 1e-6);
 
         // chat-integration
         assertTrue(config.isAllowBehaviorChat());
@@ -181,10 +182,26 @@ class AiBehaviorConfigTest {
         assertEquals(0.215, config.getWalkSpeedBlocksPerTick(), 1e-6);
         assertEquals(0.28, config.getSprintSpeedBlocksPerTick(), 1e-6);
         assertFalse(config.isAllowBlockBreak());
+        assertTrue(config.isAllowBlockPlace());
         assertTrue(config.isAllowCombatDamage());
         assertFalse(config.isAllowCommands());
         assertEquals(List.of("/spawn", "/is", "/home"), config.getAllowedCommands());
         assertTrue(config.isAvoidBotworldGravity());
+
+        // planning
+        assertTrue(config.isPlanningEnabled());
+        assertTrue(config.isProactiveAutonomy());
+        assertEquals(3, config.getSequenceMinSteps());
+        assertEquals(6, config.getSequenceMaxSteps());
+        assertEquals("45-150", config.getSequenceDurationSeconds());
+        assertEquals(45.0, config.getSequenceDurationRange().getMin(), 1e-6);
+        assertEquals(150.0, config.getSequenceDurationRange().getMax(), 1e-6);
+        assertEquals(12, config.getMemoryLogSize());
+        assertTrue(config.isAllowBuilding());
+        assertTrue(config.isAllowSurvivalCrafting());
+        assertEquals(14, config.getBuildPlaceIntervalTicks());
+        assertEquals(20, config.getResourceScanRadius());
+
         assertTrue(config.collectDiagnostics().isEmpty());
     }
 
@@ -253,11 +270,22 @@ class AiBehaviorConfigTest {
                   motion-clip-ticks: 50
                 dispatcher:
                   flush-interval-ticks: 2
+                planning:
+                  sequence-min-steps: 0
+                  sequence-max-steps: 0
+                  memory-log-size: -5
+                  build-place-interval-ticks: 0
+                  resource-scan-radius: 1
                 """);
         config.reload();
         assertEquals(10000, config.getBankCapacity());
         assertEquals(20, config.getMotionClipTicks());
         assertEquals(10, config.getDispatcherFlushIntervalTicks());
+        assertEquals(1, config.getSequenceMinSteps());
+        assertEquals(1, config.getSequenceMaxSteps());
+        assertEquals(1, config.getMemoryLogSize());
+        assertEquals(1, config.getBuildPlaceIntervalTicks());
+        assertEquals(4, config.getResourceScanRadius());
     }
 
     @Test

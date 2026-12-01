@@ -277,7 +277,7 @@ public class BotMotionHumanizer {
                 }
                 swinging = (cursor.tickCounter % 12) == 0;
             }
-            case MINE -> {
+            case MINE, BUILD -> {
                 sneaking = rng.nextDouble() < 0.15;
                 swinging = (cursor.tickCounter % 4) == 0;
             }

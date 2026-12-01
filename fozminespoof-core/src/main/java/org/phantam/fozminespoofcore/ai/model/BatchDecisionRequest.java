@@ -57,7 +57,9 @@ public record BatchDecisionRequest(
             double z,
             String biome,
             String nearestEntityName,
-            String recentChatSnippet
+            String recentChatSnippet,
+            String recentActionLog,
+            String activeGoalSummary
     ) {
         public BotSnapshot {
             botId = (botId != null) ? botId.trim() : "";
@@ -75,6 +77,46 @@ public record BatchDecisionRequest(
             biome = (biome != null) ? biome.trim() : "";
             nearestEntityName = (nearestEntityName != null) ? nearestEntityName.trim() : "";
             recentChatSnippet = (recentChatSnippet != null) ? recentChatSnippet.trim() : "";
+            recentActionLog = (recentActionLog != null) ? recentActionLog.trim() : "";
+            activeGoalSummary = (activeGoalSummary != null) ? activeGoalSummary.trim() : "";
+        }
+
+        public BotSnapshot(
+                String botId,
+                String botName,
+                String personality,
+                String speakingStyle,
+                String equipmentSummary,
+                StrategicState currentState,
+                ReflexState activeReflex,
+                String triggerReason,
+                ContextVector context,
+                String world,
+                double x,
+                double y,
+                double z,
+                String biome,
+                String nearestEntityName,
+                String recentChatSnippet
+        ) {
+            this(botId,
+                    botName,
+                    personality,
+                    speakingStyle,
+                    equipmentSummary,
+                    currentState,
+                    activeReflex,
+                    triggerReason,
+                    context,
+                    world,
+                    x,
+                    y,
+                    z,
+                    biome,
+                    nearestEntityName,
+                    recentChatSnippet,
+                    "",
+                    "");
         }
 
         public BotSnapshot(
@@ -106,7 +148,9 @@ public record BatchDecisionRequest(
                     z,
                     biome,
                     nearestEntityName,
-                    recentChatSnippet);
+                    recentChatSnippet,
+                    "",
+                    "");
         }
 
         public BotSnapshot(
@@ -138,7 +182,9 @@ public record BatchDecisionRequest(
                     z,
                     biome,
                     nearestEntityName,
-                    recentChatSnippet);
+                    recentChatSnippet,
+                    "",
+                    "");
         }
     }
 }

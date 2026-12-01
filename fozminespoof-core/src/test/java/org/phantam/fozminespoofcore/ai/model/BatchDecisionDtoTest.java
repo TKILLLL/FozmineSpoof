@@ -89,6 +89,42 @@ class BatchDecisionDtoTest {
         assertEquals("chill diamond hunter", roundTripped.personality());
         assertEquals("lowercase casual gamer", roundTripped.speakingStyle());
         assertEquals("hand=IRON_SWORD, offhand=SHIELD, armor=IRON_CHESTPLATE", roundTripped.equipmentSummary());
+        assertEquals("", roundTripped.recentActionLog());
+        assertEquals("", roundTripped.activeGoalSummary());
+    }
+
+    @Test
+    @DisplayName("BotSnapshot 18-arg canonical constructor preserves recentActionLog and activeGoalSummary")
+    void testBotSnapshotMemoryAndGoalRoundTrip() {
+        ContextVector ctx = new ContextVector(0.9, 0.9, 0.5, 0.0, false, ContextVector.HeldItemCategory.TOOL);
+        BatchDecisionRequest.BotSnapshot snapshot = new BatchDecisionRequest.BotSnapshot(
+                "bot-mem-1",
+                "BuilderBob",
+                "meticulous cabin builder",
+                "short casual",
+                "hand=OAK_PLANKS",
+                StrategicState.BUILD,
+                ReflexState.NONE,
+                "SEQUENCE_COMPLETE",
+                ctx,
+                "world",
+                10.0,
+                64.0,
+                -5.0,
+                "FOREST",
+                "",
+                "",
+                "  GATHER(oak_log)->4x; BUILD(shelter)->ok  ",
+                "  BUILD_SHELTER:BUILDING 12/32 (38%)  "
+        );
+
+        BatchDecisionRequest decoded = BatchDecisionRequest.fromJson(
+                new BatchDecisionRequest(ServerBehaviorProfile.coldStartDefault(), 200L, "DAY", List.of(snapshot)).toJson()
+        );
+        BatchDecisionRequest.BotSnapshot roundTripped = decoded.bots().get(0);
+        assertEquals(StrategicState.BUILD, roundTripped.currentState());
+        assertEquals("GATHER(oak_log)->4x; BUILD(shelter)->ok", roundTripped.recentActionLog());
+        assertEquals("BUILD_SHELTER:BUILDING 12/32 (38%)", roundTripped.activeGoalSummary());
     }
 
     @Test

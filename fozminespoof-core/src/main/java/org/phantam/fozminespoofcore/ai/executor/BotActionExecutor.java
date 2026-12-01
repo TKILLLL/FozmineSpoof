@@ -493,6 +493,14 @@ public class BotActionExecutor implements DecisionApplier {
                     s.actionCompleted = false;
                 });
             }
+            case BUILD -> {
+                Location dest = resolveTargetLocation(botLoc, command);
+                BotExecutionContext.BotState state = getOrCreateState(bot.getUniqueId());
+                transitionAction(bot, state, StrategicState.BUILD, durationTicks, s -> {
+                    s.targetLocation = dest != null ? dest : botLoc;
+                    s.actionCompleted = false;
+                });
+            }
         }
     }
 

@@ -156,10 +156,23 @@ public class AiBehaviorConfig {
     private volatile double walkSpeedBlocksPerTick = 0.215;
     private volatile double sprintSpeedBlocksPerTick = 0.28;
     private volatile boolean allowBlockBreak = false;
+    private volatile boolean allowBlockPlace = true;
     private volatile boolean allowCombatDamage = true;
     private volatile boolean allowCommands = false;
     private volatile List<String> allowedCommands = List.of("/spawn", "/is", "/home");
     private volatile boolean avoidBotworldGravity = true;
+
+    // planning
+    private volatile boolean planningEnabled = true;
+    private volatile boolean proactiveAutonomy = true;
+    private volatile int sequenceMinSteps = 3;
+    private volatile int sequenceMaxSteps = 6;
+    private volatile String sequenceDurationSeconds = "45-150";
+    private volatile int memoryLogSize = 12;
+    private volatile boolean allowBuilding = true;
+    private volatile boolean allowSurvivalCrafting = true;
+    private volatile int buildPlaceIntervalTicks = 14;
+    private volatile int resourceScanRadius = 20;
 
     public AiBehaviorConfig(JavaPlugin plugin) {
         this(plugin, null);
@@ -317,6 +330,7 @@ public class AiBehaviorConfig {
             walkSpeedBlocksPerTick = sanitizePositive(config.getDouble("executor.walk-speed-blocks-per-tick", 0.215), 0.215);
             sprintSpeedBlocksPerTick = sanitizePositive(config.getDouble("executor.sprint-speed-blocks-per-tick", 0.28), 0.28);
             allowBlockBreak = config.getBoolean("executor.allow-block-break", false);
+            allowBlockPlace = config.getBoolean("executor.allow-block-place", true);
             allowCombatDamage = config.getBoolean("executor.allow-combat-damage", true);
             allowCommands = config.getBoolean("executor.allow-commands", false);
             List<String> loadedCommands = config.isList("executor.allowed-commands")
@@ -324,6 +338,18 @@ public class AiBehaviorConfig {
                     : List.of("/spawn", "/is", "/home");
             allowedCommands = sanitizeStringList(loadedCommands);
             avoidBotworldGravity = config.getBoolean("executor.avoid-botworld-gravity", true);
+
+            // planning
+            planningEnabled = config.getBoolean("planning.enabled", true);
+            proactiveAutonomy = config.getBoolean("planning.proactive-autonomy", true);
+            sequenceMinSteps = Math.max(1, config.getInt("planning.sequence-min-steps", 3));
+            sequenceMaxSteps = Math.max(sequenceMinSteps, config.getInt("planning.sequence-max-steps", 6));
+            sequenceDurationSeconds = trimOrDefault(config.getString("planning.sequence-duration-seconds", "45-150"), "45-150");
+            memoryLogSize = Math.max(1, config.getInt("planning.memory-log-size", 12));
+            allowBuilding = config.getBoolean("planning.allow-building", true);
+            allowSurvivalCrafting = config.getBoolean("planning.allow-survival-crafting", true);
+            buildPlaceIntervalTicks = Math.max(1, config.getInt("planning.build-place-interval-ticks", 14));
+            resourceScanRadius = Math.max(4, config.getInt("planning.resource-scan-radius", 20));
 
             AiDebugTracer.trace(AiDebugTracer.Category.CONFIG, logger,
                     "AiBehaviorConfig reloaded from %s (enabled=%s, provider=%s, model=%s, hasKey=%s, rpm=%d, concurrent=%d, bankCapacity=%d, clipTicks=%d)",
@@ -629,7 +655,7 @@ public class AiBehaviorConfig {
         }
         return switch (state) {
             case ATTACK -> combatWeight;
-            case MINE, GATHER -> gatherWeight;
+            case MINE, GATHER, BUILD -> gatherWeight;
             case WANDER, MOVE_TO, FOLLOW -> wanderWeight;
             case SOCIALIZE, CHAT -> socializeWeight;
             case FLEE -> fleeWeight;
@@ -680,8 +706,21 @@ public class AiBehaviorConfig {
     public double getWalkSpeedBlocksPerTick() { return walkSpeedBlocksPerTick; }
     public double getSprintSpeedBlocksPerTick() { return sprintSpeedBlocksPerTick; }
     public boolean isAllowBlockBreak() { return allowBlockBreak; }
+    public boolean isAllowBlockPlace() { return allowBlockPlace; }
     public boolean isAllowCombatDamage() { return allowCombatDamage; }
     public boolean isAllowCommands() { return allowCommands; }
     public List<String> getAllowedCommands() { return allowedCommands; }
     public boolean isAvoidBotworldGravity() { return avoidBotworldGravity; }
+
+    public boolean isPlanningEnabled() { return planningEnabled; }
+    public boolean isProactiveAutonomy() { return proactiveAutonomy; }
+    public int getSequenceMinSteps() { return sequenceMinSteps; }
+    public int getSequenceMaxSteps() { return sequenceMaxSteps; }
+    public String getSequenceDurationSeconds() { return sequenceDurationSeconds; }
+    public Range getSequenceDurationRange() { return Range.parse(sequenceDurationSeconds, 45.0, 150.0); }
+    public int getMemoryLogSize() { return memoryLogSize; }
+    public boolean isAllowBuilding() { return allowBuilding; }
+    public boolean isAllowSurvivalCrafting() { return allowSurvivalCrafting; }
+    public int getBuildPlaceIntervalTicks() { return buildPlaceIntervalTicks; }
+    public int getResourceScanRadius() { return resourceScanRadius; }
 }
