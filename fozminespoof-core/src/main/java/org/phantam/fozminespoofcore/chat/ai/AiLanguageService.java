@@ -16,6 +16,27 @@ import java.util.logging.Logger;
  */
 public class AiLanguageService {
 
+    public enum ResolutionConfidence {
+        FIXED,
+        EXPLICIT_SWITCH,
+        HIGH_INCOMING,
+        CONTEXT_FALLBACK,
+        DEFAULT_FALLBACK
+    }
+
+    public record LanguageResolution(String language, ResolutionConfidence confidence) {
+        public LanguageResolution {
+            language = normalizeLangCode(language);
+            confidence = (confidence != null) ? confidence : ResolutionConfidence.DEFAULT_FALLBACK;
+        }
+
+        public boolean shouldForceTranslate() {
+            return confidence == ResolutionConfidence.FIXED
+                    || confidence == ResolutionConfidence.EXPLICIT_SWITCH
+                    || confidence == ResolutionConfidence.HIGH_INCOMING;
+        }
+    }
+
     private static final String DEFAULT_LANG = "en";
 
     private final Supplier<ChatConfig> chatConfigSupplier;
@@ -42,11 +63,19 @@ public class AiLanguageService {
      * Resolves the target ISO language code for a reply based on {@link ChatConfig#getTranslationTarget()}:
      * <ul>
      *   <li>Fixed ISO code (e.g. {@code "vi"}, {@code "en"}, {@code "es"}): always returns that fixed ISO code.</li>
-     *   <li>{@code "auto"} or {@code "none"}: infers from {@code incomingMessage}, then {@code recentContextLanguage},
-     *       then {@link ChatConfig#getFallbackLanguage()} (default {@code "en"}).</li>
+     *   <li>{@code "auto"} or {@code "none"}: checks explicit language switch requests, then infers from
+     *       {@code incomingMessage}, then {@code recentContextLanguage}, then {@link ChatConfig#getFallbackLanguage()}
+     *       (default {@code "en"}).</li>
      * </ul>
      */
     public String resolveTargetLanguage(String incomingMessage, String recentContextLanguage) {
+        return resolveTargetLanguageDetailed(incomingMessage, recentContextLanguage).language();
+    }
+
+    /**
+     * Resolves the target ISO language code together with its {@link ResolutionConfidence}.
+     */
+    public LanguageResolution resolveTargetLanguageDetailed(String incomingMessage, String recentContextLanguage) {
         ChatConfig chatConfig = chatConfigSupplier.get();
         String fallback = resolveFallbackLanguage(chatConfig);
 
@@ -55,27 +84,34 @@ public class AiLanguageService {
             if (!fixed.isEmpty()) {
                 AiDebugTracer.trace(AiDebugTracer.Category.LANG, logger,
                         "Resolved fixed targetLang=%s", fixed);
-                return fixed;
+                return new LanguageResolution(fixed, ResolutionConfidence.FIXED);
             }
+        }
+
+        String explicitSwitch = ServerContextTracker.detectExplicitLanguageSwitch(incomingMessage);
+        if (!explicitSwitch.isEmpty()) {
+            AiDebugTracer.trace(AiDebugTracer.Category.LANG, logger,
+                    "Resolved auto targetLang=%s from explicit language switch", explicitSwitch);
+            return new LanguageResolution(explicitSwitch, ResolutionConfidence.EXPLICIT_SWITCH);
         }
 
         String detected = ServerContextTracker.inferLanguage(incomingMessage);
         if (!detected.isEmpty()) {
             AiDebugTracer.trace(AiDebugTracer.Category.LANG, logger,
                     "Resolved auto targetLang=%s from incoming message", detected);
-            return detected;
+            return new LanguageResolution(detected, ResolutionConfidence.HIGH_INCOMING);
         }
 
         String recent = normalizeLangCode(recentContextLanguage);
         if (!recent.isEmpty() && !"auto".equals(recent) && !"none".equals(recent)) {
             AiDebugTracer.trace(AiDebugTracer.Category.LANG, logger,
                     "Resolved auto targetLang=%s from recent context", recent);
-            return recent;
+            return new LanguageResolution(recent, ResolutionConfidence.CONTEXT_FALLBACK);
         }
 
         AiDebugTracer.trace(AiDebugTracer.Category.LANG, logger,
                 "Resolved fallback targetLang=%s", fallback);
-        return fallback;
+        return new LanguageResolution(fallback, ResolutionConfidence.DEFAULT_FALLBACK);
     }
 
     /**
@@ -117,6 +153,35 @@ public class AiLanguageService {
             case "de" -> "Use casual German gamer slang (e.g., lol, digga, erz, nh).";
             default -> "Use casual gamer phrasing natural to language '" + code + "' without mixing English catchphrases.";
         };
+    }
+
+    /**
+     * Confidence-aware output language verification. Skips back-translation when {@code resolution}
+     * is an auto-fallback ({@link ResolutionConfidence#CONTEXT_FALLBACK} or {@link ResolutionConfidence#DEFAULT_FALLBACK}),
+     * trusting the LLM's own language detection/output.
+     */
+    public String ensureTargetLanguage(String reply, LanguageResolution resolution) {
+        if (reply == null || reply.isBlank()) {
+            return "";
+        }
+        if (resolution == null) {
+            return reply;
+        }
+        if (!resolution.shouldForceTranslate()) {
+            ChatConfig chatConfig = chatConfigSupplier.get();
+            if (chatConfig != null && chatConfig.isTranslationDisabled()) {
+                return reply;
+            }
+            String hintLang = normalizeLangCode(resolution.language());
+            String inferredReply = ServerContextTracker.inferLanguage(reply);
+            if (!inferredReply.isEmpty() && !Objects.equals(inferredReply, hintLang)) {
+                AiDebugTracer.trace(AiDebugTracer.Category.LANG, logger,
+                        "Skipped back-translation in auto-fallback mode (confidence=%s, inferredReply=%s, hintLang=%s)",
+                        resolution.confidence(), inferredReply, hintLang);
+            }
+            return reply;
+        }
+        return ensureTargetLanguage(reply, resolution.language());
     }
 
     /**

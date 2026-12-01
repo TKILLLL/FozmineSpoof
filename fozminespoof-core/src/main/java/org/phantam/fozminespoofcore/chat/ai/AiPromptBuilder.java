@@ -17,6 +17,13 @@ public class AiPromptBuilder {
             + "NEVER paste English catchphrases (like 'deadass', 'ngl', 'smh', 'oof') verbatim into non-English sentences, "
             + "and avoid writing entire replies in ALL CAPS.";
 
+    public static final String PERSONA_BALANCE_DIRECTIVE =
+            "Treat your personality vibe as subtle background temperament, NOT a script or catchphrase to repeat. "
+            + "Prioritize answering what the player just said directly. Do NOT bring up your job/hobby (e.g. building, mining, farming) in every reply, especially if already mentioned in recent messages.";
+
+    public static final String AUTO_LANGUAGE_FALLBACK_NOTE =
+            "Match the player's actual language if clearly identifiable (including unaccented Vietnamese or local slang).";
+
     public static final String ZERO_AI_SLOP_RULES = """
             - ZERO robotic assistant greetings ("How can I help", "Sure!", "Certainly!", "Of course!").
             - ZERO Markdown (**bold**, *italic*, backticks), bullet lists, numbered lists, or em-dashes.
@@ -41,6 +48,29 @@ public class AiPromptBuilder {
     public String buildPlayerToAiSystemPrompt(String botName, String senderName, String targetLang,
                                               String langHint, boolean isHelpMode, boolean isPrivateMsg,
                                               String liveServerContext, List<String> recentBotLines) {
+        return buildPlayerToAiSystemPrompt(
+                botName, senderName, targetLang, false, langHint,
+                isHelpMode, isPrivateMsg, liveServerContext, recentBotLines);
+    }
+
+    /**
+     * Confidence-aware overload for {@code CHAT_PLAYER}, {@code CHAT_PM}, or {@code CHAT_HELP}.
+     */
+    public String buildPlayerToAiSystemPrompt(String botName, String senderName,
+                                              AiLanguageService.LanguageResolution resolution,
+                                              String langHint, boolean isHelpMode, boolean isPrivateMsg,
+                                              String liveServerContext, List<String> recentBotLines) {
+        String targetLang = (resolution != null && !resolution.language().isBlank()) ? resolution.language() : "en";
+        boolean isAutoFallback = (resolution != null && !resolution.shouldForceTranslate());
+        return buildPlayerToAiSystemPrompt(
+                botName, senderName, targetLang, isAutoFallback, langHint,
+                isHelpMode, isPrivateMsg, liveServerContext, recentBotLines);
+    }
+
+    private String buildPlayerToAiSystemPrompt(String botName, String senderName, String targetLang,
+                                               boolean isAutoFallback, String langHint, boolean isHelpMode,
+                                               boolean isPrivateMsg, String liveServerContext,
+                                               List<String> recentBotLines) {
         String safeBot = (botName != null) ? botName : "";
         String safeSender = (senderName != null) ? senderName : "";
         String safeTargetLang = (targetLang != null && !targetLang.isBlank()) ? targetLang : "en";
@@ -50,7 +80,7 @@ public class AiPromptBuilder {
 
         if (isHelpMode) {
             return buildHelpSystemPrompt(safeBot, safeSender, safeTargetLang, safeLangHint,
-                    langDirective, isPrivateMsg, liveContext);
+                    langDirective, isAutoFallback, isPrivateMsg, liveContext);
         }
 
         AiPersonalityManager.BotProfile profile = (personalityManager != null)
@@ -89,9 +119,15 @@ public class AiPromptBuilder {
             sb.append("\n\n[SERVER FACTS (use naturally in casual gamer tone if asked about the server)]\n").append(kb);
         }
 
+        sb.append("\n\n[PERSONA & REPLY FOCUS]\n")
+                .append("- ").append(PERSONA_BALANCE_DIRECTIVE);
+
         sb.append("\n\n[LANGUAGE & 0% AI STYLE]\n")
-                .append("- ").append(langDirective).append('\n')
-                .append("- ").append(NATURAL_STYLE_DIRECTIVE).append('\n')
+                .append("- ").append(langDirective).append('\n');
+        if (isAutoFallback) {
+            sb.append("- ").append(AUTO_LANGUAGE_FALLBACK_NOTE).append('\n');
+        }
+        sb.append("- ").append(NATURAL_STYLE_DIRECTIVE).append('\n')
                 .append(ZERO_AI_SLOP_RULES);
 
         appendRecentBotLinesGuard(sb, recentBotLines);
@@ -99,8 +135,8 @@ public class AiPromptBuilder {
     }
 
     private String buildHelpSystemPrompt(String botName, String senderName, String targetLang,
-                                         String langHint, String langDirective, boolean isPrivateMsg,
-                                         String liveContext) {
+                                         String langHint, String langDirective, boolean isAutoFallback,
+                                         boolean isPrivateMsg, String liveContext) {
         String helpTemplate = (aiConfig != null && aiConfig.getAiHelpServerPrompt() != null)
                 ? aiConfig.getAiHelpServerPrompt() : "";
         String fullKb = (aiConfig != null) ? aiConfig.getFormattedServerKnowledgeBase() : "";
@@ -115,8 +151,11 @@ public class AiPromptBuilder {
         StringBuilder sb = new StringBuilder(rendered);
         sb.append("\n\n[LANGUAGE & FORMAT ENFORCEMENT]\n")
                 .append("- Channel: ").append(isPrivateMsg ? "Private /msg" : "Public support reply").append('\n')
-                .append("- ").append(langDirective).append('\n')
-                .append("- No Markdown formatting, no bullet lists, no em-dashes, no robotic filler openers.");
+                .append("- ").append(langDirective).append('\n');
+        if (isAutoFallback) {
+            sb.append("- ").append(AUTO_LANGUAGE_FALLBACK_NOTE).append('\n');
+        }
+        sb.append("- No Markdown formatting, no bullet lists, no em-dashes, no robotic filler openers.");
         return sb.toString();
     }
 
@@ -127,6 +166,29 @@ public class AiPromptBuilder {
                                                String targetLang, String langHint,
                                                int minDelaySec, int maxDelaySec,
                                                String liveServerContext, List<String> recentBotLines) {
+        return buildGeneralChatSystemPrompt(
+                senderName, selectedBots, targetLang, false, langHint,
+                minDelaySec, maxDelaySec, liveServerContext, recentBotLines);
+    }
+
+    /**
+     * Confidence-aware overload for {@code CHAT_GENERAL}.
+     */
+    public String buildGeneralChatSystemPrompt(String senderName, List<String> selectedBots,
+                                               AiLanguageService.LanguageResolution resolution,
+                                               String langHint, int minDelaySec, int maxDelaySec,
+                                               String liveServerContext, List<String> recentBotLines) {
+        String targetLang = (resolution != null && !resolution.language().isBlank()) ? resolution.language() : "en";
+        boolean isAutoFallback = (resolution != null && !resolution.shouldForceTranslate());
+        return buildGeneralChatSystemPrompt(
+                senderName, selectedBots, targetLang, isAutoFallback, langHint,
+                minDelaySec, maxDelaySec, liveServerContext, recentBotLines);
+    }
+
+    private String buildGeneralChatSystemPrompt(String senderName, List<String> selectedBots,
+                                                String targetLang, boolean isAutoFallback, String langHint,
+                                                int minDelaySec, int maxDelaySec,
+                                                String liveServerContext, List<String> recentBotLines) {
         String safeTargetLang = (targetLang != null && !targetLang.isBlank()) ? targetLang : "en";
         String safeLangHint = resolveEffectiveSlangHint(safeTargetLang, langHint);
         String langDirective = resolveLanguageDirective(safeTargetLang);
@@ -164,12 +226,16 @@ public class AiPromptBuilder {
         sb.append("\n[LANGUAGE MANDATE]\n")
                 .append("- Reply ONLY to [CURRENT PLAYER MESSAGE TO REPLY TO NOW] in target language: ")
                 .append(safeTargetLang).append(".\n")
-                .append("- ").append(langDirective).append('\n')
-                .append("- Style hint: ").append(safeLangHint).append('\n')
+                .append("- ").append(langDirective).append('\n');
+        if (isAutoFallback) {
+            sb.append("- ").append(AUTO_LANGUAGE_FALLBACK_NOTE).append('\n');
+        }
+        sb.append("- Style hint: ").append(safeLangHint).append('\n')
                 .append("- ").append(NATURAL_STYLE_DIRECTIVE).append('\n')
                 .append("\n[RULES]\n")
                 .append("- Focus strictly on [CURRENT PLAYER MESSAGE TO REPLY TO NOW] from ").append(senderName)
                 .append(" — do NOT reply to older messages or unrelated topics from [BACKGROUND CHAT CONTEXT — DO NOT answer old topics].\n")
+                .append("- ").append(PERSONA_BALANCE_DIRECTIVE).append('\n')
                 .append("- 1 to ").append(selectedBots.size())
                 .append(" short authentic Minecraft chat lines (3-14 words each). Never admit being AI/bots.\n")
                 .append(ZERO_AI_SLOP_RULES).append('\n')
@@ -236,6 +302,7 @@ public class AiPromptBuilder {
                 .append("- Write exactly ").append(lineCount)
                 .append(" short, natural back-and-forth public chat lines among ONLY the participants listed above.\n")
                 .append("- Start a FRESH conversation about this topic — do NOT repeat recent chat topics (like villager trading) unless directly reacting to a real player or brand-new advancement/death event!\n")
+                .append("- ").append(PERSONA_BALANCE_DIRECTIVE).append('\n')
                 .append("- Each line should be 3-14 words, casual gamer typing, alternating speakers naturally (never two lines in a row from the same speaker).\n")
                 .append(ZERO_AI_SLOP_RULES).append('\n')
                 .append("- Never admit being AI/bots. Never start lines with '/' or Minecraft color codes.\n");

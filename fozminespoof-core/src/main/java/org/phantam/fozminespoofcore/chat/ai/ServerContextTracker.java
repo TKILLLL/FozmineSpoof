@@ -53,6 +53,22 @@ public class ServerContextTracker {
     private static final Pattern SPANISH_SPECIFIC_PATTERN = Pattern.compile("[ñÑ¿¡]");
     private static final Pattern GERMAN_SPECIFIC_PATTERN = Pattern.compile("[ßäöüÄÖÜ]");
 
+    private static final Pattern EXPLICIT_VI_SWITCH_PATTERN = Pattern.compile(
+            "(?:^|\\s)(?:tieng\\s+viet+|tieng\\s+vit|(?:noi|chat|rep|tra\\s+loi|dung|nhap|viet)\\s+tv|vietnamese)(?:$|\\s)"
+    );
+    private static final Pattern EXPLICIT_EN_SWITCH_PATTERN = Pattern.compile(
+            "(?:^|\\s)(?:tieng\\s+anh|(?:speak|talk|use|chat|reply|in)\\s+english|english\\s+(?:please|pls|only))(?:$|\\s)"
+    );
+    private static final Pattern EXPLICIT_ES_SWITCH_PATTERN = Pattern.compile(
+            "(?:^|\\s)(?:tieng\\s+tay\\s+ban\\s+nha|(?:speak|talk|use|chat|reply|in)\\s+spanish|spanish\\s+(?:please|pls|only)|(?:habla|en)\\s+espanol)(?:$|\\s)"
+    );
+    private static final Pattern EXPLICIT_ZH_SWITCH_PATTERN = Pattern.compile(
+            "(?:^|\\s)(?:tieng\\s+(?:trung|hoa)|(?:speak|talk|use|chat|reply|in)\\s+chinese|chinese\\s+(?:please|pls|only))(?:$|\\s)"
+    );
+    private static final Pattern EXPLICIT_DE_SWITCH_PATTERN = Pattern.compile(
+            "(?:^|\\s)(?:tieng\\s+duc|(?:speak|talk|use|chat|reply|in)\\s+german|german\\s+(?:please|pls|only)|(?:sprich|auf)\\s+deutsch)(?:$|\\s)"
+    );
+
     // Unambiguously Vietnamese unaccented words (never collide with normal English Minecraft chat).
     private static final Set<String> VIETNAMESE_UNACCENTED_KEYWORDS = Set.of(
             "sao", "khong", "khum", "hok", "lam", "dau", "cho", "hoi", "huong",
@@ -62,7 +78,8 @@ public class ServerContextTracker {
             "choi", "cua", "kia", "luon", "chua", "biet", "khac", "khg", "ko",
             "moi", "hom", "vcl", "vl", "vkl", "ae", "mn", "mng", "thoi", "thay",
             "nhung", "cung", "nua", "bua", "chac", "toan", "ranh", "ngon",
-            "phai", "kiem", "cuu", "muon", "xai", "chuc", "roi", "thi"
+            "phai", "kiem", "cuu", "muon", "xai", "chuc", "roi", "thi",
+            "tieng", "viet", "viett", "ngu", "vui"
     );
 
     // Multi-word unaccented Vietnamese gaming/chat bigrams & phrases (matched on word boundaries).
@@ -70,6 +87,7 @@ public class ServerContextTracker {
             "co ai", "ai co", "ai mua", "ai ban", "ai biet", "ai di", "ai trade", "ai cho", "ai giup", "ai ranh",
             "o dau", "o day", "o kia", "la ai", "la gi", "la sao", "the nao", "nhu nao", "lam sao",
             "ong oi", "bro oi", "ban oi", "anh oi", "em oi", "cho tui", "cho toi", "cho minh", "cho hoi", "xin hoi",
+            "cam on", "noi gi", "noi di", "noi chuyen", "noi that",
             "ban len", "mua len", "ban do", "mua do", "co ban", "co mua", "co len", "co dc", "co ko", "co k", "co khong",
             "dc ko", "dc k", "dc khong", "duoc k", "duoc ko", "duoc khong", "ko co", "k co", "khong co",
             "khong dc", "ko dc", "k dc",
@@ -290,7 +308,8 @@ public class ServerContextTracker {
             recentChat.addLast(new ChatEntry(safeSender, isBot, sanitized, now));
 
             if (!isBot) {
-                String detected = inferLanguage(sanitized);
+                String explicitSwitch = detectExplicitLanguageSwitch(sanitized);
+                String detected = !explicitSwitch.isEmpty() ? explicitSwitch : inferLanguage(sanitized);
                 if (!detected.isEmpty()) {
                     this.inferredLanguage = detected;
                 }
@@ -473,6 +492,46 @@ public class ServerContextTracker {
             cleaned = cleaned.substring(0, maxLength).trim();
         }
         return cleaned;
+    }
+
+    /**
+     * Detects when a player explicitly requests switching the conversation language
+     * (e.g. {@code "noi tieng viett di"}, {@code "noi tv"}, {@code "speak english"}, {@code "tieng anh"}).
+     * Returns {@code "vi"}, {@code "en"}, {@code "es"}, {@code "zh"}, {@code "de"}, or {@code ""}.
+     */
+    public static String detectExplicitLanguageSwitch(String text) {
+        if (text == null || text.isBlank()) {
+            return "";
+        }
+        String trimmed = text.trim();
+        if (trimmed.equals("中文") || trimmed.contains("说中文") || trimmed.contains("讲中文")
+                || trimmed.contains("用中文") || trimmed.contains("说汉语") || trimmed.contains("用汉语")) {
+            return "zh";
+        }
+
+        String cleaned = StringUtils.cleanMessage(trimmed);
+        if (cleaned.isEmpty()) {
+            return "";
+        }
+
+        if (EXPLICIT_VI_SWITCH_PATTERN.matcher(cleaned).find()) {
+            return "vi";
+        }
+        if (EXPLICIT_EN_SWITCH_PATTERN.matcher(cleaned).find() || "english".equals(cleaned)) {
+            return "en";
+        }
+        if (EXPLICIT_ES_SWITCH_PATTERN.matcher(cleaned).find()
+                || "spanish".equals(cleaned) || "espanol".equals(cleaned)) {
+            return "es";
+        }
+        if (EXPLICIT_ZH_SWITCH_PATTERN.matcher(cleaned).find() || "chinese".equals(cleaned)) {
+            return "zh";
+        }
+        if (EXPLICIT_DE_SWITCH_PATTERN.matcher(cleaned).find()
+                || "german".equals(cleaned) || "deutsch".equals(cleaned)) {
+            return "de";
+        }
+        return "";
     }
 
     static String inferLanguage(String text) {

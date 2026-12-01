@@ -205,4 +205,115 @@ class AiChatProcessorLanguageAndDebugTest {
             logger.removeHandler(handler);
         }
     }
+
+    @Test
+    @DisplayName("Auto-mode preserves Vietnamese LLM replies on explicit switch & context fallback, includes persona balance rule, and resolves AI-LANG once in dispatchBehaviorChat")
+    void testAutoFallbackPreservationPersonaBalanceAndSingleBehaviorResolution() {
+        Logger logger = Logger.getLogger("AiAutoFallbackTest-" + UUID.randomUUID());
+        logger.setUseParentHandlers(false);
+        List<String> logs = new ArrayList<>();
+        Handler handler = new Handler() {
+            @Override
+            public void publish(LogRecord record) {
+                if (record != null && record.getMessage() != null) {
+                    logs.add(record.getMessage());
+                }
+            }
+            @Override public void flush() {}
+            @Override public void close() {}
+        };
+        logger.addHandler(handler);
+
+        boolean prevDebug = DebugLogger.isDebugEnabled();
+        DebugLogger.setDebugEnabled(true);
+
+        YamlConfiguration autoYaml = new YamlConfiguration();
+        autoYaml.set("chat-system.translation-target", "auto");
+        autoYaml.set("chat-system.fallback-language", "en");
+        autoYaml.set("chat-system.translation-provider", "google");
+        ChatConfig autoConfig = new ChatConfig(autoYaml);
+
+        TranslatorService translator = mock(TranslatorService.class);
+        when(translator.translate(anyString(), anyString(), anyString(), anyString()))
+                .thenReturn("back-translated-should-not-happen");
+
+        AiLanguageService languageService = new AiLanguageService(autoConfig, translator, logger);
+
+        FozmineSpoofCore plugin = mock(FozmineSpoofCore.class);
+        when(plugin.isEnabled()).thenReturn(true);
+        when(plugin.getLogger()).thenReturn(logger);
+
+        FakePlayerManager fpm = mock(FakePlayerManager.class);
+        when(plugin.getFakePlayerManager()).thenReturn(fpm);
+
+        ServerContextTracker tracker = new ServerContextTracker(plugin, System::currentTimeMillis);
+        tracker.recordChat("T_KILL", false, "hello everyone");
+        assertEquals("en", tracker.getSnapshot().inferredLanguage());
+
+        Player sender = mock(Player.class);
+        when(sender.getUniqueId()).thenReturn(UUID.randomUUID());
+        when(sender.getName()).thenReturn("T_KILL");
+        when(sender.isOnline()).thenReturn(true);
+
+        Player bot = mock(Player.class);
+        when(bot.getUniqueId()).thenReturn(UUID.randomUUID());
+        when(bot.getName()).thenReturn("Bes_");
+        when(bot.isOnline()).thenReturn(true);
+        when(fpm.isBotOnline("Bes_")).thenReturn(true);
+        when(fpm.getOnlineBotEntity("Bes_")).thenReturn(bot);
+
+        AiPersonalityManager pm = new AiPersonalityManager(
+                null, logger, List.of("chill builder"), List.of("never uses any capital letters"));
+        AiProviderService provider = mock(AiProviderService.class);
+        when(provider.fetchAiResponseAsync(any(), any(), any(), eq("noi tieng viett di")))
+                .thenReturn(CompletableFuture.completedFuture("ok minh noi tieng viet ne nha"));
+        when(provider.fetchAiResponseAsync(any(), any(), any(), eq("haha")))
+                .thenReturn(CompletableFuture.completedFuture("vui qua di thoi ban oi"));
+
+        AiConfig aiConfig = mockActiveAiConfig();
+        AiChatProcessor processor = new AiChatProcessor(
+                plugin, aiConfig, pm, provider, null, tracker, languageService, null, false);
+
+        try (MockedStatic<Bukkit> bukkitMock = Mockito.mockStatic(Bukkit.class)) {
+            BukkitScheduler scheduler = mock(BukkitScheduler.class);
+            bukkitMock.when(Bukkit::getScheduler).thenReturn(scheduler);
+            when(scheduler.runTaskLater(eq(plugin), any(Runnable.class), anyLong())).thenAnswer(inv -> {
+                Runnable r = inv.getArgument(1);
+                r.run();
+                return null;
+            });
+
+            // 1. Explicit switch "noi tieng viett di" overrides prior "en" context -> preserves Vietnamese
+            processor.processPlayerToAiChatAsync(sender, bot, "noi tieng viett di", false, false);
+            bukkitMock.verify(() -> Bukkit.broadcastMessage(contains("ok minh noi tieng viet ne nha")), times(1));
+
+            // 2. Ambiguous "haha" under CONTEXT_FALLBACK("en") preserves Vietnamese LLM output without back-translation
+            processor.processPlayerToAiChatAsync(sender, bot, "haha", false, false);
+            bukkitMock.verify(() -> Bukkit.broadcastMessage(contains("vui qua di thoi ban oi")), times(1));
+            verifyNoInteractions(translator);
+            assertTrue(logs.stream().anyMatch(m -> m.contains("Skipped back-translation in auto-fallback mode")));
+
+            // 3. Prompt builder via processor includes anti-hobby-repetition directive
+            String directPrompt = processor.buildPlayerToAiSystemPrompt(
+                    "Bes_", "T_KILL",
+                    new AiLanguageService.LanguageResolution("en", AiLanguageService.ResolutionConfidence.CONTEXT_FALLBACK),
+                    "", false, false);
+            assertTrue(directPrompt.contains("Do NOT bring up your job/hobby"));
+            assertTrue(directPrompt.contains(AiPromptBuilder.AUTO_LANGUAGE_FALLBACK_NOTE));
+
+            // 4. dispatchBehaviorChat emits only ONE [AI-LANG] resolution trace and does not back-translate
+            logs.clear();
+            assertTrue(processor.dispatchBehaviorChat(bot, "dang dao khoang ne"));
+            long langResolveLogs = logs.stream()
+                    .filter(m -> m.contains("[AI-LANG]") && m.contains("Resolved"))
+                    .count();
+            assertEquals(1L, langResolveLogs, "dispatchBehaviorChat must resolve target language only once");
+            bukkitMock.verify(() -> Bukkit.broadcastMessage(contains("dang dao khoang ne")), times(1));
+            verifyNoInteractions(translator);
+        } finally {
+            processor.shutdown();
+            DebugLogger.setDebugEnabled(prevDebug);
+            logger.removeHandler(handler);
+        }
+    }
 }

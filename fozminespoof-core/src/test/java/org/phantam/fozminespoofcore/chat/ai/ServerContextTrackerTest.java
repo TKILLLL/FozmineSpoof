@@ -233,8 +233,25 @@ class ServerContextTrackerTest {
         assertEquals("vi", ServerContextTracker.inferLanguage("lag qua di mat"));
         assertEquals("vi", ServerContextTracker.inferLanguage("bro o dau v"));
         assertEquals("vi", ServerContextTracker.inferLanguage("lam gi nua thi lam"));
+        assertEquals("vi", ServerContextTracker.inferLanguage("m bi ngu a"));
+        assertEquals("vi", ServerContextTracker.inferLanguage("noi tieng viett di"));
+        assertEquals("vi", ServerContextTracker.inferLanguage("co ai ko"));
+        assertEquals("vi", ServerContextTracker.inferLanguage("lam gi v"));
+        assertEquals("vi", ServerContextTracker.inferLanguage("di dau v"));
+        assertEquals("vi", ServerContextTracker.inferLanguage("sao vay"));
+        assertEquals("vi", ServerContextTracker.inferLanguage("o dau v"));
+        assertEquals("vi", ServerContextTracker.inferLanguage("cho hoi"));
+        assertEquals("vi", ServerContextTracker.inferLanguage("chao mn"));
+        assertEquals("vi", ServerContextTracker.inferLanguage("xin chao"));
+        assertEquals("vi", ServerContextTracker.inferLanguage("cam on"));
+        assertEquals("vi", ServerContextTracker.inferLanguage("vui qua"));
 
         // English sentences (including words like "ban", "dang", "dc") must NOT trigger Vietnamese
+        assertEquals("en", ServerContextTracker.inferLanguage("hello"));
+        assertEquals("en", ServerContextTracker.inferLanguage("nah that good"));
+        assertEquals("en", ServerContextTracker.inferLanguage("haha that fun"));
+        assertEquals("en", ServerContextTracker.inferLanguage("how to get diamonds"));
+        assertNotEquals("vi", ServerContextTracker.inferLanguage("im fine"));
         assertEquals("en", ServerContextTracker.inferLanguage("please ban this hacker"));
         assertEquals("en", ServerContextTracker.inferLanguage("he got a ban from the admin"));
         assertEquals("en", ServerContextTracker.inferLanguage("can anyone help me find diamonds"));
@@ -251,6 +268,35 @@ class ServerContextTrackerTest {
         assertEquals("vi", tracker.getSnapshot().inferredLanguage());
         tracker.recordChat("T_KILL", false, "haha");
         assertEquals("vi", tracker.getSnapshot().inferredLanguage());
+    }
+
+    @Test
+    @DisplayName("detectExplicitLanguageSwitch detects explicit language requests without false positives")
+    void testDetectExplicitLanguageSwitch() {
+        assertEquals("vi", ServerContextTracker.detectExplicitLanguageSwitch("noi tieng viet"));
+        assertEquals("vi", ServerContextTracker.detectExplicitLanguageSwitch("noi tieng viett di"));
+        assertEquals("vi", ServerContextTracker.detectExplicitLanguageSwitch("tieng viett"));
+        assertEquals("vi", ServerContextTracker.detectExplicitLanguageSwitch("vietnamese"));
+        assertEquals("vi", ServerContextTracker.detectExplicitLanguageSwitch("noi tv di"));
+
+        assertEquals("en", ServerContextTracker.detectExplicitLanguageSwitch("speak english"));
+        assertEquals("en", ServerContextTracker.detectExplicitLanguageSwitch("tieng anh"));
+        assertEquals("en", ServerContextTracker.detectExplicitLanguageSwitch("english please"));
+
+        assertEquals("es", ServerContextTracker.detectExplicitLanguageSwitch("habla espanol"));
+        assertEquals("zh", ServerContextTracker.detectExplicitLanguageSwitch("说中文"));
+        assertEquals("de", ServerContextTracker.detectExplicitLanguageSwitch("auf deutsch"));
+
+        assertEquals("", ServerContextTracker.detectExplicitLanguageSwitch("m bi ngu a"));
+        assertEquals("", ServerContextTracker.detectExplicitLanguageSwitch("hello how are you"));
+        assertEquals("", ServerContextTracker.detectExplicitLanguageSwitch("watch tv tonight"));
+
+        tracker.recordChat("T_KILL", false, "hello everyone");
+        assertEquals("en", tracker.getSnapshot().inferredLanguage());
+        tracker.recordChat("T_KILL", false, "noi tieng viett di");
+        assertEquals("vi", tracker.getSnapshot().inferredLanguage());
+        tracker.recordChat("T_KILL", false, "speak english");
+        assertEquals("en", tracker.getSnapshot().inferredLanguage());
     }
 
     @Test

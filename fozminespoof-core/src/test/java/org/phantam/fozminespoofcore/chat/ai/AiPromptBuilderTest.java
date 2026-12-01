@@ -48,6 +48,17 @@ class AiPromptBuilderTest {
         assertTrue(playerPrompt.contains("ZERO robotic assistant greetings"));
         assertTrue(playerPrompt.contains("ZERO Markdown"));
         assertTrue(playerPrompt.contains("ai di mine k"));
+        assertTrue(playerPrompt.contains(AiPromptBuilder.PERSONA_BALANCE_DIRECTIVE));
+        assertTrue(playerPrompt.contains("Do NOT bring up your job/hobby"));
+        assertFalse(playerPrompt.contains(AiPromptBuilder.AUTO_LANGUAGE_FALLBACK_NOTE));
+
+        // 1b. CHAT_PLAYER with auto-fallback confidence includes player-language matching note
+        String fallbackPlayerPrompt = builder.buildPlayerToAiSystemPrompt(
+                "SteveBot", "RealPlayer",
+                new AiLanguageService.LanguageResolution("en", AiLanguageService.ResolutionConfidence.CONTEXT_FALLBACK),
+                "", false, false, "World: world", List.of());
+        assertTrue(fallbackPlayerPrompt.contains(AiPromptBuilder.PERSONA_BALANCE_DIRECTIVE));
+        assertTrue(fallbackPlayerPrompt.contains(AiPromptBuilder.AUTO_LANGUAGE_FALLBACK_NOTE));
 
         // 2. CHAT_PM
         String pmPrompt = builder.buildPlayerToAiSystemPrompt(
@@ -74,6 +85,13 @@ class AiPromptBuilderTest {
         assertTrue(generalPrompt.contains("Vietnamese"));
         assertTrue(generalPrompt.contains("tui dang dao kim cuong"));
         assertTrue(generalPrompt.contains("3-14 words"));
+        assertTrue(generalPrompt.contains(AiPromptBuilder.PERSONA_BALANCE_DIRECTIVE));
+
+        String fallbackGeneralPrompt = builder.buildGeneralChatSystemPrompt(
+                "RealPlayer", List.of("SteveBot", "AlexBot"),
+                new AiLanguageService.LanguageResolution("en", AiLanguageService.ResolutionConfidence.DEFAULT_FALLBACK),
+                "", 2, 5, "World: world", List.of());
+        assertTrue(fallbackGeneralPrompt.contains(AiPromptBuilder.AUTO_LANGUAGE_FALLBACK_NOTE));
 
         // 5. CHAT_BOT2BOT
         String bot2botPrompt = builder.buildAiToAiDirectorPrompt(
@@ -83,5 +101,6 @@ class AiPromptBuilderTest {
         assertTrue(bot2botPrompt.contains("Start a FRESH conversation about this topic"));
         assertTrue(bot2botPrompt.contains("Vietnamese"));
         assertTrue(bot2botPrompt.contains("never two lines in a row from the same speaker"));
+        assertTrue(bot2botPrompt.contains(AiPromptBuilder.PERSONA_BALANCE_DIRECTIVE));
     }
 }

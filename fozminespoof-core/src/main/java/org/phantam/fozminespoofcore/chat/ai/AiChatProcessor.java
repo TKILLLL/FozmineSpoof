@@ -522,8 +522,9 @@ public class AiChatProcessor {
             String recentLang = (tracker != null && tracker.getSnapshot() != null)
                     ? tracker.getSnapshot().inferredLanguage()
                     : "";
-            String targetLang = languageService.resolveTargetLanguage(null, recentLang);
-            String enforced = languageService.ensureTargetLanguage(safe, targetLang);
+            AiLanguageService.LanguageResolution resolution =
+                    languageService.resolveTargetLanguageDetailed(null, recentLang);
+            String enforced = languageService.ensureTargetLanguage(safe, resolution);
             if (enforced != null && !enforced.isBlank()) {
                 safe = sanitizeForPublicBotChat(enforced);
             }
@@ -699,10 +700,11 @@ public class AiChatProcessor {
             session = createFreshSession(senderUuid, botNameLower, now);
         }
 
-        String targetLang = resolveLanguage(cleanedUserPrompt);
+        AiLanguageService.LanguageResolution langResolution = resolveLanguageDetailed(cleanedUserPrompt);
+        String targetLang = langResolution.language();
         AiDebugTracer.trace(AiDebugTracer.Category.LANG, logger,
-                "mode=%s bot=%s sender=%s resolved targetLang=%s",
-                category.name(), botName, sender.getName(), targetLang);
+                "mode=%s bot=%s sender=%s resolved targetLang=%s (confidence=%s)",
+                category.name(), botName, sender.getName(), targetLang, langResolution.confidence());
 
         List<AiProviderService.ChatMessage> history = getCompressedHistory(session);
         AiTrafficController trafficController = getTrafficController();
@@ -748,7 +750,7 @@ public class AiChatProcessor {
             AiPersonalityManager.BotProfile profile = getPersonaProfile(bot.getUniqueId(), botName);
             String langHint = aiConfig.getLanguageHint(targetLang);
             String systemPrompt = buildPlayerToAiSystemPrompt(
-                    botName, sender.getName(), targetLang, langHint, isHelpMode, isPrivateMsg);
+                    botName, sender.getName(), langResolution, langHint, isHelpMode, isPrivateMsg);
 
             AiDebugTracer.trace(category, logger,
                     "Submitting request bot=%s sender=%s persona=[%s] style=[%s] targetLang=%s promptSummary='%s'",
@@ -760,13 +762,13 @@ public class AiChatProcessor {
 
             final ConversationSession currentSession = session;
             final String finalSystemPrompt = systemPrompt;
-            final String finalTargetLang = targetLang;
+            final AiLanguageService.LanguageResolution finalLangResolution = langResolution;
             final String finalSpeakingStyle = (profile != null) ? profile.speakingStyle() : "";
             final String finalHelpCacheKey = helpCacheKey;
 
             Supplier<CompletableFuture<?>> asyncWork = () -> executePlayerChatProviderCall(
                     sender, botName, sessionKey, currentSession, finalSystemPrompt, history,
-                    cleanedUserPrompt, isHelpMode, isPrivateMsg, finalTargetLang, finalSpeakingStyle, finalHelpCacheKey
+                    cleanedUserPrompt, isHelpMode, isPrivateMsg, finalLangResolution, finalSpeakingStyle, finalHelpCacheKey
             );
 
             if (trafficController != null) {
@@ -818,11 +820,22 @@ public class AiChatProcessor {
                 isHelpMode ? Collections.emptyList() : antiRepetitionMemory.getRecentGlobalLines(5));
     }
 
+    String buildPlayerToAiSystemPrompt(String botName, String senderName,
+                                       AiLanguageService.LanguageResolution resolution,
+                                       String langHint, boolean isHelpMode, boolean isPrivateMsg) {
+        return promptBuilder.buildPlayerToAiSystemPrompt(
+                botName, senderName, resolution, langHint, isHelpMode, isPrivateMsg,
+                formatLiveServerContext(),
+                isHelpMode ? Collections.emptyList() : antiRepetitionMemory.getRecentGlobalLines(5));
+    }
+
     private CompletableFuture<?> executePlayerChatProviderCall(
             Player sender, String botName, String sessionKey, ConversationSession currentSession,
             String systemPrompt, List<AiProviderService.ChatMessage> history, String cleanedUserPrompt,
-            boolean isHelpMode, boolean isPrivateMsg, String targetLang, String speakingStyle, String helpCacheKey) {
+            boolean isHelpMode, boolean isPrivateMsg, AiLanguageService.LanguageResolution langResolution,
+            String speakingStyle, String helpCacheKey) {
         AiDebugTracer.Category category = resolveChatCategory(isHelpMode, isPrivateMsg);
+        String targetLang = (langResolution != null) ? langResolution.language() : "";
         if (!plugin.isEnabled() || !sender.isOnline() || resolveLiveBot(botName) == null) {
             inFlightRequests.remove(sessionKey);
             return CompletableFuture.completedFuture(null);
@@ -852,7 +865,7 @@ public class AiChatProcessor {
 
                         String sanitized = sanResult.text();
                         String finalReply = enforceLanguageOnSanitized(
-                                sanitized, targetLang, botName, speakingStyle, isHelpMode, category);
+                                sanitized, langResolution, botName, speakingStyle, isHelpMode, category);
                         if (finalReply == null || finalReply.isBlank()) {
                             return;
                         }
@@ -1007,10 +1020,11 @@ public class AiChatProcessor {
 
         boolean dispatched = false;
         try {
-            String targetLang = resolveLanguage(combinedMessage);
+            AiLanguageService.LanguageResolution langResolution = resolveLanguageDetailed(combinedMessage);
+            String targetLang = langResolution.language();
             AiDebugTracer.trace(AiDebugTracer.Category.LANG, logger,
-                    "mode=CHAT_GENERAL sender=%s bots=%s resolved targetLang=%s",
-                    sender.getName(), selectedBots, targetLang);
+                    "mode=CHAT_GENERAL sender=%s bots=%s resolved targetLang=%s (confidence=%s)",
+                    sender.getName(), selectedBots, targetLang, langResolution.confidence());
 
             String langHint = aiConfig.getLanguageHint(targetLang);
             Range staggerRange = aiConfig.getGeneralChatStaggerDelay();
@@ -1020,7 +1034,7 @@ public class AiChatProcessor {
             int minDelay = Math.max(1, (int) Math.floor(staggerRange.getMin()));
             int maxDelay = Math.max(minDelay, (int) Math.ceil(staggerRange.getMax()));
 
-            String systemPrompt = buildGeneralChatSystemPrompt(sender.getName(), selectedBots, targetLang, langHint, minDelay, maxDelay);
+            String systemPrompt = buildGeneralChatSystemPrompt(sender.getName(), selectedBots, langResolution, langHint, minDelay, maxDelay);
             String userPrompt = buildGeneralChatUserPrompt(sender.getName(), combinedMessage);
 
             AiDebugTracer.trace(AiDebugTracer.Category.CHAT_GENERAL, logger,
@@ -1030,7 +1044,7 @@ public class AiChatProcessor {
             UUID senderUuid = sender.getUniqueId();
             final int finalMinDelay = minDelay;
             final int finalMaxDelay = maxDelay;
-            final String finalTargetLang = targetLang;
+            final AiLanguageService.LanguageResolution finalLangResolution = langResolution;
 
             Supplier<CompletableFuture<?>> asyncWork = () -> {
                 if (!plugin.isEnabled() || !sender.isOnline()) {
@@ -1049,7 +1063,7 @@ public class AiChatProcessor {
                                 }
                                 int maxLines = Math.min(lines.size(), selectedBots.size());
                                 List<ScriptedLine> readyLines = prepareValidatedScriptedLines(
-                                        lines.subList(0, maxLines), finalTargetLang, AiDebugTracer.Category.CHAT_GENERAL);
+                                        lines.subList(0, maxLines), finalLangResolution, AiDebugTracer.Category.CHAT_GENERAL);
                                 if (!readyLines.isEmpty()) {
                                     scheduleGeneralChatReplies(sender, senderUuid, combinedMessage, readyLines);
                                 }
@@ -1140,6 +1154,14 @@ public class AiChatProcessor {
                                         int minDelaySec, int maxDelaySec) {
         return promptBuilder.buildGeneralChatSystemPrompt(
                 senderName, selectedBots, detectedLang, langHint, minDelaySec, maxDelaySec,
+                formatLiveServerContext(), antiRepetitionMemory.getRecentGlobalLines(5));
+    }
+
+    String buildGeneralChatSystemPrompt(String senderName, List<String> selectedBots,
+                                        AiLanguageService.LanguageResolution resolution, String langHint,
+                                        int minDelaySec, int maxDelaySec) {
+        return promptBuilder.buildGeneralChatSystemPrompt(
+                senderName, selectedBots, resolution, langHint, minDelaySec, maxDelaySec,
                 formatLiveServerContext(), antiRepetitionMemory.getRecentGlobalLines(5));
     }
 
@@ -1254,9 +1276,11 @@ public class AiChatProcessor {
 
             ServerContextTracker tracker = getContextTracker();
             ServerContextTracker.ServerContextSnapshot snapshot = (tracker != null) ? tracker.getSnapshot() : null;
-            String targetLang = resolveAmbientLanguage(snapshot);
+            AiLanguageService.LanguageResolution langResolution = resolveAmbientLanguageDetailed(snapshot);
+            String targetLang = langResolution.language();
             AiDebugTracer.trace(AiDebugTracer.Category.LANG, logger,
-                    "mode=CHAT_BOT2BOT bots=%s resolved targetLang=%s", groupBots, targetLang);
+                    "mode=CHAT_BOT2BOT bots=%s resolved targetLang=%s (confidence=%s)",
+                    groupBots, targetLang, langResolution.confidence());
 
             String langHint = aiConfig.getLanguageHint(targetLang);
             String contextBlock = (aiConfig.isAiToAiContextAware() && tracker != null && snapshot != null)
@@ -1272,7 +1296,7 @@ public class AiChatProcessor {
             final int finalMinDelay = minDelay;
             final int finalMaxDelay = maxDelay;
             final int finalMaxLines = Math.max(lineCount + 2, 6);
-            final String finalTargetLang = targetLang;
+            final AiLanguageService.LanguageResolution finalLangResolution = langResolution;
 
             Supplier<CompletableFuture<?>> asyncWork = () -> {
                 if (!plugin.isEnabled() || !aiConfig.isEnabled() || !aiConfig.isAiToAiEnabled() || !aiConfig.isInActiveHours()) {
@@ -1294,7 +1318,7 @@ public class AiChatProcessor {
                                         ? lines.subList(0, finalMaxLines)
                                         : lines;
                                 List<ScriptedLine> readyLines = prepareValidatedScriptedLines(
-                                        bounded, finalTargetLang, AiDebugTracer.Category.CHAT_BOT2BOT);
+                                        bounded, finalLangResolution, AiDebugTracer.Category.CHAT_BOT2BOT);
                                 if (readyLines.isEmpty()) {
                                     releaseAiToAiGroup(groupLower);
                                     return;
@@ -1390,9 +1414,19 @@ public class AiChatProcessor {
     List<ScriptedLine> prepareValidatedScriptedLines(List<ScriptedLine> rawLines,
                                                      String targetLang,
                                                      AiDebugTracer.Category category) {
+        AiLanguageService.LanguageResolution resolution = (targetLang != null && !targetLang.isBlank())
+                ? new AiLanguageService.LanguageResolution(targetLang, AiLanguageService.ResolutionConfidence.FIXED)
+                : null;
+        return prepareValidatedScriptedLines(rawLines, resolution, category);
+    }
+
+    List<ScriptedLine> prepareValidatedScriptedLines(List<ScriptedLine> rawLines,
+                                                     AiLanguageService.LanguageResolution resolution,
+                                                     AiDebugTracer.Category category) {
         if (rawLines == null || rawLines.isEmpty()) {
             return Collections.emptyList();
         }
+        String targetLang = (resolution != null) ? resolution.language() : "";
         List<ScriptedLine> validated = new ArrayList<>(rawLines.size());
         for (ScriptedLine line : rawLines) {
             if (line == null || line.botName() == null || line.message() == null) {
@@ -1411,7 +1445,7 @@ public class AiChatProcessor {
             }
 
             String enforced = enforceLanguageOnSanitized(
-                    san.text(), targetLang, line.botName(), style, false, category);
+                    san.text(), resolution, line.botName(), style, false, category);
             String publicSafe = sanitizeForPublicBotChat(enforced);
             if (publicSafe == null || publicSafe.isBlank()) {
                 continue;
@@ -1435,23 +1469,23 @@ public class AiChatProcessor {
         return validated;
     }
 
-    private String enforceLanguageOnSanitized(String sanitized, String targetLang,
+    private String enforceLanguageOnSanitized(String sanitized, AiLanguageService.LanguageResolution resolution,
                                               String botName, String speakingStyle,
                                               boolean isHelpMode, AiDebugTracer.Category category) {
         if (sanitized == null || sanitized.isBlank()) {
             return null;
         }
-        if (languageService == null || targetLang == null || targetLang.isBlank()) {
+        if (languageService == null || resolution == null || resolution.language().isBlank()) {
             return sanitized;
         }
-        String ensured = languageService.ensureTargetLanguage(sanitized, targetLang);
+        String ensured = languageService.ensureTargetLanguage(sanitized, resolution);
         if (ensured == null || ensured.isBlank()) {
             return sanitized;
         }
         if (!ensured.equals(sanitized)) {
             AiDebugTracer.trace(AiDebugTracer.Category.LANG, logger,
                     "mode=%s bot=%s enforced targetLang=%s '%s' -> '%s'",
-                    category.name(), botName, targetLang,
+                    category.name(), botName, resolution.language(),
                     AiDebugTracer.truncate(sanitized, 50), AiDebugTracer.truncate(ensured, 50));
             String reSanitized = outputSanitizer.sanitizeOutput(ensured, aiConfig, botName, speakingStyle, isHelpMode);
             return (reSanitized != null && !reSanitized.isBlank()) ? reSanitized : ensured;
@@ -1533,10 +1567,14 @@ public class AiChatProcessor {
     }
 
     String resolveAmbientLanguage(ServerContextTracker.ServerContextSnapshot snapshot) {
+        return resolveAmbientLanguageDetailed(snapshot).language();
+    }
+
+    AiLanguageService.LanguageResolution resolveAmbientLanguageDetailed(ServerContextTracker.ServerContextSnapshot snapshot) {
         String recentContextLang = (snapshot != null && snapshot.inferredLanguage() != null)
                 ? snapshot.inferredLanguage()
                 : "";
-        return languageService.resolveTargetLanguage("", recentContextLang);
+        return languageService.resolveTargetLanguageDetailed("", recentContextLang);
     }
 
     private List<String> collectEligibleOnlineBots(Player spatialAnchor) {
@@ -1733,12 +1771,16 @@ public class AiChatProcessor {
     }
 
     String resolveLanguage(String text) {
+        return resolveLanguageDetailed(text).language();
+    }
+
+    AiLanguageService.LanguageResolution resolveLanguageDetailed(String text) {
         ServerContextTracker tracker = getContextTracker();
         ServerContextTracker.ServerContextSnapshot snapshot = (tracker != null) ? tracker.getSnapshot() : null;
         String recentContextLang = (snapshot != null && snapshot.inferredLanguage() != null)
                 ? snapshot.inferredLanguage()
                 : "";
-        return languageService.resolveTargetLanguage(text, recentContextLang);
+        return languageService.resolveTargetLanguageDetailed(text, recentContextLang);
     }
 
     static String cleanBotMention(String message, String botName, String tagPrefix) {

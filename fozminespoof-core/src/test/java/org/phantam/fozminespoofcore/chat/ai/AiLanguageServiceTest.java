@@ -101,4 +101,73 @@ class AiLanguageServiceTest {
         assertEquals("anyone want to mine", disabledService.ensureTargetLanguage("anyone want to mine", "vi"));
         verifyNoMoreInteractions(translator);
     }
+
+    @Test
+    @DisplayName("Confidence-aware resolution classifies FIXED/EXPLICIT_SWITCH/HIGH_INCOMING/CONTEXT_FALLBACK/DEFAULT_FALLBACK and skips auto-fallback back-translation")
+    void testConfidenceAwareResolutionAndSkipAutoBackTranslation() {
+        YamlConfiguration autoYaml = new YamlConfiguration();
+        autoYaml.set("chat-system.translation-target", "auto");
+        autoYaml.set("chat-system.fallback-language", "en");
+        autoYaml.set("chat-system.translation-provider", "google");
+        ChatConfig autoConfig = new ChatConfig(autoYaml);
+
+        TranslatorService translator = mock(TranslatorService.class);
+        when(translator.translate(anyString(), eq("en"), eq("google"), eq("")))
+                .thenReturn("are you stupid");
+        when(translator.translate(anyString(), eq("vi"), eq("google"), eq("")))
+                .thenReturn("chao ban nhe");
+
+        AiLanguageService autoService = new AiLanguageService(autoConfig, translator, newSilentLogger());
+
+        // EXPLICIT_SWITCH overrides prior "en" context
+        AiLanguageService.LanguageResolution explicitSwitch =
+                autoService.resolveTargetLanguageDetailed("noi tieng viett di", "en");
+        assertEquals("vi", explicitSwitch.language());
+        assertEquals(AiLanguageService.ResolutionConfidence.EXPLICIT_SWITCH, explicitSwitch.confidence());
+        assertTrue(explicitSwitch.shouldForceTranslate());
+        assertEquals("toi noi tieng viet ne", autoService.ensureTargetLanguage("toi noi tieng viet ne", explicitSwitch));
+        verifyNoInteractions(translator);
+
+        // HIGH_INCOMING enforces translation if LLM output mismatches
+        AiLanguageService.LanguageResolution highIncoming =
+                autoService.resolveTargetLanguageDetailed("m bi ngu a", "en");
+        assertEquals("vi", highIncoming.language());
+        assertEquals(AiLanguageService.ResolutionConfidence.HIGH_INCOMING, highIncoming.confidence());
+        assertTrue(highIncoming.shouldForceTranslate());
+        assertEquals("chao ban nhe", autoService.ensureTargetLanguage("hello there my friend", highIncoming));
+        verify(translator, times(1)).translate("hello there my friend", "vi", "google", "");
+
+        // CONTEXT_FALLBACK trusts LLM output and NEVER back-translates Vietnamese reply to English
+        AiLanguageService.LanguageResolution contextFallback =
+                autoService.resolveTargetLanguageDetailed("haha", "en");
+        assertEquals("en", contextFallback.language());
+        assertEquals(AiLanguageService.ResolutionConfidence.CONTEXT_FALLBACK, contextFallback.confidence());
+        assertFalse(contextFallback.shouldForceTranslate());
+        String vnReply = "tinh tao lam nha ban";
+        assertEquals(vnReply, autoService.ensureTargetLanguage(vnReply, contextFallback));
+        verifyNoMoreInteractions(translator);
+
+        // DEFAULT_FALLBACK also skips back-translation
+        AiLanguageService.LanguageResolution defaultFallback =
+                autoService.resolveTargetLanguageDetailed("gg", "");
+        assertEquals("en", defaultFallback.language());
+        assertEquals(AiLanguageService.ResolutionConfidence.DEFAULT_FALLBACK, defaultFallback.confidence());
+        assertFalse(defaultFallback.shouldForceTranslate());
+        assertEquals(vnReply, autoService.ensureTargetLanguage(vnReply, defaultFallback));
+        verifyNoMoreInteractions(translator);
+
+        // FIXED forces translation even for ambiguous input
+        YamlConfiguration fixedYaml = new YamlConfiguration();
+        fixedYaml.set("chat-system.translation-target", "en");
+        fixedYaml.set("chat-system.fallback-language", "en");
+        fixedYaml.set("chat-system.translation-provider", "google");
+        AiLanguageService fixedService = new AiLanguageService(new ChatConfig(fixedYaml), translator, newSilentLogger());
+        AiLanguageService.LanguageResolution fixedRes =
+                fixedService.resolveTargetLanguageDetailed("noi tieng viett di", "vi");
+        assertEquals("en", fixedRes.language());
+        assertEquals(AiLanguageService.ResolutionConfidence.FIXED, fixedRes.confidence());
+        assertTrue(fixedRes.shouldForceTranslate());
+        assertEquals("are you stupid", fixedService.ensureTargetLanguage("m bi ngu a", fixedRes));
+        verify(translator, times(1)).translate("m bi ngu a", "en", "google", "");
+    }
 }
