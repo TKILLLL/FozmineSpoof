@@ -2,8 +2,13 @@ package org.phantam.fozminespoofcore.ai;
 
 import org.bukkit.Bukkit;
 import org.bukkit.World;
+import org.bukkit.block.Block;
 import org.bukkit.entity.Player;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
 import org.bukkit.event.HandlerList;
+import org.bukkit.event.Listener;
+import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.scheduler.BukkitTask;
 import org.phantam.fozminespoofapi.FozminespoofApi;
 import org.phantam.fozminespoofapi.model.FakePlayerData;
@@ -24,6 +29,7 @@ import org.phantam.fozminespoofcore.ai.model.ContextVector;
 import org.phantam.fozminespoofcore.ai.model.ServerBehaviorProfile;
 import org.phantam.fozminespoofcore.ai.model.StrategicState;
 import org.phantam.fozminespoofcore.ai.perception.BotPerceptionService;
+import org.phantam.fozminespoofcore.ai.plan.BotPlanController;
 import org.phantam.fozminespoofcore.ai.world.BotSurvivalLifecycleHandler;
 import org.phantam.fozminespoofcore.ai.world.BotWorldDistributor;
 import org.phantam.fozminespoofcore.ai.world.LoadedChunkSafeLocator;
@@ -82,7 +88,9 @@ public class AiBehaviorManager {
     private final AiPersonalityManager personalityManager;
     private final AiLanguageService languageService;
     private final AiChatProcessor aiChatProcessor;
+    private final BotPlanController planController;
     private final Supplier<Collection<Player>> onlineBotsSupplier;
+    private final Listener collaborativeBuildListener = new CollaboratorBuildListener();
     private final ConcurrentHashMap<UUID, String> cachedLiveSituations = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, Long> lastSituationRefreshTick = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, UUID> cachedBotIdsByName = new ConcurrentHashMap<>();
@@ -91,6 +99,7 @@ public class AiBehaviorManager {
     private volatile boolean started = false;
     private volatile boolean reflexListenerRegistered = false;
     private volatile boolean survivalListenerRegistered = false;
+    private volatile boolean collaborativeListenerRegistered = false;
     private volatile BukkitTask tickTask;
     private long situationTickCounter = 0L;
 
@@ -144,6 +153,7 @@ public class AiBehaviorManager {
         this.personalityManager = plugin.getAiPersonalityManager();
         this.languageService = plugin.getAiLanguageService();
         this.aiChatProcessor = plugin.getAiChatProcessor();
+        this.planController = new BotPlanController(this.config, this.logger);
         this.onlineBotsSupplier = () -> collectOnlineBots(plugin.getFakePlayerManager());
         this.runtimeEnabled = this.config.isEnabled();
 
@@ -162,7 +172,7 @@ public class AiBehaviorManager {
                       BotReflexMonitor reflexMonitor,
                       Supplier<Collection<Player>> onlineBotsSupplier) {
         this(plugin, config, bank, collector, apiClient, learner, dispatcher, humanizer, executor, reflexMonitor,
-                null, null, null, null, null, null, null, onlineBotsSupplier);
+                null, null, null, null, null, null, null, null, onlineBotsSupplier);
     }
 
     AiBehaviorManager(FozmineSpoofCore plugin,
@@ -182,6 +192,30 @@ public class AiBehaviorManager {
                       AiPersonalityManager personalityManager,
                       AiLanguageService languageService,
                       AiChatProcessor aiChatProcessor,
+                      Supplier<Collection<Player>> onlineBotsSupplier) {
+        this(plugin, config, bank, collector, apiClient, learner, dispatcher, humanizer, executor, reflexMonitor,
+                safeLocator, placementQueue, worldDistributor, survivalLifecycleHandler,
+                personalityManager, languageService, aiChatProcessor, null, onlineBotsSupplier);
+    }
+
+    AiBehaviorManager(FozmineSpoofCore plugin,
+                      AiBehaviorConfig config,
+                      LocalBehaviorBank bank,
+                      PlayerBehaviorCollector collector,
+                      AiApiClient apiClient,
+                      ProfileLearnerService learner,
+                      MultiBotAiDispatcher dispatcher,
+                      BotMotionHumanizer humanizer,
+                      BotActionExecutor executor,
+                      BotReflexMonitor reflexMonitor,
+                      LoadedChunkSafeLocator safeLocator,
+                      StaggeredWorldPlacementQueue placementQueue,
+                      BotWorldDistributor worldDistributor,
+                      BotSurvivalLifecycleHandler survivalLifecycleHandler,
+                      AiPersonalityManager personalityManager,
+                      AiLanguageService languageService,
+                      AiChatProcessor aiChatProcessor,
+                      BotPlanController planController,
                       Supplier<Collection<Player>> onlineBotsSupplier) {
         this.plugin = plugin;
         this.logger = plugin != null ? plugin.getLogger() : Logger.getLogger(AiBehaviorManager.class.getName());
@@ -230,12 +264,17 @@ public class AiBehaviorManager {
         this.aiChatProcessor = (aiChatProcessor != null)
                 ? aiChatProcessor
                 : (plugin != null ? plugin.getAiChatProcessor() : null);
+        this.planController = (planController != null)
+                ? planController
+                : new BotPlanController(this.config, this.logger);
         this.runtimeEnabled = config.isEnabled();
 
         wirePersonaAndChatIntegration();
     }
 
     private void wirePersonaAndChatIntegration() {
+        this.executor.setPlanController(this.planController);
+        this.dispatcher.setPlanController(this.planController);
         this.dispatcher.setActiveBotsSupplier(this::getOnlineActiveBots);
         if (this.personalityManager != null) {
             this.dispatcher.setPersonaProvider(this::resolvePersonaInfo);
@@ -274,6 +313,10 @@ public class AiBehaviorManager {
             if (!survivalListenerRegistered) {
                 Bukkit.getPluginManager().registerEvents(survivalLifecycleHandler, plugin);
                 survivalListenerRegistered = true;
+            }
+            if (!collaborativeListenerRegistered) {
+                Bukkit.getPluginManager().registerEvents(collaborativeBuildListener, plugin);
+                collaborativeListenerRegistered = true;
             }
             long reflexInterval = Math.max(1L, config.getReflexIntervalTicks());
             tickTask = Bukkit.getScheduler().runTaskTimer(plugin, this::tickActiveBots, 1L, reflexInterval);
@@ -388,6 +431,7 @@ public class AiBehaviorManager {
         executor.clearAll();
         reflexMonitor.clearAll();
         humanizer.clear();
+        planController.clear();
         clearCachedSituations();
 
         try {
@@ -422,6 +466,7 @@ public class AiBehaviorManager {
         executor.removeBot(botId);
         reflexMonitor.removeBot(botId);
         humanizer.removeBot(botId);
+        planController.removeBot(botId);
         worldDistributor.onBotDespawn(botId);
         survivalLifecycleHandler.onBotDespawn(botId);
     }
@@ -545,6 +590,7 @@ public class AiBehaviorManager {
         executor.clearAll();
         reflexMonitor.clearAll();
         humanizer.clear();
+        planController.clear();
         clearCachedSituations();
         if (returnBotsToBotWorld) {
             returnBotsToBotWorldSafely();
@@ -578,6 +624,13 @@ public class AiBehaviorManager {
             } catch (Exception ignored) {
             }
             survivalListenerRegistered = false;
+        }
+        if (collaborativeListenerRegistered) {
+            try {
+                HandlerList.unregisterAll(collaborativeBuildListener);
+            } catch (Exception ignored) {
+            }
+            collaborativeListenerRegistered = false;
         }
     }
 
@@ -765,6 +818,63 @@ public class AiBehaviorManager {
         executor.removeBot(botId);
         reflexMonitor.removeBot(botId);
         humanizer.removeBot(botId);
+        planController.removeBot(botId);
+    }
+
+    public void onCollaboratorBlockPlace(BlockPlaceEvent event) {
+        if (!runtimeEnabled || !started || event == null) {
+            return;
+        }
+        Player player = event.getPlayer();
+        Block block = event.getBlockPlaced();
+        if (player == null || block == null || block.getWorld() == null) {
+            return;
+        }
+        if (isActiveBotUuid(player.getUniqueId()) || isBotEntity(player)) {
+            return;
+        }
+        String worldName = block.getWorld().getName();
+        boolean matched = planController.onCollaboratorBlockPlaced(
+                worldName,
+                block.getX(),
+                block.getY(),
+                block.getZ(),
+                block.getType(),
+                player.getName()
+        );
+        if (matched) {
+            AiDebugTracer.trace(AiDebugTracer.Category.PLAN, logger,
+                    "Credited collaborator %s placing %s at (%d,%d,%d) in %s",
+                    player.getName(), block.getType().name(),
+                    block.getX(), block.getY(), block.getZ(), worldName);
+        }
+    }
+
+    private boolean isBotEntity(Player player) {
+        if (player == null) {
+            return false;
+        }
+        if (isActiveBotUuid(player.getUniqueId()) || player.hasMetadata("NPC")) {
+            return true;
+        }
+        if (plugin != null) {
+            FozminespoofApi bridge = plugin.getBridge();
+            if (bridge != null && player.getUniqueId() != null && bridge.isFakePlayer(player.getUniqueId())) {
+                return true;
+            }
+            FakePlayerManager fpm = plugin.getFakePlayerManager();
+            if (fpm != null && player.getName() != null && fpm.isBotOnline(player.getName())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    final class CollaboratorBuildListener implements Listener {
+        @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+        public void onCollaboratorBlockPlace(BlockPlaceEvent event) {
+            AiBehaviorManager.this.onCollaboratorBlockPlace(event);
+        }
     }
 
     private static BotSurvivalLifecycleHandler.MortalModeController createBridgeMortalController(FozmineSpoofCore plugin) {
@@ -872,5 +982,6 @@ public class AiBehaviorManager {
     public BotWorldDistributor getWorldDistributor() { return worldDistributor; }
     public StaggeredWorldPlacementQueue getPlacementQueue() { return placementQueue; }
     public BotSurvivalLifecycleHandler getSurvivalLifecycleHandler() { return survivalLifecycleHandler; }
+    public BotPlanController getPlanController() { return planController; }
     public BotEquipmentManager getEquipmentManager() { return executor.getEquipmentManager(); }
 }

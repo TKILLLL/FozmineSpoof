@@ -25,6 +25,9 @@ import org.phantam.fozminespoofcore.ai.model.ContextVector;
 import org.phantam.fozminespoofcore.ai.model.ReflexState;
 import org.phantam.fozminespoofcore.ai.model.ServerBehaviorProfile;
 import org.phantam.fozminespoofcore.ai.model.StrategicState;
+import org.phantam.fozminespoofcore.ai.plan.BotGoalPlan;
+import org.phantam.fozminespoofcore.ai.plan.BotPlanController;
+import org.phantam.fozminespoofcore.ai.plan.GoalType;
 import org.phantam.fozminespoofcore.ai.world.BotWorldDistributor;
 import org.phantam.fozminespoofcore.ai.world.StaggeredWorldPlacementQueue;
 import org.phantam.fozminespoofcore.chat.ai.AiPersonalityManager;
@@ -254,5 +257,69 @@ class AiDebugCommandTest {
         assertEquals(List.of("status", "state", "summon", "save"), command.tabComplete(admin, new String[]{"ai", "s"}));
         assertEquals(List.of("AlexBot"), command.tabComplete(admin, new String[]{"ai", "state", "al"}));
         assertEquals(List.of("on"), command.tabComplete(admin, new String[]{"ai", "toggle", "o"}).subList(0, 1));
+    }
+
+    @Test
+    @DisplayName("state prints vertical physics, active/none goal, queued steps, and episodic memory")
+    void testStateDisplaysPhysicsGoalSequenceAndMemory() {
+        UUID botId = UUID.randomUUID();
+        World survival = mock(World.class);
+        when(survival.getName()).thenReturn("survival");
+        Player bot = mock(Player.class);
+        when(bot.getUniqueId()).thenReturn(botId);
+        when(bot.getName()).thenReturn("BuilderBot");
+        when(bot.isOnline()).thenReturn(true);
+        when(bot.getWorld()).thenReturn(survival);
+        when(bot.getLocation()).thenReturn(new Location(survival, 4.0, 65.5, 9.0));
+        when(bot.getHealth()).thenReturn(20.0);
+        when(bot.getFoodLevel()).thenReturn(20);
+
+        when(fakePlayerManager.getOnlineBotEntity("BuilderBot")).thenReturn(bot);
+        when(executor.getCurrentStrategicState(botId)).thenReturn(StrategicState.BUILD);
+        when(executor.getCurrentReflexState(botId)).thenReturn(ReflexState.NONE);
+        when(executor.isActionCompleted(botId)).thenReturn(false);
+        when(executor.isBotOnGround(botId)).thenReturn(false);
+        when(executor.getBotVerticalVelocity(botId)).thenReturn(-0.240);
+        when(executor.isBotAirborne(botId)).thenReturn(true);
+        when(manager.buildBotContext(bot)).thenReturn(new ContextVector(1.0, 1.0, 1.0, 0.0, 0.0, 0.0));
+        when(equipmentManager.summarizeEquipped(bot)).thenReturn("empty");
+
+        BotPlanController planController = new BotPlanController(config);
+        when(manager.getPlanController()).thenReturn(planController);
+
+        CommandSender console = mock(CommandSender.class);
+        List<String> msgs = new ArrayList<>();
+        doAnswer(inv -> {
+            msgs.add(inv.getArgument(0));
+            return null;
+        }).when(console).sendMessage(anyString());
+
+        // Case 1: No active goal, 0 steps, empty memory
+        command.execute(console, new String[]{"ai", "state", "BuilderBot"});
+        assertTrue(msgs.stream().anyMatch(m -> m.contains("onGround=false") && m.contains("vy=-0.240") && m.contains("airborne=true")));
+        assertTrue(msgs.stream().anyMatch(m -> m.contains("Plan Goal:") && m.contains("none")));
+        assertTrue(msgs.stream().anyMatch(m -> m.contains("Queued Steps:") && m.contains("0")));
+        assertTrue(msgs.stream().anyMatch(m -> m.contains("Action Memory:") && m.contains("empty")));
+
+        // Case 2: Active goal with progress + collaborator, queued steps, and recorded memory
+        BotGoalPlan plan = planController.startGoal(botId, GoalType.BUILD_SHELTER, "tiny_shelter");
+        plan.setPhase(BotGoalPlan.Phase.BUILDING);
+        plan.markBlockCompleted(0, false);
+        plan.markBlockCompleted(1, true);
+        planController.enqueueSequence(botId, List.of(
+                new BatchDecisionResponse.PlannedStep(StrategicState.LOOK_AROUND, null, null, null, null, null, 20, "inspect"),
+                new BatchDecisionResponse.PlannedStep(StrategicState.WANDER, null, null, null, null, null, 40, "patrol")
+        ), true);
+        planController.recordActionOutcome(botId, "MINE", "stone", "ok");
+
+        msgs.clear();
+        command.execute(console, new String[]{"ai", "state", "BuilderBot"});
+        assertTrue(msgs.stream().anyMatch(m -> m.contains("BUILD_SHELTER")
+                && m.contains("phase=BUILDING")
+                && m.contains("blueprint=tiny_shelter")
+                && m.contains("progress=2/" + plan.totalBlockCount())
+                && m.contains("collab=1")));
+        assertTrue(msgs.stream().anyMatch(m -> m.contains("Queued Steps:") && m.contains("2")));
+        assertTrue(msgs.stream().anyMatch(m -> m.contains("Action Memory:") && m.contains("MINE(stone)->ok")));
     }
 }

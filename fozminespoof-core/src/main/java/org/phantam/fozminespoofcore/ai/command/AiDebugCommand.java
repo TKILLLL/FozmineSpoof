@@ -9,12 +9,15 @@ import org.phantam.fozminespoofcore.FozmineSpoofCore;
 import org.phantam.fozminespoofcore.ai.AiBehaviorManager;
 import org.phantam.fozminespoofcore.ai.config.AiBehaviorConfig;
 import org.phantam.fozminespoofcore.ai.debug.AiDebugTracer;
+import org.phantam.fozminespoofcore.ai.executor.BotActionExecutor;
 import org.phantam.fozminespoofcore.ai.executor.equipment.BotEquipmentManager;
 import org.phantam.fozminespoofcore.ai.model.ContextVector;
 import org.phantam.fozminespoofcore.ai.model.ReflexState;
 import org.phantam.fozminespoofcore.ai.model.ServerBehaviorProfile;
 import org.phantam.fozminespoofcore.ai.model.StrategicState;
 import org.phantam.fozminespoofcore.ai.perception.BotPerceptionService;
+import org.phantam.fozminespoofcore.ai.plan.BotGoalPlan;
+import org.phantam.fozminespoofcore.ai.plan.BotPlanController;
 import org.phantam.fozminespoofcore.ai.world.BotWorldDistributor;
 import org.phantam.fozminespoofcore.ai.world.StaggeredWorldPlacementQueue;
 import org.phantam.fozminespoofcore.chat.ai.AiPersonalityManager;
@@ -216,9 +219,13 @@ public class AiDebugCommand implements SubCommand {
             return;
         }
         UUID botId = bot.getUniqueId();
-        StrategicState strategic = manager.getExecutor().getCurrentStrategicState(botId);
-        ReflexState reflex = manager.getExecutor().getCurrentReflexState(botId);
-        boolean completed = manager.getExecutor().isActionCompleted(botId);
+        BotActionExecutor executor = manager.getExecutor();
+        StrategicState strategic = executor != null ? executor.getCurrentStrategicState(botId) : StrategicState.IDLE;
+        ReflexState reflex = executor != null ? executor.getCurrentReflexState(botId) : ReflexState.NONE;
+        boolean completed = executor == null || executor.isActionCompleted(botId);
+        boolean onGround = executor != null && executor.isBotOnGround(botId);
+        double vy = executor != null ? executor.getBotVerticalVelocity(botId) : 0.0;
+        boolean airborne = executor != null && executor.isBotAirborne(botId);
         ContextVector ctx = manager.buildBotContext(bot);
 
         Location loc = safeLocation(bot);
@@ -243,11 +250,13 @@ public class AiDebugCommand implements SubCommand {
         if (pm != null) {
             AiPersonalityManager.BotProfile persona = pm.getProfile(botId, bot.getName());
             BehaviorTraitProfile traits = pm.getBehaviorTraitProfile(botId, bot.getName());
-            personaLine = String.format(Locale.ROOT,
-                    "%s §8(style=%s, combat=%.2f, gather=%.2f, wander=%.2f, socialize=%.2f, flee=%.2f, chatFreq=%.2f)",
-                    persona.personality(), persona.speakingStyle(),
-                    traits.combatWeight(), traits.gatherWeight(), traits.wanderWeight(),
-                    traits.socializeWeight(), traits.fleeWeight(), traits.chatFrequencyMultiplier());
+            if (persona != null && traits != null) {
+                personaLine = String.format(Locale.ROOT,
+                        "%s §8(style=%s, combat=%.2f, gather=%.2f, wander=%.2f, socialize=%.2f, flee=%.2f, chatFreq=%.2f)",
+                        persona.personality(), persona.speakingStyle(),
+                        traits.combatWeight(), traits.gatherWeight(), traits.wanderWeight(),
+                        traits.socializeWeight(), traits.fleeWeight(), traits.chatFrequencyMultiplier());
+            }
         }
 
         sender.sendMessage(prefix + "§6Bot AI State for §b" + bot.getName() + "§6:");
@@ -258,12 +267,45 @@ public class AiDebugCommand implements SubCommand {
                 health, maxHealth, food));
         sender.sendMessage(" §7• StrategicState: §b" + strategic + " §8(completed=" + completed + ")");
         sender.sendMessage(" §7• ReflexState: §b" + reflex);
+        sender.sendMessage(String.format(Locale.ROOT,
+                " §7• Physics: §bonGround=%s, vy=%.3f, airborne=%s",
+                onGround, vy, airborne));
+
+        BotPlanController planController = manager.getPlanController();
+        if (planController != null) {
+            BotGoalPlan activeGoal = planController.getActiveGoal(botId);
+            BotGoalPlan displayGoal = (activeGoal != null) ? activeGoal : planController.getSuspendedGoal(botId);
+            String goalLine = "none";
+            if (displayGoal != null) {
+                int totalBlocks = displayGoal.totalBlockCount();
+                int completedBlocks = Math.max(0, totalBlocks - displayGoal.remainingBlockCount());
+                String blueprintId = displayGoal.getBlueprint() != null ? displayGoal.getBlueprint().getId() : "none";
+                goalLine = String.format(Locale.ROOT,
+                        "%s (phase=%s, blueprint=%s, progress=%d/%d, collab=%d%s)",
+                        displayGoal.getGoalType().name(),
+                        displayGoal.getPhase().name(),
+                        blueprintId,
+                        completedBlocks,
+                        totalBlocks,
+                        displayGoal.getCollaboratorBlocksDetected(),
+                        displayGoal.isSuspended() ? ", suspended" : "");
+            }
+            int queuedSteps = planController.getQueuedStepCount(botId);
+            String memoryLog = planController.formatMemoryForPrompt(botId);
+            String memoryDisplay = (memoryLog != null && !memoryLog.isBlank()) ? memoryLog : "empty";
+            sender.sendMessage(" §7• Plan Goal: §b" + goalLine);
+            sender.sendMessage(" §7• Queued Steps: §b" + queuedSteps);
+            sender.sendMessage(" §7• Action Memory: §f" + memoryDisplay);
+        }
+
         sender.sendMessage(" §7• Persona & Traits: §b" + personaLine);
         sender.sendMessage(" §7• Equipment: §b" + equipmentSummary);
-        sender.sendMessage(String.format(Locale.ROOT,
-                " §7• ContextVector: §fhealth=%.2f, food=%.2f, entityDist=%.2f, entityType=%.2f, frontBlocked=%.0f, held=%.2f",
-                ctx.getHealthRatio(), ctx.getFoodRatio(), ctx.getNearestEntityDist(),
-                ctx.getNearestEntityType(), ctx.getFrontBlocked(), ctx.getHeldItemCategory()));
+        if (ctx != null) {
+            sender.sendMessage(String.format(Locale.ROOT,
+                    " §7• ContextVector: §fhealth=%.2f, food=%.2f, entityDist=%.2f, entityType=%.2f, frontBlocked=%.0f, held=%.2f",
+                    ctx.getHealthRatio(), ctx.getFoodRatio(), ctx.getNearestEntityDist(),
+                    ctx.getNearestEntityType(), ctx.getFrontBlocked(), ctx.getHeldItemCategory()));
+        }
     }
 
     private void handleSummon(CommandSender sender, String prefix, AiBehaviorManager manager, String[] args) {

@@ -252,6 +252,32 @@ public class BotActionExecutor implements DecisionApplier {
         }
     }
 
+    public boolean isBotOnGround(UUID botId) {
+        if (botId == null) {
+            return true;
+        }
+        BotExecutionContext.BotState state = botStates.get(botId);
+        if (state == null) {
+            return true;
+        }
+        synchronized (state) {
+            return state.onGround;
+        }
+    }
+
+    public double getBotVerticalVelocity(UUID botId) {
+        if (botId == null) {
+            return 0.0;
+        }
+        BotExecutionContext.BotState state = botStates.get(botId);
+        if (state == null) {
+            return 0.0;
+        }
+        synchronized (state) {
+            return state.verticalVelocity;
+        }
+    }
+
     // --- Ready-made action primitives ---
 
     public void moveTo(Player bot, Location target) {

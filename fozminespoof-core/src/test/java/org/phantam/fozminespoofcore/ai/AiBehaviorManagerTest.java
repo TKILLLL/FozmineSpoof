@@ -5,7 +5,9 @@ import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.Server;
 import org.bukkit.World;
+import org.bukkit.block.Block;
 import org.bukkit.entity.Player;
+import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.inventory.PlayerInventory;
 import org.junit.jupiter.api.AfterEach;
@@ -26,8 +28,13 @@ import org.phantam.fozminespoofcore.ai.config.AiBehaviorConfig;
 import org.phantam.fozminespoofcore.ai.executor.BotActionExecutor;
 import org.phantam.fozminespoofcore.ai.executor.BotMotionHumanizer;
 import org.phantam.fozminespoofcore.ai.executor.BotReflexMonitor;
+import org.phantam.fozminespoofcore.ai.model.BatchDecisionResponse;
 import org.phantam.fozminespoofcore.ai.model.ContextVector;
 import org.phantam.fozminespoofcore.ai.model.StrategicState;
+import org.phantam.fozminespoofcore.ai.plan.BotGoalPlan;
+import org.phantam.fozminespoofcore.ai.plan.BotPlanController;
+import org.phantam.fozminespoofcore.ai.plan.GoalType;
+import org.phantam.fozminespoofcore.ai.plan.StructureBlueprint;
 import org.phantam.fozminespoofcore.ai.world.BotSurvivalLifecycleHandler;
 import org.phantam.fozminespoofcore.ai.world.BotWorldDistributor;
 import org.phantam.fozminespoofcore.ai.world.LoadedChunkSafeLocator;
@@ -677,5 +684,134 @@ class AiBehaviorManagerTest {
         verify(collector).start();
         verify(learner).start();
         verify(dispatcher).start();
+    }
+
+    @Test
+    @DisplayName("Wave 3 wires BotPlanController into executor & dispatcher and cleans up on despawn/shutdown")
+    void testPlanControllerWiringAndCleanup() throws Exception {
+        PlayerBehaviorCollector collector = mock(PlayerBehaviorCollector.class);
+        ProfileLearnerService learner = mock(ProfileLearnerService.class);
+        MultiBotAiDispatcher dispatcher = mock(MultiBotAiDispatcher.class);
+        BotMotionHumanizer humanizer = mock(BotMotionHumanizer.class);
+        BotActionExecutor executor = mock(BotActionExecutor.class);
+        BotReflexMonitor reflexMonitor = mock(BotReflexMonitor.class);
+        AiApiClient apiClient = mock(AiApiClient.class);
+
+        AiBehaviorManager manager = createManager(true, List.of(), List.of(),
+                collector, learner, dispatcher, humanizer, executor, reflexMonitor, apiClient);
+
+        BotPlanController planController = manager.getPlanController();
+        assertNotNull(planController);
+        verify(executor).setPlanController(planController);
+        verify(dispatcher).setPlanController(planController);
+
+        UUID bot1 = UUID.randomUUID();
+        planController.startGoal(bot1, GoalType.BUILD_SHELTER, "tiny_shelter");
+        planController.enqueueSequence(bot1, List.of(
+                new BatchDecisionResponse.PlannedStep(StrategicState.WANDER, null, null, null, null, null, 40, "roam")
+        ), true);
+        planController.recordActionOutcome(bot1, "MINE", "stone", "ok");
+        assertTrue(planController.hasPendingWork(bot1));
+        assertFalse(planController.formatMemoryForPrompt(bot1).isEmpty());
+
+        manager.onBotDespawn(bot1);
+        assertNull(planController.getActiveGoal(bot1));
+        assertEquals(0, planController.getQueuedStepCount(bot1));
+        assertEquals("", planController.formatMemoryForPrompt(bot1));
+
+        UUID bot2 = UUID.randomUUID();
+        planController.startGoal(bot2, GoalType.BUILD_HOUSE, "small_house");
+        planController.enqueueSequence(bot2, List.of(
+                new BatchDecisionResponse.PlannedStep(StrategicState.GATHER, null, null, null, null, null, 60, "wood")
+        ), true);
+        planController.recordActionOutcome(bot2, "GATHER", "oak_log", "ok");
+
+        manager.shutdown();
+        assertNull(planController.getActiveGoal(bot2));
+        assertEquals(0, planController.getQueuedStepCount(bot2));
+        assertEquals("", planController.formatMemoryForPrompt(bot2));
+    }
+
+    @Test
+    @DisplayName("onCollaboratorBlockPlace skips bot-owned placements and credits real-player blocks inside active blueprint")
+    void testCollaboratorBlockPlaceCreditsRealPlayerAndSkipsBots() throws Exception {
+        UUID botId = UUID.randomUUID();
+        Player bot = mock(Player.class);
+        when(bot.getUniqueId()).thenReturn(botId);
+        when(bot.getName()).thenReturn("BuilderBot");
+        when(bot.isOnline()).thenReturn(true);
+
+        UUID helperNpcId = UUID.randomUUID();
+        Player helperNpc = mock(Player.class);
+        when(helperNpc.getUniqueId()).thenReturn(helperNpcId);
+        when(helperNpc.getName()).thenReturn("HelperNpc");
+        when(helperNpc.hasMetadata("NPC")).thenReturn(true);
+
+        UUID realPlayerId = UUID.randomUUID();
+        Player realPlayer = mock(Player.class);
+        when(realPlayer.getUniqueId()).thenReturn(realPlayerId);
+        when(realPlayer.getName()).thenReturn("RealTeammate");
+        when(realPlayer.hasMetadata("NPC")).thenReturn(false);
+
+        PlayerBehaviorCollector collector = mock(PlayerBehaviorCollector.class);
+        ProfileLearnerService learner = mock(ProfileLearnerService.class);
+        MultiBotAiDispatcher dispatcher = mock(MultiBotAiDispatcher.class);
+        BotMotionHumanizer humanizer = mock(BotMotionHumanizer.class);
+        BotActionExecutor executor = mock(BotActionExecutor.class);
+        BotReflexMonitor reflexMonitor = mock(BotReflexMonitor.class);
+        AiApiClient apiClient = mock(AiApiClient.class);
+
+        AiBehaviorManager manager = createManager(true, List.of("survival"), List.of(bot),
+                collector, learner, dispatcher, humanizer, executor, reflexMonitor, apiClient);
+
+        BotPlanController planController = manager.getPlanController();
+        BotGoalPlan goal = planController.startGoal(botId, GoalType.BUILD_SHELTER, "tiny_shelter");
+        goal.setAnchor("survival", 10, 64, 10);
+        goal.setPhase(BotGoalPlan.Phase.BUILDING);
+        StructureBlueprint.BlockRequirement firstReq = goal.nextPendingBlock();
+        assertNotNull(firstReq);
+        int wx = 10 + firstReq.dx();
+        int wy = 64 + firstReq.dy();
+        int wz = 10 + firstReq.dz();
+
+        World world = mock(World.class);
+        when(world.getName()).thenReturn("survival");
+        Block placedBlock = mock(Block.class);
+        when(placedBlock.getWorld()).thenReturn(world);
+        when(placedBlock.getX()).thenReturn(wx);
+        when(placedBlock.getY()).thenReturn(wy);
+        when(placedBlock.getZ()).thenReturn(wz);
+        when(placedBlock.getType()).thenReturn(Material.OAK_PLANKS);
+
+        // Before start(): ignored
+        BlockPlaceEvent realEvent = mock(BlockPlaceEvent.class);
+        when(realEvent.getPlayer()).thenReturn(realPlayer);
+        when(realEvent.getBlockPlaced()).thenReturn(placedBlock);
+        manager.onCollaboratorBlockPlace(realEvent);
+        assertEquals(0, goal.getCollaboratorBlocksDetected());
+
+        // Start runtime
+        manager.start();
+
+        // Active bot placement -> ignored (no double-count)
+        BlockPlaceEvent botEvent = mock(BlockPlaceEvent.class);
+        when(botEvent.getPlayer()).thenReturn(bot);
+        when(botEvent.getBlockPlaced()).thenReturn(placedBlock);
+        manager.onCollaboratorBlockPlace(botEvent);
+        assertEquals(0, goal.getCollaboratorBlocksDetected());
+        assertFalse(goal.isIndexCompleted(0));
+
+        // NPC-metadata bot placement -> ignored
+        BlockPlaceEvent npcEvent = mock(BlockPlaceEvent.class);
+        when(npcEvent.getPlayer()).thenReturn(helperNpc);
+        when(npcEvent.getBlockPlaced()).thenReturn(placedBlock);
+        manager.onCollaboratorBlockPlace(npcEvent);
+        assertEquals(0, goal.getCollaboratorBlocksDetected());
+
+        // Real player placement inside blueprint bounds -> credited!
+        manager.onCollaboratorBlockPlace(realEvent);
+        assertEquals(1, goal.getCollaboratorBlocksDetected());
+        assertTrue(goal.isIndexCompleted(0));
+        assertTrue(planController.formatMemoryForPrompt(botId).contains("COLLAB_BUILD(RealTeammate:OAK_PLANKS)"));
     }
 }

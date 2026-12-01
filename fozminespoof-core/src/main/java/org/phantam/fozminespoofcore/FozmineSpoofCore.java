@@ -347,6 +347,7 @@ public class FozmineSpoofCore extends JavaPlugin {
                 this.aiChatProcessor
         );
         getServer().getPluginManager().registerEvents(pmListener, this);
+        this.aiChatProcessor.setPmReplyCallback(pmListener::recordPmPartner);
     }
 
     private void logChatEngineStatus() {
