@@ -33,6 +33,7 @@ import org.phantam.fozminespoofcore.chat.ai.AiLanguageService;
 import org.phantam.fozminespoofcore.chat.ai.AiPersonalityManager;
 import org.phantam.fozminespoofcore.chat.ai.BehaviorTraitProfile;
 import org.phantam.fozminespoofcore.chat.ai.ServerContextTracker;
+import org.phantam.fozminespoofcore.config.AiConfig;
 import org.phantam.fozminespoofcore.manager.FakePlayerManager;
 
 import java.io.IOException;
@@ -41,10 +42,12 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -59,6 +62,7 @@ public class AiBehaviorManager {
 
     private static final String PROFILE_FILE_NAME = "server_profile.json";
     private static final double CONTEXT_ENTITY_SCAN_RADIUS = 16.0;
+    private static final long LIVE_SITUATION_REFRESH_TICKS = 20L;
 
     private final FozmineSpoofCore plugin;
     private final Logger logger;
@@ -79,12 +83,16 @@ public class AiBehaviorManager {
     private final AiLanguageService languageService;
     private final AiChatProcessor aiChatProcessor;
     private final Supplier<Collection<Player>> onlineBotsSupplier;
+    private final ConcurrentHashMap<UUID, String> cachedLiveSituations = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<UUID, Long> lastSituationRefreshTick = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, UUID> cachedBotIdsByName = new ConcurrentHashMap<>();
 
     private volatile boolean runtimeEnabled;
     private volatile boolean started = false;
     private volatile boolean reflexListenerRegistered = false;
     private volatile boolean survivalListenerRegistered = false;
     private volatile BukkitTask tickTask;
+    private long situationTickCounter = 0L;
 
     public AiBehaviorManager(FozmineSpoofCore plugin) {
         this.plugin = Objects.requireNonNull(plugin, "plugin");
@@ -96,7 +104,7 @@ public class AiBehaviorManager {
         this.apiClient = new AiApiClient(this.config, this.logger, plugin.getAiTrafficController());
         this.learner = new ProfileLearnerService(this.config, this.bank, this.apiClient, this.logger);
         this.humanizer = new BotMotionHumanizer(this.config, this.bank, this.learner);
-        this.executor = new BotActionExecutor(this.config, plugin.getConfigManager(), this.humanizer);
+        this.executor = new BotActionExecutor(this.config, plugin.getConfigManager(), this.humanizer, this.logger);
         this.dispatcher = new MultiBotAiDispatcher(
                 plugin,
                 this.config,
@@ -113,7 +121,8 @@ public class AiBehaviorManager {
                 this.dispatcher,
                 this.executor,
                 this.executor.getWorldAdapter(),
-                this::isActiveBotUuid
+                this::isActiveBotUuid,
+                this.logger
         );
         this.safeLocator = new LoadedChunkSafeLocator(this.config, this::isActiveBotUuid, this.logger);
         this.placementQueue = new StaggeredWorldPlacementQueue(this.config, this.safeLocator, this.logger);
@@ -227,6 +236,7 @@ public class AiBehaviorManager {
     }
 
     private void wirePersonaAndChatIntegration() {
+        this.dispatcher.setActiveBotsSupplier(this::getOnlineActiveBots);
         if (this.personalityManager != null) {
             this.dispatcher.setPersonaProvider(this::resolvePersonaInfo);
             this.personalityManager.setLiveSituationSupplier(this::resolveLiveSituation);
@@ -269,16 +279,13 @@ public class AiBehaviorManager {
             tickTask = Bukkit.getScheduler().runTaskTimer(plugin, this::tickActiveBots, 1L, reflexInterval);
         }
 
-        Collection<Player> onlineBots = onlineBotsSupplier.get();
-        if (onlineBots != null && !onlineBots.isEmpty()) {
-            for (Player bot : onlineBots) {
-                if (bot == null) {
-                    continue;
-                }
+        List<Player> activeBots = getOnlineActiveBots();
+        if (!activeBots.isEmpty()) {
+            for (Player bot : activeBots) {
                 ensurePersonaAssigned(bot);
                 syncSurvivalModeForBot(bot);
             }
-            worldDistributor.distributeOnlineBots(onlineBots);
+            worldDistributor.distributeOnlineBots(activeBots);
         }
 
         started = true;
@@ -292,8 +299,16 @@ public class AiBehaviorManager {
      * and world placement accordingly.
      */
     public synchronized void reload() {
-        boolean wasEnabled = this.runtimeEnabled;
         config.reload();
+        applyReloadedConfig();
+    }
+
+    /**
+     * Synchronizes runtime tasks, listeners, survival mode, and world placement against the
+     * already-reloaded {@link AiBehaviorConfig} without reloading {@code ai-config.yml} twice.
+     */
+    public synchronized void applyReloadedConfig() {
+        boolean wasEnabled = this.runtimeEnabled;
         boolean nextEnabled = config.isEnabled();
 
         if (!nextEnabled) {
@@ -307,13 +322,8 @@ public class AiBehaviorManager {
         start();
 
         if (wasEnabled && config.isRebalanceOnReload()) {
-            Collection<Player> onlineBots = onlineBotsSupplier.get();
-            if (onlineBots != null) {
-                for (Player bot : onlineBots) {
-                    if (bot != null) {
-                        worldDistributor.enqueueBotPlacement(bot);
-                    }
-                }
+            for (Player bot : getOnlineActiveBots()) {
+                worldDistributor.enqueueBotPlacement(bot);
             }
         }
     }
@@ -378,6 +388,7 @@ public class AiBehaviorManager {
         executor.clearAll();
         reflexMonitor.clearAll();
         humanizer.clear();
+        clearCachedSituations();
 
         try {
             apiClient.shutdown();
@@ -390,7 +401,7 @@ public class AiBehaviorManager {
      * Initializes persona, survival mode, and staggered world placement when a bot spawns while AI behavior is active.
      */
     public void onBotSpawn(Player bot) {
-        if (bot == null || !started || !runtimeEnabled) {
+        if (bot == null || !started || !runtimeEnabled || isExcludedHelperBot(bot)) {
             return;
         }
         ensurePersonaAssigned(bot);
@@ -406,6 +417,7 @@ public class AiBehaviorManager {
         if (botId == null) {
             return;
         }
+        clearCachedSituation(botId);
         dispatcher.removeBot(botId);
         executor.removeBot(botId);
         reflexMonitor.removeBot(botId);
@@ -435,9 +447,13 @@ public class AiBehaviorManager {
         if (onlineBots == null || onlineBots.isEmpty()) {
             return;
         }
+        long step = Math.max(1L, config.getReflexIntervalTicks());
+        situationTickCounter += step;
+        long currentTick = situationTickCounter;
+
         List<Player> activeBots = new ArrayList<>(onlineBots.size());
         for (Player bot : onlineBots) {
-            if (bot != null && isBotInActiveWorld(bot)) {
+            if (bot != null && !isExcludedHelperBot(bot) && isBotInActiveWorld(bot)) {
                 activeBots.add(bot);
             }
         }
@@ -446,6 +462,7 @@ public class AiBehaviorManager {
         }
         reflexMonitor.evaluateAll(activeBots);
         executor.tickAll(activeBots);
+        refreshCachedLiveSituations(activeBots, currentTick);
     }
 
     /**
@@ -462,11 +479,35 @@ public class AiBehaviorManager {
         }
         List<Player> result = new ArrayList<>(bots.size());
         for (Player bot : bots) {
-            if (bot != null) {
+            if (bot != null && !isExcludedHelperBot(bot)) {
                 result.add(bot);
             }
         }
         return List.copyOf(result);
+    }
+
+    /**
+     * Returns {@code true} when {@code survival.exclude-helper-bot} is active and {@code bot} matches
+     * the configured AI helper bot name.
+     */
+    public boolean isExcludedHelperBot(Player bot) {
+        return bot != null && isExcludedHelperBotName(bot.getName());
+    }
+
+    /**
+     * Returns {@code true} when {@code survival.exclude-helper-bot} is active and {@code botName} matches
+     * the configured AI helper bot name.
+     */
+    public boolean isExcludedHelperBotName(String botName) {
+        if (!config.isExcludeHelperBot() || botName == null || botName.isBlank()) {
+            return false;
+        }
+        AiConfig aiConfig = (plugin != null) ? plugin.getAiConfig() : null;
+        if (aiConfig == null || !aiConfig.isAiHelpEnabled()) {
+            return false;
+        }
+        String helperName = aiConfig.getAiHelpBotName();
+        return helperName != null && !helperName.isBlank() && botName.trim().equalsIgnoreCase(helperName.trim());
     }
 
     public boolean isMortalMode(UUID botId) {
@@ -504,6 +545,7 @@ public class AiBehaviorManager {
         executor.clearAll();
         reflexMonitor.clearAll();
         humanizer.clear();
+        clearCachedSituations();
         if (returnBotsToBotWorld) {
             returnBotsToBotWorldSafely();
         }
@@ -573,16 +615,96 @@ public class AiBehaviorManager {
         return new MultiBotAiDispatcher.BotPersonaInfo(profile.personality(), profile.speakingStyle(), weightMap);
     }
 
-    private String resolveLiveSituation(UUID uuid, String botName) {
-        Player bot = findOnlineBot(uuid, botName);
-        if (bot == null) {
-            return null;
+    private void refreshCachedLiveSituations(List<Player> activeBots, long currentTick) {
+        for (Player bot : activeBots) {
+            if (bot == null) {
+                continue;
+            }
+            UUID botId = bot.getUniqueId();
+            if (botId == null) {
+                continue;
+            }
+            Long lastTick = lastSituationRefreshTick.get(botId);
+            if (lastTick != null && (currentTick - lastTick) < LIVE_SITUATION_REFRESH_TICKS) {
+                continue;
+            }
+            String situation = buildLiveSituation(bot);
+            cachedLiveSituations.put(botId, situation);
+            String botName = bot.getName();
+            if (botName != null && !botName.isBlank()) {
+                cachedBotIdsByName.put(botName.toLowerCase(Locale.ROOT), botId);
+            }
+            lastSituationRefreshTick.put(botId, currentTick);
         }
+    }
+
+    private String buildLiveSituation(Player bot) {
         String env = BotPerceptionService.describeEnvironment(bot);
         StrategicState state = (bot.getUniqueId() != null)
                 ? executor.getCurrentStrategicState(bot.getUniqueId())
                 : StrategicState.IDLE;
+        if (state == null) {
+            state = StrategicState.IDLE;
+        }
         return env + " | Action: " + state.name();
+    }
+
+    private void clearCachedSituation(UUID botId) {
+        if (botId == null) {
+            return;
+        }
+        cachedLiveSituations.remove(botId);
+        lastSituationRefreshTick.remove(botId);
+        cachedBotIdsByName.values().removeIf(botId::equals);
+    }
+
+    private void clearCachedSituations() {
+        cachedLiveSituations.clear();
+        lastSituationRefreshTick.clear();
+        cachedBotIdsByName.clear();
+        situationTickCounter = 0L;
+    }
+
+    String resolveLiveSituation(UUID uuid, String botName) {
+        if (uuid != null) {
+            String cached = cachedLiveSituations.get(uuid);
+            if (cached != null) {
+                return cached;
+            }
+        } else if (botName != null && !botName.isBlank()) {
+            UUID mappedUuid = cachedBotIdsByName.get(botName.toLowerCase(Locale.ROOT));
+            if (mappedUuid != null) {
+                String cached = cachedLiveSituations.get(mappedUuid);
+                if (cached != null) {
+                    return cached;
+                }
+            }
+        }
+
+        if (Bukkit.getServer() != null && !Bukkit.isPrimaryThread()) {
+            return null;
+        }
+
+        Player bot = findOnlineBot(uuid, botName);
+        if (bot == null) {
+            return null;
+        }
+        if (uuid == null && bot.getUniqueId() != null) {
+            String cached = cachedLiveSituations.get(bot.getUniqueId());
+            if (cached != null) {
+                return cached;
+            }
+        }
+        String situation = buildLiveSituation(bot);
+        UUID resolvedId = bot.getUniqueId();
+        if (resolvedId != null) {
+            cachedLiveSituations.put(resolvedId, situation);
+            String resolvedName = bot.getName();
+            if (resolvedName != null && !resolvedName.isBlank()) {
+                cachedBotIdsByName.put(resolvedName.toLowerCase(Locale.ROOT), resolvedId);
+            }
+        }
+        return situation;
     }
 
     private Player findOnlineBot(UUID uuid, String botName) {
@@ -639,6 +761,7 @@ public class AiBehaviorManager {
         if (botId == null) {
             return;
         }
+        clearCachedSituation(botId);
         executor.removeBot(botId);
         reflexMonitor.removeBot(botId);
         humanizer.removeBot(botId);
@@ -698,7 +821,7 @@ public class AiBehaviorManager {
         return false;
     }
 
-    private boolean isActiveBotUuid(UUID uuid) {
+    boolean isActiveBotUuid(UUID uuid) {
         if (uuid == null) {
             return false;
         }
@@ -707,7 +830,7 @@ public class AiBehaviorManager {
             return false;
         }
         for (Player bot : bots) {
-            if (bot != null && uuid.equals(bot.getUniqueId())) {
+            if (bot != null && !isExcludedHelperBot(bot) && uuid.equals(bot.getUniqueId())) {
                 return true;
             }
         }

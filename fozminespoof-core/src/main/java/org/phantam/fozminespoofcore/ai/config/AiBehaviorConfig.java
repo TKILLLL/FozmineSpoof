@@ -68,7 +68,7 @@ public class AiBehaviorConfig {
     private volatile String endpoint = "";
     private volatile String model = DEFAULT_MODEL;
     private volatile int timeoutSeconds = 15;
-    private volatile int maxTokens = 1024;
+    private volatile int maxTokens = 2048;
     private volatile double temperature = 0.45;
     private volatile int globalMaxRequestsPerMinute = 12;
     private volatile int maxConcurrentRequests = 2;
@@ -93,6 +93,7 @@ public class AiBehaviorConfig {
 
     // survival
     private volatile boolean godMode = false;
+    private volatile boolean excludeHelperBot = true;
     private volatile boolean enableHunger = true;
     private volatile boolean enableFallDamage = true;
     private volatile boolean enableMobTargeting = true;
@@ -143,7 +144,7 @@ public class AiBehaviorConfig {
     // dispatcher
     private volatile boolean dispatcherEnabled = true;
     private volatile int dispatcherFlushIntervalTicks = DEFAULT_FLUSH_INTERVAL_TICKS;
-    private volatile int maxBotsPerBatch = 12;
+    private volatile int maxBotsPerBatch = 6;
     private volatile int minDecisionCooldownTicks = 100;
     private volatile int periodicRefreshTicks = 400;
     private volatile boolean coldStartFallbackEnabled = true;
@@ -209,7 +210,7 @@ public class AiBehaviorConfig {
             endpoint = trimOrEmpty(config.getString("api.endpoint", ""));
             model = trimOrEmpty(config.getString("api.model", ""));
             timeoutSeconds = Math.max(1, config.getInt("api.timeout-seconds", 15));
-            maxTokens = Math.max(1, config.getInt("api.max-tokens", 1024));
+            maxTokens = Math.max(1, config.getInt("api.max-tokens", 2048));
             temperature = sanitizeDouble(config.getDouble("api.temperature", 0.45), 0.45, 0.0, 2.0);
 
             int legacyRpm = config.getInt("api.max-requests-per-minute", 12);
@@ -244,6 +245,7 @@ public class AiBehaviorConfig {
 
             // survival
             godMode = config.getBoolean("survival.god-mode", false);
+            excludeHelperBot = config.getBoolean("survival.exclude-helper-bot", true);
             enableHunger = config.getBoolean("survival.enable-hunger", true);
             enableFallDamage = config.getBoolean("survival.enable-fall-damage", true);
             enableMobTargeting = config.getBoolean("survival.enable-mob-targeting", true);
@@ -303,7 +305,7 @@ public class AiBehaviorConfig {
             dispatcherFlushIntervalTicks = clampInt(
                     config.getInt("dispatcher.flush-interval-ticks", DEFAULT_FLUSH_INTERVAL_TICKS),
                     MIN_FLUSH_INTERVAL_TICKS, MAX_FLUSH_INTERVAL_TICKS);
-            maxBotsPerBatch = Math.max(1, config.getInt("dispatcher.max-bots-per-batch", 12));
+            maxBotsPerBatch = Math.max(1, config.getInt("dispatcher.max-bots-per-batch", 6));
             minDecisionCooldownTicks = Math.max(0, config.getInt("dispatcher.min-decision-cooldown-ticks", 100));
             periodicRefreshTicks = Math.max(1, config.getInt("dispatcher.periodic-refresh-ticks", 400));
             coldStartFallbackEnabled = config.getBoolean("dispatcher.cold-start-fallback-enabled", true);
@@ -324,9 +326,9 @@ public class AiBehaviorConfig {
             avoidBotworldGravity = config.getBoolean("executor.avoid-botworld-gravity", true);
 
             AiDebugTracer.trace(AiDebugTracer.Category.CONFIG, logger,
-                    "AiBehaviorConfig reloaded from %s (enabled=%s, provider=%s, model=%s, hasKey=%s, apiKey=%s, rpm=%d, concurrent=%d, bankCapacity=%d, clipTicks=%d)",
+                    "AiBehaviorConfig reloaded from %s (enabled=%s, provider=%s, model=%s, hasKey=%s, rpm=%d, concurrent=%d, bankCapacity=%d, clipTicks=%d)",
                     activeSourceName, enabled, getEffectiveProvider(), getEffectiveModel(),
-                    hasConfiguredApiKey(), apiKey, globalMaxRequestsPerMinute, maxConcurrentRequests,
+                    hasConfiguredApiKey(), globalMaxRequestsPerMinute, maxConcurrentRequests,
                     bankCapacity, motionClipTicks);
         } catch (Exception e) {
             logger.severe("[AiBehaviorConfig] Failed to load " + activeSourceName + ": " + e.getMessage());
@@ -597,6 +599,7 @@ public class AiBehaviorConfig {
     public boolean isRebalanceOnReload() { return rebalanceOnReload; }
 
     public boolean isGodMode() { return godMode; }
+    public boolean isExcludeHelperBot() { return excludeHelperBot; }
     public boolean isEnableHunger() { return enableHunger; }
     public boolean isEnableFallDamage() { return enableFallDamage; }
     public boolean isEnableMobTargeting() { return enableMobTargeting; }

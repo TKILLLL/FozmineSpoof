@@ -15,6 +15,8 @@ import org.mockito.InOrder;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.phantam.fozminespoofcore.FozmineSpoofCore;
+import org.phantam.fozminespoofcore.ai.AiBehaviorManager;
+import org.phantam.fozminespoofcore.ai.config.AiBehaviorConfig;
 import org.phantam.fozminespoofcore.chat.ChatScheduler;
 import org.phantam.fozminespoofcore.chat.ai.AiChatProcessor;
 import org.phantam.fozminespoofcore.chat.ai.AiPersonalityManager;
@@ -52,6 +54,8 @@ class ReloadCommandTest {
     private ConfigManager configManager;
     private MessageManager messageManager;
     private ChatConfig chatConfig;
+    private AiBehaviorConfig aiBehaviorConfig;
+    private AiBehaviorManager aiBehaviorManager;
     private AiConfig aiConfig;
     private AiPersonalityManager personalityManager;
     private AiChatProcessor aiChatProcessor;
@@ -86,6 +90,8 @@ class ReloadCommandTest {
         configManager = mock(ConfigManager.class);
         messageManager = mock(MessageManager.class);
         chatConfig = mock(ChatConfig.class);
+        aiBehaviorConfig = mock(AiBehaviorConfig.class);
+        aiBehaviorManager = mock(AiBehaviorManager.class);
         aiConfig = mock(AiConfig.class);
         personalityManager = mock(AiPersonalityManager.class);
         aiChatProcessor = mock(AiChatProcessor.class);
@@ -98,6 +104,8 @@ class ReloadCommandTest {
 
         when(plugin.getLogger()).thenReturn(testLogger);
         when(plugin.getConfigManager()).thenReturn(configManager);
+        when(plugin.getAiBehaviorConfig()).thenReturn(aiBehaviorConfig);
+        when(plugin.getAiBehaviorManager()).thenReturn(aiBehaviorManager);
         when(plugin.getAiConfig()).thenReturn(aiConfig);
         when(plugin.getAiPersonalityManager()).thenReturn(personalityManager);
         when(plugin.getAiChatProcessor()).thenReturn(aiChatProcessor);
@@ -153,7 +161,10 @@ class ReloadCommandTest {
 
         new ReloadCommand(plugin).execute(playerSender, new String[]{"reload"});
 
+        verify(aiBehaviorConfig, times(1)).reload();
         verify(aiConfig).reload();
+        verify(aiBehaviorManager, times(1)).applyReloadedConfig();
+        verify(aiBehaviorManager, never()).reload();
         verify(personalityManager).reload();
         InOrder resetOrder = inOrder(aiTrafficController, aiChatProcessor);
         resetOrder.verify(aiTrafficController).reset();

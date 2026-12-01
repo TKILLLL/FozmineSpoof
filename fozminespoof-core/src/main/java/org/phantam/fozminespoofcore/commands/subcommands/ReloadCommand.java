@@ -110,7 +110,7 @@ public class ReloadCommand implements SubCommand {
             }
 
             if (plugin.getAiBehaviorManager() != null) {
-                plugin.getAiBehaviorManager().reload();
+                plugin.getAiBehaviorManager().applyReloadedConfig();
                 DebugLogger.log(plugin.getLogger(), "ReloadCommand: AI behavior manager reloaded");
             }
 

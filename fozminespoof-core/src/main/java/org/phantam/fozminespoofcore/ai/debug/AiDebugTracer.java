@@ -31,9 +31,11 @@ public final class AiDebugTracer {
         ACTION
     }
 
-    private static final Pattern BEARER_PATTERN = Pattern.compile("(?i)\\bBearer\\s+[^\\s,;\"'\\]\\)]+");
-    private static final Pattern QUERY_KEY_PATTERN = Pattern.compile("(?i)([?&]key=|\\bkey=)[^&\\s,;\"'\\]\\)]+");
+    private static final Pattern BEARER_PATTERN = Pattern.compile("(?i)\\bBearer\\s+(?!\\[REDACTED\\])[^\\s,;\"'\\]\\)]+");
+    private static final Pattern QUERY_KEY_PATTERN = Pattern.compile("(?i)([?&]key=|\\bkey=)(?!\\[REDACTED\\])[^&\\s,;\"'\\]\\)]+");
+    private static final Pattern GENERIC_CREDENTIAL_PATTERN = Pattern.compile("(?i)\\b((?:api[-_]?key|apiKey|token|secret)\\s*[:=]\\s*)(?!\\[REDACTED\\])[^\\s,;\"'\\]\\)]+");
     private static final Pattern GOOGLE_API_KEY_PATTERN = Pattern.compile("AIza[A-Za-z0-9_\\-]+");
+    private static final Pattern GOOGLE_AQ_KEY_PATTERN = Pattern.compile("AQ\\.[A-Za-z0-9_\\-.]+");
     private static final Pattern OPENAI_KEY_PATTERN = Pattern.compile("(?<![A-Za-z0-9])sk-[A-Za-z0-9_\\-]+");
     private static final Pattern GROQ_KEY_PATTERN = Pattern.compile("(?<![A-Za-z0-9])gsk_[A-Za-z0-9_\\-]+");
 
@@ -61,7 +63,8 @@ public final class AiDebugTracer {
     }
 
     /**
-     * Redacts API keys ({@code AIza...}, {@code sk-...}, {@code gsk_...}), Bearer tokens,
+     * Redacts API keys ({@code AIza...}, {@code AQ....}, {@code sk-...}, {@code gsk_...}), Bearer tokens,
+     * generic credential pairs ({@code apiKey=...}, {@code token=...}, {@code secret=...}),
      * and {@code key=...} query/parameter values from arbitrary text.
      */
     public static String redactSecrets(String input) {
@@ -69,9 +72,11 @@ public final class AiDebugTracer {
             return "";
         }
         String result = BEARER_PATTERN.matcher(input).replaceAll("Bearer [REDACTED]");
+        result = GENERIC_CREDENTIAL_PATTERN.matcher(result).replaceAll("$1[REDACTED]");
         Matcher keyParamMatcher = QUERY_KEY_PATTERN.matcher(result);
         result = keyParamMatcher.replaceAll("$1[REDACTED]");
         result = GOOGLE_API_KEY_PATTERN.matcher(result).replaceAll("[REDACTED]");
+        result = GOOGLE_AQ_KEY_PATTERN.matcher(result).replaceAll("[REDACTED]");
         result = OPENAI_KEY_PATTERN.matcher(result).replaceAll("[REDACTED]");
         result = GROQ_KEY_PATTERN.matcher(result).replaceAll("[REDACTED]");
         return result;

@@ -21,7 +21,7 @@ api:
   # Active model name (e.g., "gemini-2.5-flash-lite", "gpt-4o-mini", or local model ID)
   model: "gemini-2.5-flash-lite"
   timeout-seconds: 15
-  max-tokens: 1024
+  max-tokens: 2048
   temperature: 0.45
   rate-limiting:
     # Global outbound AI requests per minute across chat & behavior engines
@@ -65,6 +65,8 @@ worlds:
 survival:
   # Note: When ai-config.yml enabled=false, legacy botworld god-mode compatibility applies.
   god-mode: false
+  # Keep the dedicated AI helper bot (ai-help.bot-name, e.g. FozmineBot) safely in botworld and out of survival/combat/behavior ticks
+  exclude-helper-bot: true
   enable-hunger: true
   enable-fall-damage: true
   enable-mob-targeting: true
@@ -136,7 +138,7 @@ dispatcher:
   enabled: true
   # Clamped to [10, 20]
   flush-interval-ticks: 20
-  max-bots-per-batch: 12
+  max-bots-per-batch: 6
   min-decision-cooldown-ticks: 100
   periodic-refresh-ticks: 400
   cold-start-fallback-enabled: true

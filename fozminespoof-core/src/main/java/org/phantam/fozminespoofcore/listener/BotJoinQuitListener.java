@@ -50,10 +50,12 @@ public class BotJoinQuitListener implements Listener {
             boolean chatAiActive = chatConfig != null && chatConfig.isEnabled() && "ai".equalsIgnoreCase(chatConfig.getMode());
             boolean behaviorAiActive = plugin.getAiBehaviorManager() != null
                     && plugin.getAiBehaviorManager().isRuntimeEnabled();
-            if ((chatAiActive || behaviorAiActive) && plugin.getAiPersonalityManager() != null) {
+            boolean excludedHelper = plugin.getAiBehaviorManager() != null
+                    && plugin.getAiBehaviorManager().isExcludedHelperBot(player);
+            if (!excludedHelper && (chatAiActive || behaviorAiActive) && plugin.getAiPersonalityManager() != null) {
                 plugin.getAiPersonalityManager().assignProfile(player.getUniqueId(), name);
             }
-            if (behaviorAiActive) {
+            if (behaviorAiActive && !excludedHelper) {
                 plugin.getAiBehaviorManager().onBotSpawn(player);
             }
 

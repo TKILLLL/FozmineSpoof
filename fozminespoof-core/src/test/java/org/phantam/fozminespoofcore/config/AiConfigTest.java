@@ -77,7 +77,7 @@ class AiConfigTest {
         assertEquals("GEMINI", aiConfig.getModelProvider());
         assertFalse(aiConfig.hasConfiguredApiKey(), "Placeholder API key must not count as configured");
         assertEquals("gemini-2.5-flash-lite", aiConfig.getActiveModelName());
-        assertEquals(1024, aiConfig.getMaxTokens());
+        assertEquals(2048, aiConfig.getMaxTokens());
         assertEquals(0.45, aiConfig.getTemperature(), 1e-6);
         assertEquals("auto", aiConfig.getLangMode());
         assertEquals("en", aiConfig.getDefaultLanguage());

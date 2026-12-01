@@ -2,9 +2,11 @@ package org.phantam.fozminespoofcore.ai.config;
 
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.plugin.java.JavaPlugin;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofcore.ai.model.StrategicState;
 import org.phantam.fozminespoofcore.config.AiConfig;
 import org.phantam.fozminespoofcore.config.ConfigManager;
@@ -27,6 +29,11 @@ class AiBehaviorConfigTest {
 
     @TempDir
     Path tempDir;
+
+    @AfterEach
+    void tearDown() {
+        DebugLogger.setDebugEnabled(false);
+    }
 
     private Logger newSilentLogger() {
         Logger logger = Logger.getLogger("AiBehaviorConfigTest-" + UUID.randomUUID());
@@ -85,7 +92,7 @@ class AiBehaviorConfigTest {
         assertFalse(config.hasConfiguredApiKey());
         assertEquals("gemini-2.5-flash-lite", config.getModel());
         assertEquals(15, config.getTimeoutSeconds());
-        assertEquals(1024, config.getMaxTokens());
+        assertEquals(2048, config.getMaxTokens());
         assertEquals(0.45, config.getTemperature(), 1e-6);
         assertEquals(12, config.getGlobalMaxRequestsPerMinute());
         assertEquals(12, config.getMaxRequestsPerMinute());
@@ -111,6 +118,7 @@ class AiBehaviorConfigTest {
 
         // survival
         assertFalse(config.isGodMode());
+        assertTrue(config.isExcludeHelperBot());
         assertTrue(config.isEnableHunger());
         assertTrue(config.isEnableFallDamage());
         assertTrue(config.isEnableMobTargeting());
@@ -162,7 +170,7 @@ class AiBehaviorConfigTest {
 
         assertTrue(config.isDispatcherEnabled());
         assertEquals(20, config.getDispatcherFlushIntervalTicks());
-        assertEquals(12, config.getMaxBotsPerBatch());
+        assertEquals(6, config.getMaxBotsPerBatch());
         assertEquals(100, config.getMinDecisionCooldownTicks());
         assertEquals(400, config.getPeriodicRefreshTicks());
         assertTrue(config.isColdStartFallbackEnabled());
@@ -346,5 +354,45 @@ class AiBehaviorConfigTest {
 
         new AiBehaviorConfig(plugin);
         verify(plugin, times(1)).saveResource("ai-config.yml", false);
+    }
+
+    @Test
+    @DisplayName("Reload debug trace never logs apiKey or raw AQ./sk- secrets and loads survival.exclude-helper-bot")
+    void testReloadTraceNeverLogsRawApiKeyAndParsesExcludeHelperBot() throws Exception {
+        String aqSecret = "AQ.Ab8RN6SuperSecretKeyValue_12345";
+        Path configFile = tempDir.resolve("ai-config.yml");
+        Files.writeString(configFile, """
+                enabled: true
+                api:
+                  provider: "GEMINI"
+                  api-key: "%s"
+                survival:
+                  exclude-helper-bot: false
+                """.formatted(aqSecret));
+
+        List<LogRecord> records = new ArrayList<>();
+        Logger logger = newSilentLogger();
+        logger.setLevel(Level.ALL);
+        logger.addHandler(new Handler() {
+            @Override public void publish(LogRecord record) { records.add(record); }
+            @Override public void flush() {}
+            @Override public void close() {}
+        });
+
+        DebugLogger.setDebugEnabled(true);
+        AiBehaviorConfig config = new AiBehaviorConfig(tempDir.toFile(), logger, null);
+
+        assertFalse(config.isExcludeHelperBot());
+        assertEquals(aqSecret, config.getEffectiveApiKey());
+        List<String> configLogs = records.stream()
+                .map(LogRecord::getMessage)
+                .filter(m -> m != null && m.contains("[AI-CONFIG]"))
+                .toList();
+        assertFalse(configLogs.isEmpty(), "Debug trace should emit [AI-CONFIG] on load/reload");
+        for (String line : configLogs) {
+            assertTrue(line.contains("hasKey=true"), "Trace must keep hasKey=true");
+            assertFalse(line.contains("apiKey="), "Trace must not include apiKey= field");
+            assertFalse(line.contains(aqSecret), "Trace must never expose raw AQ. key");
+        }
     }
 }

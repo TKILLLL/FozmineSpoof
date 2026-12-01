@@ -1,14 +1,20 @@
 package org.phantam.fozminespoofcore.ai;
 
+import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
+import org.bukkit.Server;
 import org.bukkit.World;
 import org.bukkit.entity.Player;
+import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.inventory.PlayerInventory;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
+import org.phantam.fozminespoofapi.FozminespoofApi;
 import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofcore.FozmineSpoofCore;
 import org.phantam.fozminespoofcore.ai.client.AiApiClient;
@@ -30,11 +36,16 @@ import org.phantam.fozminespoofcore.chat.ai.AiChatProcessor;
 import org.phantam.fozminespoofcore.chat.ai.AiLanguageService;
 import org.phantam.fozminespoofcore.chat.ai.AiPersonalityManager;
 import org.phantam.fozminespoofcore.chat.ai.ServerContextTracker;
+import org.phantam.fozminespoofcore.config.AiConfig;
+import org.phantam.fozminespoofcore.config.ChatConfig;
+import org.phantam.fozminespoofcore.config.ConfigManager;
+import org.phantam.fozminespoofcore.listener.BotJoinQuitListener;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -401,5 +412,270 @@ class AiBehaviorManagerTest {
         ContextVector ctx = manager.buildBotContext(bot);
         assertEquals(0.5, ctx.getHealthRatio(), 1e-6);
         assertEquals(0.75, ctx.getFoodRatio(), 1e-6);
+    }
+
+    @Test
+    @DisplayName("resolveLiveSituation uses main-thread cache on async threads without calling getNearbyEntities")
+    void testResolveLiveSituationAsyncSafetyAndCaching() throws Exception {
+        Path cfgFile = tempDir.resolve("ai-config.yml");
+        Files.writeString(cfgFile, "enabled: true\n");
+        Logger logger = silentLogger();
+        AiBehaviorConfig config = new AiBehaviorConfig(tempDir.toFile(), logger);
+        LocalBehaviorBank bank = new LocalBehaviorBank(config, logger);
+
+        UUID botId = UUID.randomUUID();
+        World world = mock(World.class);
+        when(world.getName()).thenReturn("survival");
+        when(world.getTime()).thenReturn(6000L);
+        when(world.isChunkLoaded(anyInt(), anyInt())).thenReturn(true);
+
+        Player bot = mock(Player.class);
+        when(bot.getUniqueId()).thenReturn(botId);
+        when(bot.getName()).thenReturn("MinerBot");
+        when(bot.isOnline()).thenReturn(true);
+        when(bot.getWorld()).thenReturn(world);
+        when(bot.getLocation()).thenReturn(new Location(world, 10, 64, 10));
+        when(bot.getHealth()).thenReturn(19.0);
+        when(bot.getFoodLevel()).thenReturn(18);
+        PlayerInventory inv = mock(PlayerInventory.class);
+        when(inv.getItemInMainHand()).thenReturn(new org.bukkit.inventory.ItemStack(Material.DIAMOND_PICKAXE));
+        when(bot.getInventory()).thenReturn(inv);
+        when(bot.getNearbyEntities(anyDouble(), anyDouble(), anyDouble())).thenAnswer(invocation -> {
+            assertTrue(Bukkit.isPrimaryThread(), "getNearbyEntities must NEVER be invoked off the primary thread");
+            return List.of();
+        });
+
+        BotActionExecutor executor = mock(BotActionExecutor.class);
+        when(executor.getCurrentStrategicState(botId)).thenReturn(StrategicState.MINE);
+
+        AiPersonalityManager pm = new AiPersonalityManager(
+                tempDir.toFile(), logger, List.of("caver"), List.of("casual"));
+
+        FozmineSpoofCore plugin = mock(FozmineSpoofCore.class);
+        when(plugin.getLogger()).thenReturn(logger);
+        when(plugin.isEnabled()).thenReturn(false);
+
+        AiBehaviorManager manager = new AiBehaviorManager(
+                plugin,
+                config,
+                bank,
+                mock(PlayerBehaviorCollector.class),
+                mock(AiApiClient.class),
+                mock(ProfileLearnerService.class),
+                mock(MultiBotAiDispatcher.class),
+                mock(BotMotionHumanizer.class),
+                executor,
+                mock(BotReflexMonitor.class),
+                null, null, null, null,
+                pm,
+                mock(AiLanguageService.class),
+                mock(AiChatProcessor.class),
+                () -> List.of(bot)
+        );
+
+        try (MockedStatic<Bukkit> bukkit = Mockito.mockStatic(Bukkit.class)) {
+            Server server = mock(Server.class);
+            bukkit.when(Bukkit::getServer).thenReturn(server);
+
+            // 1. Uncached off-main thread returns null without touching getNearbyEntities
+            bukkit.when(Bukkit::isPrimaryThread).thenReturn(false);
+            assertNull(manager.resolveLiveSituation(botId, "MinerBot"));
+            verify(bot, never()).getNearbyEntities(anyDouble(), anyDouble(), anyDouble());
+
+            // 2. Main-thread tick populates cache once and throttles for ~20 ticks
+            bukkit.when(Bukkit::isPrimaryThread).thenReturn(true);
+            manager.tickActiveBots();
+            manager.tickActiveBots();
+            verify(bot, times(1)).getNearbyEntities(anyDouble(), anyDouble(), anyDouble());
+
+            // 3. Off-main thread (and real async thread) reads cached live situation without calling getNearbyEntities
+            bukkit.when(Bukkit::isPrimaryThread).thenReturn(false);
+            AiPersonalityManager.BotProfile offMainById = pm.getProfile(botId, "MinerBot");
+            assertTrue(offMainById.currentSituation().contains("World: survival"));
+            assertTrue(offMainById.currentSituation().contains("Action: MINE"));
+
+            AiPersonalityManager.BotProfile asyncById = CompletableFuture.supplyAsync(
+                    () -> pm.getProfile(botId, "MinerBot")).get();
+            assertTrue(asyncById.currentSituation().contains("World: survival"));
+            assertTrue(asyncById.currentSituation().contains("Action: MINE"));
+
+            String asyncByName = CompletableFuture.supplyAsync(
+                    () -> manager.resolveLiveSituation(null, "minerbot")).get();
+            assertNotNull(asyncByName);
+            assertTrue(asyncByName.contains("Action: MINE"));
+            verify(bot, times(1)).getNearbyEntities(anyDouble(), anyDouble(), anyDouble());
+
+            // 4. Despawn clears cached situation; off-main lookup returns null cleanly
+            manager.onBotDespawn(botId);
+            assertNull(manager.resolveLiveSituation(botId, "MinerBot"));
+            verify(bot, times(1)).getNearbyEntities(anyDouble(), anyDouble(), anyDouble());
+        }
+    }
+
+    @Test
+    @DisplayName("Helper bot (FozmineBot) is excluded when exclude-helper-bot=true and included when false")
+    void testHelperBotExclusion() throws Exception {
+        Path cfgFile = tempDir.resolve("ai-config.yml");
+        Files.writeString(cfgFile, """
+                enabled: false
+                survival:
+                  god-mode: false
+                  exclude-helper-bot: true
+                """);
+
+        Logger logger = silentLogger();
+        AiBehaviorConfig config = new AiBehaviorConfig(tempDir.toFile(), logger);
+        LocalBehaviorBank bank = new LocalBehaviorBank(config, logger);
+
+        AiConfig aiConfig = mock(AiConfig.class);
+        when(aiConfig.isAiHelpEnabled()).thenReturn(true);
+        when(aiConfig.getAiHelpBotName()).thenReturn("FozmineBot");
+
+        ChatConfig chatConfig = mock(ChatConfig.class);
+        when(chatConfig.isEnabled()).thenReturn(true);
+        when(chatConfig.getMode()).thenReturn("ai");
+
+        ConfigManager configManager = mock(ConfigManager.class);
+        when(configManager.getChatConfig()).thenReturn(chatConfig);
+        when(configManager.isJoinLeaveMessageEnable()).thenReturn(false);
+
+        UUID normalId = UUID.randomUUID();
+        Player normalBot = mock(Player.class);
+        when(normalBot.getUniqueId()).thenReturn(normalId);
+        when(normalBot.getName()).thenReturn("Alex");
+        when(normalBot.isOnline()).thenReturn(true);
+
+        UUID helperId = UUID.randomUUID();
+        Player helperBot = mock(Player.class);
+        when(helperBot.getUniqueId()).thenReturn(helperId);
+        when(helperBot.getName()).thenReturn("FozmineBot");
+        when(helperBot.isOnline()).thenReturn(true);
+
+        MultiBotAiDispatcher dispatcher = mock(MultiBotAiDispatcher.class);
+        BotActionExecutor executor = mock(BotActionExecutor.class);
+        BotReflexMonitor reflexMonitor = mock(BotReflexMonitor.class);
+        BotWorldDistributor distributor = mock(BotWorldDistributor.class);
+        BotSurvivalLifecycleHandler survivalHandler = mock(BotSurvivalLifecycleHandler.class);
+        AiPersonalityManager personalityManager = new AiPersonalityManager(
+                tempDir.toFile(), logger, List.of("builder"), List.of("casual"));
+
+        FozmineSpoofCore plugin = mock(FozmineSpoofCore.class);
+        when(plugin.getLogger()).thenReturn(logger);
+        when(plugin.isEnabled()).thenReturn(false);
+        when(plugin.getAiConfig()).thenReturn(aiConfig);
+        when(plugin.getConfigManager()).thenReturn(configManager);
+        when(plugin.getAiPersonalityManager()).thenReturn(personalityManager);
+
+        AiBehaviorManager manager = new AiBehaviorManager(
+                plugin,
+                config,
+                bank,
+                mock(PlayerBehaviorCollector.class),
+                mock(AiApiClient.class),
+                mock(ProfileLearnerService.class),
+                dispatcher,
+                mock(BotMotionHumanizer.class),
+                executor,
+                reflexMonitor,
+                mock(LoadedChunkSafeLocator.class),
+                mock(StaggeredWorldPlacementQueue.class),
+                distributor,
+                survivalHandler,
+                personalityManager,
+                mock(AiLanguageService.class),
+                mock(AiChatProcessor.class),
+                () -> List.of(normalBot, helperBot)
+        );
+        when(plugin.getAiBehaviorManager()).thenReturn(manager);
+
+        verify(dispatcher).setActiveBotsSupplier(any());
+
+        // Start with exclude-helper-bot: true
+        manager.setRuntimeEnabled(true);
+        assertTrue(manager.isExcludedHelperBot(helperBot));
+        assertFalse(manager.isExcludedHelperBot(normalBot));
+        assertTrue(manager.isActiveBotUuid(normalId));
+        assertFalse(manager.isActiveBotUuid(helperId));
+        assertEquals(List.of(normalBot), manager.getOnlineActiveBots());
+
+        verify(survivalHandler).applySurvivalMode(normalBot);
+        verify(survivalHandler, never()).applySurvivalMode(helperBot);
+        verify(distributor).distributeOnlineBots(argThat(c -> c.size() == 1 && c.contains(normalBot)));
+        assertTrue(personalityManager.hasProfile(normalId, "Alex"));
+        assertFalse(personalityManager.hasProfile(helperId, "FozmineBot"));
+
+        // onBotSpawn & tickActiveBots skip helperBot
+        manager.onBotSpawn(helperBot);
+        verify(distributor, never()).enqueueBotPlacement(helperBot);
+        verify(dispatcher, never()).markDirty(helperBot, "SPAWN");
+
+        manager.tickActiveBots();
+        verify(reflexMonitor).evaluateAll(List.of(normalBot));
+        verify(executor).tickAll(List.of(normalBot));
+
+        // BotJoinQuitListener skips random persona assignment and onBotSpawn for helperBot
+        FozminespoofApi bridge = mock(FozminespoofApi.class);
+        when(bridge.isFakePlayer(helperId)).thenReturn(true);
+        when(plugin.getBridge()).thenReturn(bridge);
+        BotJoinQuitListener listener = new BotJoinQuitListener(plugin);
+        listener.onPlayerJoin(new PlayerJoinEvent(helperBot, "joined"));
+        assertFalse(personalityManager.hasProfile(helperId, "FozmineBot"));
+
+        // Reload with exclude-helper-bot: false -> helperBot is included
+        Files.writeString(cfgFile, """
+                enabled: true
+                survival:
+                  god-mode: false
+                  exclude-helper-bot: false
+                """);
+        manager.reload();
+        assertFalse(manager.isExcludedHelperBot(helperBot));
+        assertTrue(manager.isActiveBotUuid(helperId));
+        assertEquals(List.of(normalBot, helperBot), manager.getOnlineActiveBots());
+        verify(survivalHandler).applySurvivalMode(helperBot);
+    }
+
+    @Test
+    @DisplayName("applyReloadedConfig synchronizes runtime state without calling config.reload() twice")
+    void testApplyReloadedConfigAvoidsDoubleConfigReload() throws Exception {
+        Path cfgFile = tempDir.resolve("ai-config.yml");
+        Files.writeString(cfgFile, "enabled: false\n");
+        Logger logger = silentLogger();
+        AiBehaviorConfig spyConfig = spy(new AiBehaviorConfig(tempDir.toFile(), logger));
+        LocalBehaviorBank bank = new LocalBehaviorBank(spyConfig, logger);
+
+        FozmineSpoofCore plugin = mock(FozmineSpoofCore.class);
+        when(plugin.getLogger()).thenReturn(logger);
+        when(plugin.isEnabled()).thenReturn(false);
+
+        PlayerBehaviorCollector collector = mock(PlayerBehaviorCollector.class);
+        ProfileLearnerService learner = mock(ProfileLearnerService.class);
+        MultiBotAiDispatcher dispatcher = mock(MultiBotAiDispatcher.class);
+
+        AiBehaviorManager manager = new AiBehaviorManager(
+                plugin,
+                spyConfig,
+                bank,
+                collector,
+                mock(AiApiClient.class),
+                learner,
+                dispatcher,
+                mock(BotMotionHumanizer.class),
+                mock(BotActionExecutor.class),
+                mock(BotReflexMonitor.class),
+                List::of
+        );
+
+        Files.writeString(cfgFile, "enabled: true\n");
+        spyConfig.reload();
+        clearInvocations(spyConfig);
+
+        manager.applyReloadedConfig();
+        verify(spyConfig, never()).reload();
+        assertTrue(manager.isRuntimeEnabled());
+        assertTrue(manager.isStarted());
+        verify(collector).start();
+        verify(learner).start();
+        verify(dispatcher).start();
     }
 }

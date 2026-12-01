@@ -62,20 +62,33 @@ class AiDebugTracerTest {
     }
 
     @Test
-    @DisplayName("Redacts AIza, sk-, gsk_, Bearer tokens, and ?key= URLs in trace and redactSecrets")
+    @DisplayName("Redacts AIza, AQ., sk-, gsk_, Bearer tokens, generic credentials, and ?key= URLs in trace and redactSecrets")
     void testSecretRedaction() {
         String raw = "url=https://generativelanguage.googleapis.com/v1beta/models/gemini:generateContent?key=AIzaSyDummySecret123456 "
+                + "aq=AQ.Ab8RN6DummyGoogleKey_XYZ.999 "
+                + "apiKey=myInlineSecret api-key: hyphenSecret token=tokSecret123 secret=rawSecret456 "
                 + "auth=Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig "
                 + "openai=sk-proj-abc123XYZ groq=gsk_testGroqSecret999 key=rawQuerySecret";
 
         String redacted = AiDebugTracer.redactSecrets(raw);
         assertFalse(redacted.contains("AIzaSyDummySecret123456"));
+        assertFalse(redacted.contains("AQ.Ab8RN6DummyGoogleKey_XYZ.999"));
+        assertFalse(redacted.contains("myInlineSecret"));
+        assertFalse(redacted.contains("hyphenSecret"));
+        assertFalse(redacted.contains("tokSecret123"));
+        assertFalse(redacted.contains("rawSecret456"));
         assertFalse(redacted.contains("eyJhbGciOiJIUzI1NiJ9"));
         assertFalse(redacted.contains("sk-proj-abc123XYZ"));
         assertFalse(redacted.contains("gsk_testGroqSecret999"));
         assertFalse(redacted.contains("rawQuerySecret"));
         assertTrue(redacted.contains("?key=[REDACTED]"));
+        assertTrue(redacted.contains("aq=[REDACTED]"));
+        assertTrue(redacted.contains("apiKey=[REDACTED]"));
+        assertTrue(redacted.contains("api-key: [REDACTED]"));
+        assertTrue(redacted.contains("token=[REDACTED]"));
+        assertTrue(redacted.contains("secret=[REDACTED]"));
         assertTrue(redacted.contains("Bearer [REDACTED]"));
+        assertEquals(redacted, AiDebugTracer.redactSecrets(redacted), "Redaction must be idempotent");
 
         DebugLogger.setDebugEnabled(true);
         AiDebugTracer.trace(AiDebugTracer.Category.BEHAVIOR, logger, "Request failed: %s", raw);
@@ -83,6 +96,8 @@ class AiDebugTracerTest {
         String logged = records.get(0).getMessage();
         assertTrue(logged.contains("[AI-BEHAVIOR]"));
         assertFalse(logged.contains("AIzaSyDummySecret123456"));
+        assertFalse(logged.contains("AQ.Ab8RN6DummyGoogleKey_XYZ.999"));
+        assertFalse(logged.contains("myInlineSecret"));
         assertFalse(logged.contains("sk-proj-abc123XYZ"));
         assertFalse(logged.contains("gsk_testGroqSecret999"));
         assertFalse(logged.contains("eyJhbGciOiJIUzI1NiJ9"));

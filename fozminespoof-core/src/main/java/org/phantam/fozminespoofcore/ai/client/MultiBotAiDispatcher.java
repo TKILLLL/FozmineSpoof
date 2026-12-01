@@ -105,7 +105,7 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
     private final AiApiClient aiApiClient;
     private final ProfileProvider profileProvider;
     private final DecisionApplier decisionApplier;
-    private final Supplier<Collection<Player>> activeBotsSupplier;
+    private volatile Supplier<Collection<Player>> activeBotsSupplier;
     private final Supplier<String> worldTimePhaseSupplier;
     private final Supplier<String> recentChatSupplier;
     private final Executor mainThreadExecutor;
@@ -271,6 +271,10 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
         this.personaProvider = personaProvider;
         this.chatInterceptor = chatInterceptor;
         this.logger = logger != null ? logger : Logger.getLogger(MultiBotAiDispatcher.class.getName());
+    }
+
+    public void setActiveBotsSupplier(Supplier<Collection<Player>> activeBotsSupplier) {
+        this.activeBotsSupplier = activeBotsSupplier != null ? activeBotsSupplier : List::of;
     }
 
     public void setPersonaProvider(Function<Player, BotPersonaInfo> personaProvider) {
