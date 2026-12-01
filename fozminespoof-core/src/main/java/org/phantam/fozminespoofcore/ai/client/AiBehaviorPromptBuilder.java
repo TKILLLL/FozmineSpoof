@@ -10,6 +10,7 @@ import org.phantam.fozminespoofcore.ai.model.ContextVector;
 import org.phantam.fozminespoofcore.ai.model.ReflexState;
 import org.phantam.fozminespoofcore.ai.model.ServerBehaviorProfile;
 import org.phantam.fozminespoofcore.ai.model.StrategicState;
+import org.phantam.fozminespoofcore.ai.plan.GoalType;
 
 import java.util.HashSet;
 import java.util.List;
@@ -46,6 +47,15 @@ public final class AiBehaviorPromptBuilder {
         double flee = config != null ? config.getFleeWeight() : 1.0;
         double idle = config != null ? config.getIdleWeight() : 1.0;
         boolean allowChat = config == null || config.isAllowBehaviorChat();
+        boolean planningEnabled = config == null || config.isPlanningEnabled();
+        boolean allowBuilding = config == null || config.isAllowBuilding();
+        int minSteps = config != null ? Math.max(1, config.getSequenceMinSteps()) : 3;
+        int maxSteps = config != null ? Math.max(minSteps, config.getSequenceMaxSteps()) : 6;
+        String durationSeconds = (config != null
+                && config.getSequenceDurationSeconds() != null
+                && !config.getSequenceDurationSeconds().isBlank())
+                ? config.getSequenceDurationSeconds().trim()
+                : "45-150";
 
         String chatGuidance = allowChat
                 ? """
@@ -59,16 +69,37 @@ public final class AiBehaviorPromptBuilder {
                   - Behavior chat is currently disabled: NEVER select state "CHAT" and ALWAYS set "chatMessage": null.
                   """;
 
+        String planningGuidance = planningEnabled
+                ? String.format(Locale.ROOT, """
+                  MULTI-STEP SEQUENCE & GOAL PLANNING:
+                  - Plan realistic %d-%d step sequences totaling %ss via "sequence": [{"state":..., "durationTicks":..., "reason":...}, ...] AND/OR initiate a high-level goal via "goalType": "NONE|BUILD_SHELTER|BUILD_HOUSE|GATHER_RESOURCES|EXPLORE|HUNT_MOBS|PATROL_AREA" and "blueprintId": "tiny_shelter|wooden_cabin|stone_outpost" (nullable).
+                  - Always keep top-level "state" as the immediate step 1 action for compatibility.
+                  - Continue naturally from each bot's "recentActionLog" and "activeGoalSummary" without repeating identical idle loops.
+                  %s""",
+                  minSteps,
+                  maxSteps,
+                  durationSeconds,
+                  allowBuilding
+                          ? "- Use BUILD / BUILD_SHELTER / BUILD_HOUSE with a matching blueprintId when building shelter or camps.\n"
+                          : "- Building is currently disabled: avoid BUILD, BUILD_SHELTER, and BUILD_HOUSE (use goalType \"NONE\" or non-build goals).\n")
+                : "";
+
+        String responseSchemaHint = planningEnabled
+                ? """
+                  {"decisions":[{"botId":"...","state":"IDLE|WANDER|MOVE_TO|MINE|GATHER|ATTACK|FLEE|EAT|CHAT|LOOK_AROUND|FOLLOW|SOCIALIZE|BUILD","targetX":0.0,"targetY":64.0,"targetZ":0.0,"targetEntity":null,"chatMessage":null,"durationTicks":80,"urgency":0.5,"reason":"max 5 short words","goalType":"NONE","blueprintId":null,"sequence":[{"state":"GATHER","durationTicks":240,"reason":"max 5 short words"}]}]}"""
+                : """
+                  {"decisions":[{"botId":"...","state":"IDLE|WANDER|MOVE_TO|MINE|GATHER|ATTACK|FLEE|EAT|CHAT|LOOK_AROUND|FOLLOW|SOCIALIZE|BUILD","targetX":0.0,"targetY":64.0,"targetZ":0.0,"targetEntity":null,"chatMessage":null,"durationTicks":80,"urgency":0.5,"reason":"max 5 short words"}]}""";
+
         return String.format(Locale.ROOT, """
                 You are a Minecraft multiplayer bot strategic coordinator.
-                Given the learned ServerBehaviorProfile and a batch of bot snapshots (each with botName, personality, speakingStyle, equipmentSummary, world, biome, context, nearestEntityName, recentChatSnippet), assign each bot a realistic, human-like next strategic action.
+                Given the learned ServerBehaviorProfile and a batch of bot snapshots (each with botName, personality, speakingStyle, equipmentSummary, world, biome, context, nearestEntityName, recentChatSnippet, recentActionLog, activeGoalSummary), assign each bot a realistic, human-like next strategic action.
                 Behavior-weights guidance (higher means prefer more often; 0.0 means avoid): combat=%.2f, gather=%.2f, wander=%.2f, socialize=%.2f, flee=%.2f, idle=%.2f.
                 Match each bot's action choice to its personality, equipmentSummary, biome, world, and context.
-                %sRespond strictly with valid JSON matching:
-                {"decisions":[{"botId":"...","state":"IDLE|WANDER|MOVE_TO|MINE|GATHER|ATTACK|FLEE|EAT|CHAT|LOOK_AROUND|FOLLOW|SOCIALIZE","targetX":0.0,"targetY":64.0,"targetZ":0.0,"targetEntity":null,"chatMessage":null,"durationTicks":80,"urgency":0.5,"reason":"max 5 short words"}]}
-                Echo each bot's "botId" exactly. Keep targetX/Y/Z null unless state is MOVE_TO, MINE, GATHER, or FLEE. Keep "reason" <= 5 short words, single-line JSON with no newlines or verbose prose.
+                %s%sRespond strictly with valid JSON matching:
+                %s
+                Echo each bot's "botId" exactly. Keep targetX/Y/Z null unless state is MOVE_TO, MINE, GATHER, BUILD, or FLEE. Keep "reason" <= 5 short words, single-line JSON with no newlines or verbose prose.
                 """.trim(),
-                combat, gather, wander, socialize, flee, idle, chatGuidance);
+                combat, gather, wander, socialize, flee, idle, chatGuidance, planningGuidance, responseSchemaHint);
     }
 
     /**
@@ -122,6 +153,8 @@ public final class AiBehaviorPromptBuilder {
             addIfNonBlank(botObj, "biome", bot.biome());
             addIfNonBlank(botObj, "nearestEntityName", bot.nearestEntityName());
             addIfNonBlank(botObj, "recentChatSnippet", bot.recentChatSnippet());
+            addIfNonBlank(botObj, "recentActionLog", bot.recentActionLog());
+            addIfNonBlank(botObj, "activeGoalSummary", bot.activeGoalSummary());
             botsArr.add(botObj);
         }
         root.add("bots", botsArr);
@@ -135,13 +168,7 @@ public final class AiBehaviorPromptBuilder {
         JsonObject itemProps = new JsonObject();
         itemProps.add("botId", schemaType("STRING"));
 
-        JsonObject stateSchema = schemaType("STRING");
-        JsonArray stateEnum = new JsonArray();
-        for (StrategicState s : StrategicState.values()) {
-            stateEnum.add(s.name());
-        }
-        stateSchema.add("enum", stateEnum);
-        itemProps.add("state", stateSchema);
+        itemProps.add("state", buildStrategicStateSchema());
 
         itemProps.add("targetX", schemaNullable("NUMBER"));
         itemProps.add("targetY", schemaNullable("NUMBER"));
@@ -152,6 +179,39 @@ public final class AiBehaviorPromptBuilder {
         itemProps.add("urgency", schemaType("NUMBER"));
         itemProps.add("reason", schemaType("STRING"));
 
+        JsonObject goalTypeSchema = schemaNullable("STRING");
+        JsonArray goalTypeEnum = new JsonArray();
+        for (GoalType g : GoalType.values()) {
+            goalTypeEnum.add(g.name());
+        }
+        goalTypeSchema.add("enum", goalTypeEnum);
+        itemProps.add("goalType", goalTypeSchema);
+
+        JsonObject blueprintSchema = schemaNullable("STRING");
+        JsonArray blueprintEnum = new JsonArray();
+        blueprintEnum.add("tiny_shelter");
+        blueprintEnum.add("wooden_cabin");
+        blueprintEnum.add("stone_outpost");
+        blueprintSchema.add("enum", blueprintEnum);
+        itemProps.add("blueprintId", blueprintSchema);
+
+        JsonObject stepProps = new JsonObject();
+        stepProps.add("state", buildStrategicStateSchema());
+        stepProps.add("targetX", schemaNullable("NUMBER"));
+        stepProps.add("targetY", schemaNullable("NUMBER"));
+        stepProps.add("targetZ", schemaNullable("NUMBER"));
+        stepProps.add("targetEntity", schemaNullable("STRING"));
+        stepProps.add("chatMessage", schemaNullable("STRING"));
+        stepProps.add("durationTicks", schemaType("INTEGER"));
+        stepProps.add("reason", schemaType("STRING"));
+        JsonObject stepSchema = schemaObject(stepProps, "state", "durationTicks", "reason");
+
+        JsonObject sequenceArray = new JsonObject();
+        sequenceArray.addProperty("type", "ARRAY");
+        sequenceArray.addProperty("nullable", true);
+        sequenceArray.add("items", stepSchema);
+        itemProps.add("sequence", sequenceArray);
+
         JsonObject itemSchema = schemaObject(itemProps, "botId", "state", "durationTicks", "urgency", "reason");
 
         JsonObject decisionsArray = new JsonObject();
@@ -161,6 +221,16 @@ public final class AiBehaviorPromptBuilder {
         JsonObject rootProps = new JsonObject();
         rootProps.add("decisions", decisionsArray);
         return schemaObject(rootProps, "decisions");
+    }
+
+    private static JsonObject buildStrategicStateSchema() {
+        JsonObject stateSchema = schemaType("STRING");
+        JsonArray stateEnum = new JsonArray();
+        for (StrategicState s : StrategicState.values()) {
+            stateEnum.add(s.name());
+        }
+        stateSchema.add("enum", stateEnum);
+        return stateSchema;
     }
 
     /**

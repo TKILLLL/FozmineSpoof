@@ -72,7 +72,16 @@ class AiProviderAdapterTest {
         JsonObject schemaBody = JsonParser.parseString(readBody(schemaReq.request())).getAsJsonObject();
         JsonObject schemaGenConfig = schemaBody.getAsJsonObject("generationConfig");
         assertTrue(schemaGenConfig.has("responseSchema"));
-        assertEquals("OBJECT", schemaGenConfig.getAsJsonObject("responseSchema").get("type").getAsString());
+        JsonObject responseSchema = schemaGenConfig.getAsJsonObject("responseSchema");
+        assertEquals("OBJECT", responseSchema.get("type").getAsString());
+        JsonObject decisionItemProps = responseSchema.getAsJsonObject("properties")
+                .getAsJsonObject("decisions")
+                .getAsJsonObject("items")
+                .getAsJsonObject("properties");
+        assertTrue(decisionItemProps.has("sequence"));
+        assertTrue(decisionItemProps.has("goalType"));
+        assertTrue(decisionItemProps.has("blueprintId"));
+        assertTrue(decisionItemProps.getAsJsonObject("state").getAsJsonArray("enum").toString().contains("BUILD"));
     }
 
     @Test

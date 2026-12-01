@@ -26,6 +26,9 @@ import org.phantam.fozminespoofcore.ai.model.ProfileProvider;
 import org.phantam.fozminespoofcore.ai.model.ReflexState;
 import org.phantam.fozminespoofcore.ai.model.ServerBehaviorProfile;
 import org.phantam.fozminespoofcore.ai.model.StrategicState;
+import org.phantam.fozminespoofcore.ai.plan.BotGoalPlan;
+import org.phantam.fozminespoofcore.ai.plan.BotPlanController;
+import org.phantam.fozminespoofcore.ai.plan.GoalType;
 
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
@@ -653,6 +656,197 @@ class MultiBotAiDispatcherTest {
             verify(applier).applyStrategicDecision(eq(bot3), argThat(c -> c.state() == StrategicState.WANDER));
         } finally {
             dispatcher.stop();
+        }
+    }
+
+    @Test
+    @DisplayName("Skips periodic and low-priority LLM requests for bots with pending plan work, but flushes urgent interrupts and includes memory/goal in snapshots")
+    void testSkipsBusyPlanBotsUnlessUrgentInterruptAndPopulatesMemory() throws Exception {
+        AiBehaviorConfig config = writeConfig("""
+                enabled: true
+                api:
+                  provider: "GEMINI"
+                  api-key: "AIzaPlanSkipKey"
+                dispatcher:
+                  enabled: true
+                  min-decision-cooldown-ticks: 0
+                  periodic-refresh-ticks: 50
+                planning:
+                  enabled: true
+                  proactive-autonomy: true
+                """);
+
+        UUID busyId = UUID.randomUUID();
+        UUID freeId = UUID.randomUUID();
+        Player busyBot = mockBot(busyId, "BuilderBot", 20.0, 20, Material.OAK_PLANKS);
+        Player freeBot = mockBot(freeId, "IdleBot", 20.0, 20, Material.IRON_PICKAXE);
+
+        BotPlanController planController = new BotPlanController(config);
+        planController.enqueueSequence(busyId, List.of(
+                new BatchDecisionResponse.PlannedStep(StrategicState.BUILD, 10.0, 64.0, 20.0, null, null, 200, "place walls")
+        ), true);
+        BotGoalPlan goal = planController.startGoal(busyId, GoalType.BUILD_SHELTER, "tiny_shelter");
+        goal.setAnchor("world", 10, 64, 20);
+        goal.setPhase(BotGoalPlan.Phase.BUILDING);
+        planController.recordActionOutcome(busyId, "GATHER", "oak_log", "ok");
+
+        List<BatchDecisionRequest> capturedRequests = new ArrayList<>();
+        AiApiClient mockClient = mock(AiApiClient.class);
+        when(mockClient.isConfigured()).thenReturn(true);
+        when(mockClient.isRateLimited()).thenReturn(false);
+        when(mockClient.requestBatchDecisions(any())).thenAnswer(inv -> {
+            BatchDecisionRequest req = inv.getArgument(0);
+            capturedRequests.add(req);
+            List<BatchDecisionResponse.BotCommand> cmds = req.bots().stream()
+                    .map(b -> new BatchDecisionResponse.BotCommand(
+                            b.botId(), StrategicState.WANDER, null, null, null, null, null, 60, 0.5, "ok"))
+                    .toList();
+            return CompletableFuture.completedFuture(new BatchDecisionResponse(cmds));
+        });
+
+        DecisionApplier applier = mock(DecisionApplier.class);
+        when(applier.getCurrentStrategicState(any())).thenReturn(StrategicState.IDLE);
+        when(applier.getCurrentReflexState(any())).thenReturn(ReflexState.NONE);
+        when(applier.isActionCompleted(any())).thenReturn(true);
+
+        AtomicLong tickClock = new AtomicLong(100L);
+        MultiBotAiDispatcher dispatcher = new MultiBotAiDispatcher(
+                config, mockClient, ServerBehaviorProfile::coldStartDefault, applier,
+                () -> List.of(busyBot, freeBot), () -> "DAY", () -> "",
+                Runnable::run, tickClock::get, silentLogger()
+        );
+        dispatcher.setPlanController(planController);
+        assertSame(planController, dispatcher.getPlanController());
+
+        try {
+            // Low-priority dirty trigger + periodic refresh on busyBot must be skipped; only freeBot hits LLM
+            dispatcher.markDirty(busyBot, "RECENT_CHAT");
+            dispatcher.flushBatchCycle().get(5, TimeUnit.SECONDS);
+            assertEquals(0, dispatcher.getPendingDirtyCount());
+            assertEquals(1, capturedRequests.size());
+            assertEquals(1, capturedRequests.get(0).bots().size());
+            assertEquals(freeId.toString(), capturedRequests.get(0).bots().get(0).botId());
+
+            // Advance past periodicRefreshTicks: busyBot is STILL skipped while plan has pending work
+            tickClock.addAndGet(100L);
+            dispatcher.flushBatchCycle().get(5, TimeUnit.SECONDS);
+            assertEquals(2, capturedRequests.size());
+            assertEquals(1, capturedRequests.get(1).bots().size());
+            assertEquals(freeId.toString(), capturedRequests.get(1).bots().get(0).botId());
+
+            // Urgent DAMAGED interrupt MUST immediately dispatch busyBot and populate memory + activeGoalSummary
+            dispatcher.markDirty(busyBot, "DAMAGED");
+            dispatcher.flushBatchCycle().get(5, TimeUnit.SECONDS);
+            assertEquals(3, capturedRequests.size());
+            BatchDecisionRequest urgentReq = capturedRequests.get(2);
+            BatchDecisionRequest.BotSnapshot busySnap = urgentReq.bots().stream()
+                    .filter(b -> b.botId().equals(busyId.toString()))
+                    .findFirst()
+                    .orElseThrow();
+            assertEquals("DAMAGED", busySnap.triggerReason());
+            assertTrue(busySnap.recentActionLog().contains("GATHER(oak_log)->ok"),
+                    "Expected recentActionLog in snapshot, got: " + busySnap.recentActionLog());
+            assertTrue(busySnap.activeGoalSummary().contains("BUILD_SHELTER:BUILDING"),
+                    "Expected activeGoalSummary in snapshot, got: " + busySnap.activeGoalSummary());
+
+            // MANUAL_DISPATCH via dispatchNowAsync also dispatches busyBot
+            BatchDecisionResponse manualResp = dispatcher.dispatchNowAsync().get(5, TimeUnit.SECONDS);
+            assertEquals(2, manualResp.decisions().size());
+        } finally {
+            dispatcher.stop();
+        }
+    }
+
+    @Test
+    @DisplayName("Proactive autonomy generates multi-step sequence and BUILD_SHELTER goal for idle bots when unconfigured or API fails")
+    void testProactiveAutonomyGeneratesMultiStepSequenceWhenUnconfiguredOrApiFails() throws Exception {
+        AiBehaviorConfig config = writeConfig("""
+                enabled: true
+                api:
+                  provider: "GEMINI"
+                  api-key: ""
+                behavior-weights:
+                  combat: 0.5
+                  gather: 2.0
+                  wander: 1.0
+                dispatcher:
+                  enabled: true
+                  min-decision-cooldown-ticks: 0
+                  cold-start-fallback-enabled: true
+                planning:
+                  enabled: true
+                  proactive-autonomy: true
+                  sequence-min-steps: 3
+                  sequence-max-steps: 6
+                  allow-building: true
+                """);
+
+        UUID botId = UUID.randomUUID();
+        Player idleBot = mockBot(botId, "AutonomyBot", 20.0, 20, Material.WOODEN_AXE);
+
+        BotPlanController planController = new BotPlanController(config);
+        AiApiClient unconfiguredClient = new AiApiClient(config, silentLogger());
+
+        DecisionApplier applier = mock(DecisionApplier.class);
+        when(applier.getCurrentStrategicState(botId)).thenReturn(StrategicState.IDLE);
+        when(applier.getCurrentReflexState(botId)).thenReturn(ReflexState.NONE);
+        when(applier.isActionCompleted(botId)).thenReturn(true);
+
+        AtomicLong tickClock = new AtomicLong(100L);
+        MultiBotAiDispatcher dispatcher = new MultiBotAiDispatcher(
+                config, unconfiguredClient, ServerBehaviorProfile::coldStartDefault, applier,
+                () -> List.of(idleBot), () -> "DAY", () -> "",
+                Runnable::run, tickClock::get, silentLogger()
+        );
+        dispatcher.setPlanController(planController);
+
+        try {
+            boolean observedBuildGoal = false;
+            for (int cycle = 0; cycle < 3; cycle++) {
+                tickClock.addAndGet(10L);
+                BatchDecisionResponse resp = dispatcher.flushBatchCycle().get(5, TimeUnit.SECONDS);
+                assertEquals(1, resp.decisions().size());
+                BatchDecisionResponse.BotCommand cmd = resp.decisions().get(0);
+                assertTrue(cmd.sequence().size() >= 3 && cmd.sequence().size() <= 6,
+                        "Expected 3-6 proactive steps, got: " + cmd.sequence().size());
+                assertEquals(cmd.sequence().get(0).state(), cmd.state());
+                assertTrue(cmd.durationTicks() > 80, "Expected realistic step duration, got: " + cmd.durationTicks());
+                if (cmd.sequence().stream().anyMatch(s -> s.state() == StrategicState.BUILD)) {
+                    assertEquals("BUILD_SHELTER", cmd.goalType());
+                    assertEquals("tiny_shelter", cmd.blueprintId());
+                    observedBuildGoal = true;
+                }
+            }
+            assertTrue(observedBuildGoal, "Expected at least one cycle to trigger BUILD_SHELTER sequence");
+            verify(applier, times(3)).applyStrategicDecision(eq(idleBot), any());
+
+            // Also verify proactive sequence kicks in when configured AI client fails / returns null
+            AiApiClient failingClient = mock(AiApiClient.class);
+            when(failingClient.isConfigured()).thenReturn(true);
+            when(failingClient.isRateLimited()).thenReturn(false);
+            when(failingClient.requestBatchDecisions(any())).thenReturn(CompletableFuture.completedFuture(null));
+
+            DecisionApplier applier2 = mock(DecisionApplier.class);
+            when(applier2.getCurrentStrategicState(botId)).thenReturn(StrategicState.IDLE);
+            when(applier2.getCurrentReflexState(botId)).thenReturn(ReflexState.NONE);
+            when(applier2.isActionCompleted(botId)).thenReturn(true);
+
+            MultiBotAiDispatcher failingDispatcher = new MultiBotAiDispatcher(
+                    config, failingClient, ServerBehaviorProfile::coldStartDefault, applier2,
+                    () -> List.of(idleBot), () -> "DAY", () -> "",
+                    Runnable::run, tickClock::get, silentLogger()
+            );
+            failingDispatcher.setPlanController(planController);
+            try {
+                BatchDecisionResponse apiFailResp = failingDispatcher.flushBatchCycle().get(5, TimeUnit.SECONDS);
+                assertEquals(1, apiFailResp.decisions().size());
+                assertTrue(apiFailResp.decisions().get(0).sequence().size() >= 3);
+            } finally {
+                failingDispatcher.stop();
+            }
+        } finally {
+            dispatcher.stop();
+            unconfiguredClient.shutdown();
         }
     }
 

@@ -1,5 +1,6 @@
 package org.phantam.fozminespoofcore.ai.client;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import org.junit.jupiter.api.DisplayName;
@@ -12,11 +13,14 @@ import org.phantam.fozminespoofcore.ai.model.ContextVector;
 import org.phantam.fozminespoofcore.ai.model.ReflexState;
 import org.phantam.fozminespoofcore.ai.model.ServerBehaviorProfile;
 import org.phantam.fozminespoofcore.ai.model.StrategicState;
+import org.phantam.fozminespoofcore.ai.plan.GoalType;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.logging.Logger;
 
@@ -159,9 +163,95 @@ class AiBehaviorPromptBuilderTest {
                 .getAsJsonObject("items")
                 .getAsJsonObject("properties");
         assertEquals(StrategicState.values().length, itemProps.getAsJsonObject("state").getAsJsonArray("enum").size());
+        assertTrue(itemProps.has("sequence"));
+        assertTrue(itemProps.has("goalType"));
+        assertTrue(itemProps.has("blueprintId"));
 
         JsonObject profileSchema = AiBehaviorPromptBuilder.buildProfileSynthesisResponseSchema();
         assertEquals(9, profileSchema.getAsJsonObject("properties").size());
         assertEquals(9, profileSchema.getAsJsonArray("required").size());
+    }
+
+    @Test
+    @DisplayName("Batch prompt serializes non-blank memory/goal fields, guides multi-step planning, and schema covers sequence/goalType/blueprintId/BUILD")
+    void testSequenceGoalMemoryPromptAndResponseSchema() throws Exception {
+        Files.writeString(tempDir.resolve("ai-config.yml"), """
+                enabled: true
+                planning:
+                  enabled: true
+                  sequence-min-steps: 3
+                  sequence-max-steps: 6
+                  sequence-duration-seconds: "45-150"
+                  allow-building: true
+                """);
+        Logger logger = Logger.getLogger("PromptBuilderPlanning-" + UUID.randomUUID());
+        logger.setUseParentHandlers(false);
+        AiBehaviorConfig planningConfig = new AiBehaviorConfig(tempDir.toFile(), logger, null);
+
+        String sysPrompt = AiBehaviorPromptBuilder.buildBatchDecisionSystemPrompt(planningConfig);
+        assertTrue(sysPrompt.contains("3-6 step sequences"));
+        assertTrue(sysPrompt.contains("45-150s"));
+        assertTrue(sysPrompt.contains("BUILD_SHELTER"));
+        assertTrue(sysPrompt.contains("tiny_shelter|wooden_cabin|stone_outpost"));
+        assertTrue(sysPrompt.contains("recentActionLog"));
+        assertTrue(sysPrompt.contains("activeGoalSummary"));
+        assertTrue(sysPrompt.contains("BUILD"));
+
+        ContextVector ctx = new ContextVector(1.0, 0.9, 1.0, 0.0, false, ContextVector.HeldItemCategory.TOOL);
+        BatchDecisionRequest.BotSnapshot withMemory = new BatchDecisionRequest.BotSnapshot(
+                "bot-mem", "BuilderBob", "crafty builder", "relaxed", "hand=IRON_AXE",
+                StrategicState.BUILD, ReflexState.NONE, "PERIODIC_REFRESH", ctx,
+                "world", 10.0, 64.0, 20.0, "FOREST", "", "",
+                "GATHER(oak_log)->ok; BUILD(floor)->ok",
+                "BUILD_SHELTER:BUILDING 9/34 (26%) @(10,64,20)"
+        );
+        BatchDecisionRequest.BotSnapshot blankMemory = new BatchDecisionRequest.BotSnapshot(
+                "bot-blank", "ScoutSue", "", "", "",
+                StrategicState.IDLE, ReflexState.NONE, "", ctx,
+                "world", 0.0, 64.0, 0.0, "PLAINS", "", "",
+                "   ", ""
+        );
+        String userPrompt = AiBehaviorPromptBuilder.buildBatchDecisionUserPrompt(
+                new BatchDecisionRequest(ServerBehaviorProfile.coldStartDefault(), 500L, "DAY",
+                        List.of(withMemory, blankMemory))
+        );
+        JsonObject root = JsonParser.parseString(userPrompt).getAsJsonObject();
+        JsonArray botsArr = root.getAsJsonArray("bots");
+        assertEquals(2, botsArr.size());
+
+        JsonObject bobJson = botsArr.get(0).getAsJsonObject();
+        assertEquals("GATHER(oak_log)->ok; BUILD(floor)->ok", bobJson.get("recentActionLog").getAsString());
+        assertEquals("BUILD_SHELTER:BUILDING 9/34 (26%) @(10,64,20)", bobJson.get("activeGoalSummary").getAsString());
+
+        JsonObject sueJson = botsArr.get(1).getAsJsonObject();
+        assertFalse(sueJson.has("recentActionLog"));
+        assertFalse(sueJson.has("activeGoalSummary"));
+
+        JsonObject batchSchema = AiBehaviorPromptBuilder.buildBatchDecisionResponseSchema();
+        JsonObject itemProps = batchSchema.getAsJsonObject("properties")
+                .getAsJsonObject("decisions")
+                .getAsJsonObject("items")
+                .getAsJsonObject("properties");
+
+        Set<String> stateEnum = new HashSet<>();
+        itemProps.getAsJsonObject("state").getAsJsonArray("enum").forEach(e -> stateEnum.add(e.getAsString()));
+        assertTrue(stateEnum.contains("BUILD"));
+
+        Set<String> goalEnum = new HashSet<>();
+        itemProps.getAsJsonObject("goalType").getAsJsonArray("enum").forEach(e -> goalEnum.add(e.getAsString()));
+        assertEquals(GoalType.values().length, goalEnum.size());
+        assertTrue(goalEnum.contains("BUILD_SHELTER"));
+        assertTrue(goalEnum.contains("BUILD_HOUSE"));
+
+        Set<String> blueprintEnum = new HashSet<>();
+        itemProps.getAsJsonObject("blueprintId").getAsJsonArray("enum").forEach(e -> blueprintEnum.add(e.getAsString()));
+        assertTrue(blueprintEnum.containsAll(Set.of("tiny_shelter", "wooden_cabin", "stone_outpost")));
+
+        JsonObject sequenceSchema = itemProps.getAsJsonObject("sequence");
+        assertEquals("ARRAY", sequenceSchema.get("type").getAsString());
+        JsonObject stepProps = sequenceSchema.getAsJsonObject("items").getAsJsonObject("properties");
+        assertTrue(stepProps.has("state"));
+        assertTrue(stepProps.has("durationTicks"));
+        assertTrue(stepProps.has("reason"));
     }
 }

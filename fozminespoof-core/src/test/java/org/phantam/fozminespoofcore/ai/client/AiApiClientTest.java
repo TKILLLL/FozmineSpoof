@@ -116,7 +116,7 @@ class AiApiClientTest {
             assertEquals("application/json", genConfig.get("responseMimeType").getAsString());
             assertTrue(genConfig.has("responseSchema"));
             assertEquals("OBJECT", genConfig.getAsJsonObject("responseSchema").get("type").getAsString());
-            assertEquals(512, genConfig.get("maxOutputTokens").getAsInt());
+            assertEquals(680, genConfig.get("maxOutputTokens").getAsInt());
             assertEquals(0, genConfig.getAsJsonObject("thinkingConfig").get("thinkingBudget").getAsInt());
         } finally {
             client.shutdown();
@@ -176,7 +176,7 @@ class AiApiClientTest {
                 "http://127.0.0.1:" + port + "/models/"
         );
         try {
-            // 10 bots -> 320 + 10 * 180 = 2120
+            // 10 bots -> 420 + 10 * 260 = 3020
             List<BatchDecisionRequest.BotSnapshot> tenBots = new ArrayList<>();
             ContextVector ctx = new ContextVector(1.0, 1.0, 1.0, 0.0, 0.0, 0.0);
             for (int i = 0; i < 10; i++) {
@@ -203,7 +203,11 @@ class AiApiClientTest {
                     new BatchDecisionRequest(ServerBehaviorProfile.coldStartDefault(), 2L, "DAY", twentyFiveBots)
             ).get(5, TimeUnit.SECONDS));
 
-            assertEquals(List.of(2120, 4096), capturedMaxTokens);
+            assertEquals(List.of(3020, 4096), capturedMaxTokens);
+            assertEquals(3020, client.resolveBatchDecisionMaxTokens(
+                    new BatchDecisionRequest(ServerBehaviorProfile.coldStartDefault(), 3L, "DAY", tenBots)));
+            assertEquals(4096, client.resolveBatchDecisionMaxTokens(
+                    new BatchDecisionRequest(ServerBehaviorProfile.coldStartDefault(), 4L, "DAY", twentyFiveBots)));
             assertTrue(logs.stream().anyMatch(m -> m.contains("[AI-BEHAVIOR]")
                             && m.contains("failed domain parse")
                             && m.contains("finishReason=MAX_TOKENS")
@@ -270,7 +274,7 @@ class AiApiClientTest {
             JsonObject sent = JsonParser.parseString(capturedBody.get()).getAsJsonObject();
             assertEquals("gpt-4o-mini", sent.get("model").getAsString());
             assertEquals("json_object", sent.getAsJsonObject("response_format").get("type").getAsString());
-            assertEquals(600, sent.get("max_completion_tokens").getAsInt());
+            assertEquals(680, sent.get("max_completion_tokens").getAsInt());
         } finally {
             openAiClient.shutdown();
         }

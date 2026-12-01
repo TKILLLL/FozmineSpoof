@@ -166,7 +166,7 @@ public class AiApiClient {
         }
         String systemPrompt = AiBehaviorPromptBuilder.buildBatchDecisionSystemPrompt(config);
         String userPayload = AiBehaviorPromptBuilder.buildBatchDecisionUserPrompt(request);
-        int effectiveMaxTokens = Math.min(4096, Math.max(config.getMaxTokens(), 320 + request.bots().size() * 180));
+        int effectiveMaxTokens = resolveBatchDecisionMaxTokens(request);
         return executeStructuredJsonRequest(
                 AiDebugTracer.Category.BEHAVIOR,
                 AiTrafficController.Priority.BEHAVIOR_BATCH,
@@ -179,6 +179,11 @@ public class AiApiClient {
                     return (parsed != null && !parsed.decisions().isEmpty()) ? parsed : null;
                 }
         );
+    }
+
+    int resolveBatchDecisionMaxTokens(BatchDecisionRequest request) {
+        int botsCount = (request != null && request.bots() != null) ? request.bots().size() : 0;
+        return Math.min(4096, Math.max(config.getMaxTokens(), 420 + botsCount * 260));
     }
 
     /**
