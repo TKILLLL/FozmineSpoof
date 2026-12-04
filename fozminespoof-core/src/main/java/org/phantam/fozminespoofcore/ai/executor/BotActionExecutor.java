@@ -5,7 +5,12 @@ import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.entity.Entity;
+import org.bukkit.entity.Ghast;
+import org.bukkit.entity.Hoglin;
+import org.bukkit.entity.Monster;
+import org.bukkit.entity.Phantom;
 import org.bukkit.entity.Player;
+import org.bukkit.entity.Slime;
 import org.phantam.fozminespoofcore.FozmineSpoofCore;
 import org.phantam.fozminespoofcore.ai.config.AiBehaviorConfig;
 import org.phantam.fozminespoofcore.ai.debug.AiDebugTracer;
@@ -18,6 +23,7 @@ import org.phantam.fozminespoofcore.ai.executor.action.FollowAction;
 import org.phantam.fozminespoofcore.ai.executor.action.MineAction;
 import org.phantam.fozminespoofcore.ai.executor.action.MoveToAction;
 import org.phantam.fozminespoofcore.ai.executor.equipment.BotEquipmentManager;
+import org.phantam.fozminespoofcore.ai.executor.reflex.ReflexContext;
 import org.phantam.fozminespoofcore.ai.executor.world.BotPhysicsEngine;
 import org.phantam.fozminespoofcore.ai.model.BatchDecisionResponse;
 import org.phantam.fozminespoofcore.ai.model.BehaviorBankView;
@@ -437,22 +443,30 @@ public class BotActionExecutor implements DecisionApplier {
                                    Entity threatEntity,
                                    Location threatLoc,
                                    boolean counterAttack) {
-        if (bot == null) {
+        if (bot == null || !worldAdapter.isBotAliveAndOnline(bot)) {
             return;
         }
         UUID botId = bot.getUniqueId();
         ReflexState next = (reflexState != null) ? reflexState : ReflexState.NONE;
         if (next == ReflexState.AMBUSHED || next == ReflexState.LOW_HEALTH_RETREAT) {
+            BotExecutionContext.BotState state = getOrCreateState(botId);
+            synchronized (state) {
+                state.lastSuspendReason = next.name();
+            }
             BotPlanController controller = this.planController;
             if (controller != null) {
                 controller.suspendForInterrupt(botId, next.name());
             }
-            if (counterAttack && threatEntity != null && next == ReflexState.AMBUSHED) {
+            boolean safeCounterAttack = counterAttack
+                    && threatEntity != null
+                    && !ReflexContext.isInvulnerableAttacker(threatEntity)
+                    && next == ReflexState.AMBUSHED;
+            if (safeCounterAttack) {
                 if (getCurrentStrategicState(botId) != StrategicState.ATTACK) {
                     attack(bot, threatEntity, 80);
                 }
             } else if (!isInDefensiveState(botId)
-                    || (next == ReflexState.LOW_HEALTH_RETREAT && getCurrentStrategicState(botId) == StrategicState.ATTACK)) {
+                    || getCurrentStrategicState(botId) == StrategicState.ATTACK) {
                 flee(bot, threatLoc != null ? threatLoc : worldAdapter.getLocation(bot), DEFAULT_REFLEX_FLEE_DURATION_TICKS);
             }
         }
@@ -474,7 +488,7 @@ public class BotActionExecutor implements DecisionApplier {
 
     @Override
     public void applyStrategicDecision(Player bot, BatchDecisionResponse.BotCommand command) {
-        if (bot == null || command == null) {
+        if (bot == null || command == null || !worldAdapter.isBotAliveAndOnline(bot)) {
             return;
         }
         Location botLoc = worldAdapter.getLocation(bot);
@@ -585,7 +599,8 @@ public class BotActionExecutor implements DecisionApplier {
                 }
             }
             case MINE -> {
-                Location targetLoc = resolveTargetLocation(botLoc, targetX, targetY, targetZ);
+                boolean hasCoords = targetX != null || targetY != null || targetZ != null;
+                Location targetLoc = hasCoords ? resolveTargetLocation(botLoc, targetX, targetY, targetZ) : null;
                 Block block = null;
                 if (targetLoc != null && targetLoc.getWorld() != null
                         && physicsEngine.isBlockChunkLoaded(targetLoc.getWorld(), targetLoc.getBlockX(), targetLoc.getBlockZ())) {
@@ -603,16 +618,21 @@ public class BotActionExecutor implements DecisionApplier {
                 }
             }
             case GATHER -> {
-                Location dest = resolveTargetLocation(botLoc, targetX, targetY, targetZ);
+                Entity target = resolveTargetEntity(bot, targetEntity);
+                boolean hasCoords = targetX != null || targetY != null || targetZ != null;
+                Location dest = hasCoords
+                        ? resolveTargetLocation(botLoc, targetX, targetY, targetZ)
+                        : (target != null ? target.getLocation() : null);
                 BotExecutionContext.BotState state = getOrCreateState(bot.getUniqueId());
                 transitionAction(bot, state, StrategicState.GATHER, durationTicks, s -> {
-                    s.targetLocation = dest != null ? dest : physicsEngine.pickWanderDestination(botLoc);
+                    s.targetEntity = target;
+                    s.targetLocation = dest;
                     s.actionCompleted = false;
                 });
             }
             case ATTACK -> {
                 Entity target = resolveTargetEntity(bot, targetEntity);
-                if (target != null) {
+                if (target != null && !ReflexContext.isInvulnerableAttacker(target)) {
                     attack(bot, target, durationTicks);
                 } else {
                     cancelCurrentAction(bot);
@@ -883,6 +903,74 @@ public class BotActionExecutor implements DecisionApplier {
         }
     }
 
+    /**
+     * Lightweight snapshot of bot safety state used before resuming suspended plans/tasks.
+     */
+    public record SafetySnapshotData(double healthRatio, int foodLevel, boolean hasSafeFood, boolean hasImmediateThreat) {
+    }
+
+    /**
+     * Captures current health, hunger, food availability, and nearby threat status for {@code bot}.
+     */
+    public SafetySnapshotData buildSafetySnapshotData(Player bot) {
+        if (bot == null) {
+            return new SafetySnapshotData(1.0, 20, false, false);
+        }
+        return new SafetySnapshotData(
+                worldAdapter.getHealthRatio(bot),
+                worldAdapter.getFoodLevel(bot),
+                hasSafeFood(bot),
+                hasImmediateThreatNearby(bot, ReflexContext.THREAT_SCAN_RADIUS)
+        );
+    }
+
+    /**
+     * Returns {@code true} when {@code bot} carries at least one safe edible item in its inventory.
+     */
+    public boolean hasSafeFood(Player bot) {
+        return bot != null && equipmentManager.hasSafeFood(bot);
+    }
+
+    /**
+     * Returns {@code true} when an active hostile entity or mortal hostile player is within {@code radius}.
+     */
+    public boolean hasImmediateThreatNearby(Player bot, double radius) {
+        if (bot == null || !Double.isFinite(radius) || radius <= 0.0) {
+            return false;
+        }
+        Location botLoc = worldAdapter.getLocation(bot);
+        if (botLoc == null || botLoc.getWorld() == null) {
+            return false;
+        }
+        List<Entity> nearby = worldAdapter.getNearbyEntities(bot, radius, radius, radius);
+        if (nearby == null || nearby.isEmpty()) {
+            return false;
+        }
+        double maxDistSq = radius * radius;
+        UUID botId = bot.getUniqueId();
+        for (Entity entity : nearby) {
+            if (entity == null || Objects.equals(botId, entity.getUniqueId())
+                    || !entity.isValid() || entity.isDead()) {
+                continue;
+            }
+            if (ReflexContext.isInvulnerableAttacker(entity)) {
+                continue;
+            }
+            Location entityLoc = entity.getLocation();
+            if (entityLoc == null || !Objects.equals(botLoc.getWorld(), entityLoc.getWorld())) {
+                continue;
+            }
+            if (botLoc.distanceSquared(entityLoc) > maxDistSq) {
+                continue;
+            }
+            if (entity instanceof Monster || entity instanceof Slime || entity instanceof Phantom
+                    || entity instanceof Ghast || entity instanceof Hoglin) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void advancePlanAfterActionFinish(Player bot, StrategicState finishedState, String outcome) {
         BotPlanController controller = this.planController;
         if (controller == null || bot == null) {
@@ -902,7 +990,17 @@ public class BotActionExecutor implements DecisionApplier {
             return;
         }
 
+        if (!canResumeSuspendedPlan(bot, controller)) {
+            return;
+        }
+
         if (controller.resumeSuspendedIfSafe(botId)) {
+            BotExecutionContext.BotState state = botStates.get(botId);
+            if (state != null) {
+                synchronized (state) {
+                    state.lastSuspendReason = "";
+                }
+            }
             BatchDecisionResponse.PlannedStep resumedStep = controller.pollNextStep(botId);
             if (resumedStep != null) {
                 applyPlannedStep(bot, resumedStep);
@@ -915,6 +1013,34 @@ public class BotActionExecutor implements DecisionApplier {
                 executeBuildState(bot, worldAdapter.getLocation(bot), null, 0);
             }
         }
+    }
+
+    private boolean canResumeSuspendedPlan(Player bot, BotPlanController controller) {
+        UUID botId = bot.getUniqueId();
+        BotGoalPlan suspendedGoal = controller.getSuspendedGoal(botId);
+        BotExecutionContext.BotState state = botStates.get(botId);
+
+        String goalReason = (suspendedGoal != null) ? suspendedGoal.getSuspendReason() : "";
+        String stateReason = "";
+        ReflexState currentReflex = ReflexState.NONE;
+        if (state != null) {
+            synchronized (state) {
+                stateReason = state.lastSuspendReason != null ? state.lastSuspendReason : "";
+                currentReflex = state.reflexState;
+            }
+        }
+
+        boolean lowHealthRetreat = "LOW_HEALTH_RETREAT".equalsIgnoreCase(goalReason)
+                || "LOW_HEALTH_RETREAT".equalsIgnoreCase(stateReason)
+                || currentReflex == ReflexState.LOW_HEALTH_RETREAT;
+        if (lowHealthRetreat) {
+            double healthRatio = worldAdapter.getHealthRatio(bot);
+            double retreatThreshold = motionHumanizer.currentProfile().getRetreatHealthThreshold();
+            if (healthRatio <= retreatThreshold) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // --- Package-private hooks for BotReflexMonitor ---
@@ -1116,6 +1242,8 @@ public class BotActionExecutor implements DecisionApplier {
             @Override public int collectNearbyDrops(Player bot, double radius) { return adapter.collectNearbyDrops(bot, radius); }
             @Override public void applyFallDamage(Player bot, double damage) { adapter.applyFallDamage(bot, damage); }
             @Override public boolean craftPlanksFromLogs(Player bot, int targetPlanks) { return adapter.craftPlanksFromLogs(bot, targetPlanks); }
+            @Override public boolean shearEntity(Player bot, Entity target) { return adapter.shearEntity(bot, target); }
+            @Override public Block findNearestBlock(Player bot, int hRadius, int vRadius, java.util.function.Predicate<Material> matcher) { return adapter.findNearestBlock(bot, hRadius, vRadius, matcher); }
         };
     }
 }

@@ -175,6 +175,11 @@ public class BotPhysicsEngine {
      * Smoothly rotates {@code bot} toward {@code targetLoc} and returns the rotated {@link Location}.
      */
     public Location smoothLookAt(Player bot, Location currentLoc, Location targetLoc) {
+        if (currentLoc != null && targetLoc != null
+                && currentLoc.getWorld() != null && targetLoc.getWorld() != null
+                && !Objects.equals(currentLoc.getWorld(), targetLoc.getWorld())) {
+            return currentLoc;
+        }
         Location rotated = motionHumanizer.smoothLookAt(currentLoc, targetLoc);
         if (rotated != null && bot != null) {
             worldAdapter.setRotation(bot, rotated.getYaw(), rotated.getPitch());
@@ -323,6 +328,11 @@ public class BotPhysicsEngine {
                                           ReflexState reflex,
                                           boolean sprint) {
         if (bot == null || currentLoc == null || targetLoc == null) {
+            return false;
+        }
+        if (currentLoc.getWorld() != null && targetLoc.getWorld() != null
+                && !Objects.equals(currentLoc.getWorld(), targetLoc.getWorld())) {
+            worldAdapter.setSprinting(bot, false);
             return false;
         }
         Location rotated = motionHumanizer.smoothLookAt(currentLoc, targetLoc);
@@ -565,8 +575,11 @@ public class BotPhysicsEngine {
         if (botLoc == null) {
             return null;
         }
-        double dx = (threatLoc != null) ? botLoc.getX() - threatLoc.getX() : 0.0;
-        double dz = (threatLoc != null) ? botLoc.getZ() - threatLoc.getZ() : 0.0;
+        boolean sameWorldThreat = threatLoc != null
+                && (botLoc.getWorld() == null || threatLoc.getWorld() == null
+                || Objects.equals(botLoc.getWorld(), threatLoc.getWorld()));
+        double dx = sameWorldThreat ? botLoc.getX() - threatLoc.getX() : 0.0;
+        double dz = sameWorldThreat ? botLoc.getZ() - threatLoc.getZ() : 0.0;
         double len = Math.hypot(dx, dz);
         if (len < 1e-4) {
             double yawRad = Math.toRadians(botLoc.getYaw() + 180.0);

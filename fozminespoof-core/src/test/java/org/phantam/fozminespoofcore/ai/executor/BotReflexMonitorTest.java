@@ -1,5 +1,6 @@
 package org.phantam.fozminespoofcore.ai.executor;
 
+import org.bukkit.GameMode;
 import org.bukkit.Location;
 import org.bukkit.World;
 import org.bukkit.entity.Entity;
@@ -278,5 +279,33 @@ class BotReflexMonitorTest {
         } finally {
             DebugLogger.setDebugEnabled(false);
         }
+    }
+
+    @Test
+    @DisplayName("Creative/Spectator/invulnerable attackers trigger FLEE disengage and NEVER counter-attack")
+    void testCreativeAttackerNeverCounterAttacked() {
+        when(config.isAllowCombatDamage()).thenReturn(true);
+        when(config.getCombatWeight()).thenReturn(2.0);
+        when(config.getFleeWeight()).thenReturn(1.0);
+        when(adapter.getHealthRatio(bot)).thenReturn(0.95);
+
+        Player creativeAttacker = mock(Player.class);
+        when(creativeAttacker.getUniqueId()).thenReturn(UUID.randomUUID());
+        when(creativeAttacker.getLocation()).thenReturn(new Location(world, 2.0, 64.0, 0.0));
+        when(creativeAttacker.isValid()).thenReturn(true);
+        when(creativeAttacker.isDead()).thenReturn(false);
+        when(creativeAttacker.getGameMode()).thenReturn(GameMode.CREATIVE);
+
+        EntityDamageByEntityEvent event = new EntityDamageByEntityEvent(
+                creativeAttacker, bot, EntityDamageEvent.DamageCause.ENTITY_ATTACK, 1.0);
+        monitor.onEntityDamageByEntity(event);
+
+        assertEquals(ReflexState.AMBUSHED, executor.getCurrentReflexState(bot.getUniqueId()));
+        assertEquals(StrategicState.FLEE, executor.getCurrentStrategicState(bot.getUniqueId()),
+                "Bot must FLEE/disengage from Creative attacker instead of counter-attacking");
+
+        // Dead bot ignores threat triggers
+        when(adapter.isBotAliveAndOnline(bot)).thenReturn(false);
+        assertEquals(ReflexState.NONE, monitor.triggerThreatReflex(bot, creativeAttacker, 0.90, "damaged_by_entity"));
     }
 }

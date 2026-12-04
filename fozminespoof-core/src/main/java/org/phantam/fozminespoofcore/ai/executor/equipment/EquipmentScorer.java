@@ -169,6 +169,13 @@ public final class EquipmentScorer {
     }
 
     /**
+     * Returns {@code true} if {@code item} is a non-empty {@link Material#SHEARS} stack.
+     */
+    public static boolean isShears(ItemStack item) {
+        return isPresent(item) && item.getType() == Material.SHEARS;
+    }
+
+    /**
      * Scores melee weapon desirability (swords, tridents, axes, and fallback melee tools)
      * plus combat enchantments. Returns {@code 0.0} for non-weapons.
      */

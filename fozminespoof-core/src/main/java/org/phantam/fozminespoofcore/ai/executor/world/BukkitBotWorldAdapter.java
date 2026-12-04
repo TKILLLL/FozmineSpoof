@@ -1,6 +1,7 @@
 package org.phantam.fozminespoofcore.ai.executor.world;
 
 import org.bukkit.Effect;
+import org.bukkit.GameMode;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.Sound;
@@ -8,15 +9,27 @@ import org.bukkit.World;
 import org.bukkit.attribute.Attribute;
 import org.bukkit.attribute.AttributeInstance;
 import org.bukkit.block.Block;
+import org.bukkit.entity.Chicken;
+import org.bukkit.entity.Cow;
 import org.bukkit.entity.Entity;
+import org.bukkit.entity.Ghast;
+import org.bukkit.entity.Hoglin;
+import org.bukkit.entity.Monster;
+import org.bukkit.entity.Phantom;
+import org.bukkit.entity.Pig;
 import org.bukkit.entity.Player;
+import org.bukkit.entity.Rabbit;
+import org.bukkit.entity.Sheep;
+import org.bukkit.entity.Slime;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.PlayerInventory;
 import org.bukkit.util.Vector;
 import org.phantam.fozminespoofcore.ai.executor.equipment.EquipmentScorer;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
+import java.util.function.Predicate;
 
 /**
  * Default Paper/Bukkit 1.19.4+ implementation of {@link BotWorldAdapter}.
@@ -198,37 +211,108 @@ public class BukkitBotWorldAdapter implements BotWorldAdapter {
 
     @Override
     public Entity findEntity(Player bot, String targetIdentifier, double radius) {
-        if (bot == null || targetIdentifier == null || targetIdentifier.isBlank()) {
+        if (bot == null || targetIdentifier == null || targetIdentifier.isBlank()
+                || !Double.isFinite(radius) || radius <= 0.0) {
             return null;
         }
+        Location origin = bot.getLocation();
+        if (origin == null || origin.getWorld() == null) {
+            return null;
+        }
+
         String trimmed = targetIdentifier.trim();
+        String selector = trimmed.toLowerCase(Locale.ROOT);
         UUID parsedUuid = null;
         try {
             parsedUuid = UUID.fromString(trimmed);
         } catch (IllegalArgumentException ignored) {
         }
 
-        Location origin = bot.getLocation();
+        List<Entity> nearby = bot.getNearbyEntities(radius, radius, radius);
+        if (nearby == null || nearby.isEmpty()) {
+            return null;
+        }
+
         Entity best = null;
-        double bestDistSq = Double.MAX_VALUE;
-        for (Entity entity : bot.getNearbyEntities(radius, radius, radius)) {
+        double bestScore = Double.MAX_VALUE;
+        for (Entity entity : nearby) {
             if (entity == null || entity.getUniqueId().equals(bot.getUniqueId())) {
                 continue;
             }
+            if (!entity.isValid() || entity.isDead()) {
+                continue;
+            }
+            Location entityLoc = entity.getLocation();
+            if (entityLoc == null || entityLoc.getWorld() == null
+                    || !entityLoc.getWorld().equals(origin.getWorld())) {
+                continue;
+            }
+
             if (parsedUuid != null && parsedUuid.equals(entity.getUniqueId())) {
                 return entity;
             }
-            boolean nameMatch = trimmed.equalsIgnoreCase(entity.getName())
-                    || trimmed.equalsIgnoreCase(entity.getType().name());
-            if (nameMatch) {
-                double distSq = origin.distanceSquared(entity.getLocation());
-                if (distSq < bestDistSq) {
-                    bestDistSq = distSq;
+
+            double distSq = origin.distanceSquared(entityLoc);
+            double matchPenalty = -1.0;
+
+            switch (selector) {
+                case "@player", "@mortal_player" -> {
+                    if (entity instanceof Player player && isMortalOnlinePlayer(player)) {
+                        matchPenalty = 0.0;
+                    }
+                }
+                case "@sheep", "sheep" -> {
+                    if (entity instanceof Sheep sheep) {
+                        if (!sheep.isSheared() && sheep.isAdult()) {
+                            matchPenalty = 0.0;
+                        } else if (!sheep.isSheared()) {
+                            matchPenalty = 10_000.0;
+                        } else {
+                            matchPenalty = 1_000_000.0;
+                        }
+                    }
+                }
+                case "@animal" -> {
+                    if (entity instanceof Sheep || entity instanceof Cow || entity instanceof Pig
+                            || entity instanceof Chicken || entity instanceof Rabbit) {
+                        matchPenalty = 0.0;
+                    }
+                }
+                case "@hostile" -> {
+                    if (entity instanceof Monster || entity instanceof Slime || entity instanceof Phantom
+                            || entity instanceof Ghast || entity instanceof Hoglin) {
+                        matchPenalty = 0.0;
+                    }
+                }
+                default -> {
+                    String entityName = entity.getName();
+                    String typeName = entity.getType() != null ? entity.getType().name() : null;
+                    boolean exactNameMatch = entityName != null && trimmed.equalsIgnoreCase(entityName);
+                    boolean typeMatch = typeName != null && trimmed.equalsIgnoreCase(typeName)
+                            && (!(entity instanceof Player player) || isMortalOnlinePlayer(player));
+                    if (exactNameMatch || typeMatch) {
+                        matchPenalty = 0.0;
+                    }
+                }
+            }
+
+            if (matchPenalty >= 0.0) {
+                double score = matchPenalty + distSq;
+                if (score < bestScore) {
+                    bestScore = score;
                     best = entity;
                 }
             }
         }
         return best;
+    }
+
+    private static boolean isMortalOnlinePlayer(Player player) {
+        if (player == null || !player.isOnline() || player.isInvulnerable()) {
+            return false;
+        }
+        GameMode mode = player.getGameMode();
+        return mode != GameMode.CREATIVE && mode != GameMode.SPECTATOR;
     }
 
     @Override
@@ -249,28 +333,50 @@ public class BukkitBotWorldAdapter implements BotWorldAdapter {
         }
         PlayerInventory inv = bot.getInventory();
         ItemStack foodItem = null;
+        boolean fromOffhand = false;
         if (inv != null) {
             ItemStack main = inv.getItemInMainHand();
-            if (EquipmentScorer.isPresent(main) && EquipmentScorer.isSafeEdible(main.getType())) {
+            if (EquipmentScorer.isPresent(main) && EquipmentScorer.isSafeEdible(main.getType()) && main.getAmount() > 0) {
                 foodItem = main;
             } else {
                 ItemStack offhand = inv.getItemInOffHand();
-                if (EquipmentScorer.isPresent(offhand) && EquipmentScorer.isSafeEdible(offhand.getType())) {
+                if (EquipmentScorer.isPresent(offhand) && EquipmentScorer.isSafeEdible(offhand.getType())
+                        && offhand.getAmount() > 0) {
                     foodItem = offhand;
+                    fromOffhand = true;
                 }
             }
         }
-        boolean edible = foodItem != null;
-        if (edible && foodItem.getAmount() > 0) {
-            foodItem.setAmount(foodItem.getAmount() - 1);
+        if (foodItem == null) {
+            return false;
         }
+
+        int nextAmount = foodItem.getAmount() - 1;
+        foodItem.setAmount(Math.max(0, nextAmount));
+        if (nextAmount <= 0 && inv != null) {
+            if (fromOffhand) {
+                inv.setItemInOffHand(null);
+            } else {
+                inv.setItemInMainHand(null);
+                inv.setItem(inv.getHeldItemSlot(), null);
+            }
+        }
+
         int nextFood = Math.min(20, bot.getFoodLevel() + 6);
         bot.setFoodLevel(nextFood);
         bot.setSaturation(Math.min(20.0f, bot.getSaturation() + 4.0f));
+
+        AttributeInstance attr = bot.getAttribute(Attribute.GENERIC_MAX_HEALTH);
+        double maxHealth = (attr != null && attr.getValue() > 0.0) ? attr.getValue() : 20.0;
+        double currentHealth = bot.getHealth();
+        if (currentHealth > 0.0 && currentHealth < maxHealth) {
+            bot.setHealth(Math.min(maxHealth, currentHealth + 2.0));
+        }
+
         if (bot.getWorld() != null) {
             bot.getWorld().playSound(bot.getLocation(), Sound.ENTITY_PLAYER_BURP, 0.7f, 1.0f);
         }
-        return edible;
+        return true;
     }
 
     @Override
@@ -343,5 +449,15 @@ public class BukkitBotWorldAdapter implements BotWorldAdapter {
     @Override
     public boolean craftPlanksFromLogs(Player bot, int targetPlanks) {
         return BotWorldAdapter.super.craftPlanksFromLogs(bot, targetPlanks);
+    }
+
+    @Override
+    public boolean shearEntity(Player bot, Entity target) {
+        return BotWorldAdapter.super.shearEntity(bot, target);
+    }
+
+    @Override
+    public Block findNearestBlock(Player bot, int hRadius, int vRadius, Predicate<Material> matcher) {
+        return BotWorldAdapter.super.findNearestBlock(bot, hRadius, vRadius, matcher);
     }
 }

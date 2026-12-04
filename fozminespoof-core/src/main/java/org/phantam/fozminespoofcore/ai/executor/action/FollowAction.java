@@ -29,7 +29,8 @@ public class FollowAction implements BotAction {
         Location followLoc = (targetEntity != null && targetEntity.isValid())
                 ? targetEntity.getLocation()
                 : context.getTargetLocation();
-        if (followLoc == null) {
+        if (followLoc == null || !BotExecutionContext.isSameWorld(currentLoc, followLoc)) {
+            context.getWorldAdapter().setSprinting(bot, false);
             return false;
         }
 

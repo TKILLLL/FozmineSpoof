@@ -30,7 +30,8 @@ public class MoveToAction implements BotAction {
     static boolean stepTowardTarget(BotExecutionContext context, double arrivalRadius) {
         Location targetLoc = context.getTargetLocation();
         Location currentLoc = context.getCurrentLocation();
-        if (targetLoc == null || currentLoc == null) {
+        if (targetLoc == null || currentLoc == null || !BotExecutionContext.isSameWorld(currentLoc, targetLoc)) {
+            context.getWorldAdapter().setSprinting(context.getBot(), false);
             return false;
         }
         if (BotExecutionContext.horizontalDistSq(currentLoc, targetLoc) <= arrivalRadius * arrivalRadius) {

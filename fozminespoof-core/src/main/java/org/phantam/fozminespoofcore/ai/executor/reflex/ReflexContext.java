@@ -1,5 +1,6 @@
 package org.phantam.fozminespoofcore.ai.executor.reflex;
 
+import org.bukkit.GameMode;
 import org.bukkit.Location;
 import org.bukkit.World;
 import org.bukkit.entity.Entity;
@@ -184,8 +185,15 @@ public class ReflexContext {
             if (entity == null || entity.getUniqueId().equals(botId) || !entity.isValid() || entity.isDead()) {
                 continue;
             }
+            if (isInvulnerableAttacker(entity)) {
+                continue;
+            }
+            Location entityLoc = entity.getLocation();
+            if (entityLoc == null || !Objects.equals(location.getWorld(), entityLoc.getWorld())) {
+                continue;
+            }
             if (entity instanceof Monster || (entity instanceof Player && !isTrackedActiveBot(entity.getUniqueId()))) {
-                double distSq = location.distanceSquared(entity.getLocation());
+                double distSq = location.distanceSquared(entityLoc);
                 if (distSq < bestDistSq) {
                     bestDistSq = distSq;
                     best = entity;
@@ -292,11 +300,32 @@ public class ReflexContext {
         return new int[]{dx, dz};
     }
 
+    /**
+     * Returns {@code true} if {@code entity} cannot or should not be counter-attacked
+     * (e.g., {@code isInvulnerable()}, or a {@link Player} in {@link GameMode#CREATIVE} or {@link GameMode#SPECTATOR}).
+     */
+    public static boolean isInvulnerableAttacker(Entity entity) {
+        if (entity == null) {
+            return false;
+        }
+        if (entity.isInvulnerable()) {
+            return true;
+        }
+        if (entity instanceof Player player) {
+            GameMode mode = player.getGameMode();
+            return mode == GameMode.CREATIVE || mode == GameMode.SPECTATOR;
+        }
+        return false;
+    }
+
     private boolean shouldCounterAttack(Entity threatSource,
                                         Location threatLoc,
                                         ReflexState nextReflex,
                                         String reasonPrefix) {
         if (nextReflex != ReflexState.AMBUSHED || threatSource == null) {
+            return false;
+        }
+        if (isInvulnerableAttacker(threatSource)) {
             return false;
         }
         if (reasonPrefix == null || !reasonPrefix.contains("damaged_by_entity")) {

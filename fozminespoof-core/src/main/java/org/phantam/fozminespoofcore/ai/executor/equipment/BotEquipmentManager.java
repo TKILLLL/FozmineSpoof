@@ -99,6 +99,41 @@ public class BotEquipmentManager {
     }
 
     /**
+     * Returns {@code true} if the bot currently holds or carries {@link Material#SHEARS}.
+     */
+    public boolean hasShears(Player bot) {
+        PlayerInventory inv = safeInventory(bot);
+        if (inv == null) {
+            return false;
+        }
+        if (EquipmentScorer.isShears(safeOffhand(inv))) {
+            return true;
+        }
+        for (int slot = 0; slot < STORAGE_SLOTS; slot++) {
+            ItemStack item = safeGetItem(inv, slot);
+            if (EquipmentScorer.isShears(item)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Selects {@link Material#SHEARS} from the bot's existing inventory into the active hotbar slot,
+     * respecting {@link AiBehaviorConfig#isAutoSelectTool()} and swap cooldown.
+     */
+    public boolean selectShears(Player bot) {
+        if (bot == null || (config != null && !config.isAutoSelectTool())) {
+            return false;
+        }
+        return selectBestHotbarItem(bot,
+                item -> EquipmentScorer.isShears(item)
+                        ? EquipmentScorer.scoreToolForBlock(item, Material.WHITE_WOOL)
+                        : 0.0,
+                "shears");
+    }
+
+    /**
      * Returns {@code true} if the bot currently holds or carries at least one safe edible item.
      */
     public boolean hasSafeFood(Player bot) {

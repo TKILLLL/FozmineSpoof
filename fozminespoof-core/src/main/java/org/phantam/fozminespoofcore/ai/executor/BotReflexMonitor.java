@@ -135,7 +135,7 @@ public class BotReflexMonitor implements Listener {
         if (event == null || !(event.getEntity() instanceof Player victim)) {
             return;
         }
-        if (!isTrackedActiveBot(victim.getUniqueId())) {
+        if (!isTrackedActiveBot(victim.getUniqueId()) || !worldAdapter.isBotAliveAndOnline(victim)) {
             return;
         }
 
@@ -224,7 +224,7 @@ public class BotReflexMonitor implements Listener {
      * Pure/adapter-backed helper for triggering ambush / low-health retreat evaluation deterministically.
      */
     public ReflexState triggerThreatReflex(Player bot, Entity threatSource, double healthRatio, String reasonPrefix) {
-        if (bot == null) {
+        if (bot == null || !worldAdapter.isBotAliveAndOnline(bot)) {
             return ReflexState.NONE;
         }
         UUID botId = bot.getUniqueId();

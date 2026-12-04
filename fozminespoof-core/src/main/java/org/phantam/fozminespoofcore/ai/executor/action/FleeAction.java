@@ -51,8 +51,9 @@ public class FleeAction implements BotAction {
         }
 
         if (fleeTarget == null
+                || !BotExecutionContext.isSameWorld(currentLoc, fleeTarget)
                 || BotExecutionContext.horizontalDistSq(currentLoc, fleeTarget) <= MoveToAction.ARRIVAL_RADIUS * MoveToAction.ARRIVAL_RADIUS) {
-            fleeTarget = (threatLoc != null)
+            fleeTarget = (sameWorldThreat)
                     ? context.getPhysicsEngine().computeFleeDestination(currentLoc, threatLoc)
                     : computeForwardFleeDestination(currentLoc);
             context.setTargetLocation(fleeTarget);

@@ -1,6 +1,7 @@
 package org.phantam.fozminespoofcore.ai.executor.action;
 
 import org.bukkit.Location;
+import org.bukkit.Material;
 import org.bukkit.block.Block;
 import org.bukkit.entity.Player;
 import org.phantam.fozminespoofcore.ai.config.AiBehaviorConfig;
@@ -14,6 +15,8 @@ public class MineAction implements BotAction {
 
     public static final int DEFAULT_MINE_TICKS = 20;
     public static final double MINE_REACH_BLOCKS = 4.5;
+    private static final int AUTO_SCAN_H_RADIUS = 10;
+    private static final int AUTO_SCAN_V_RADIUS = 4;
 
     @Override
     public StrategicState state() {
@@ -22,7 +25,7 @@ public class MineAction implements BotAction {
 
     @Override
     public void onStart(BotExecutionContext context) {
-        Block targetBlock = context.getTargetBlock();
+        Block targetBlock = resolveOrScanTarget(context);
         if (targetBlock != null) {
             context.getEquipmentManager().selectBestToolForBlock(context.getBot(), targetBlock.getType());
         }
@@ -33,7 +36,7 @@ public class MineAction implements BotAction {
 
     @Override
     public boolean onTick(BotExecutionContext context) {
-        Block targetBlock = context.getTargetBlock();
+        Block targetBlock = resolveOrScanTarget(context);
         if (targetBlock == null) {
             return false;
         }
@@ -49,7 +52,8 @@ public class MineAction implements BotAction {
         Location blockCenter = targetLoc != null
                 ? targetLoc
                 : (targetBlock.getLocation() != null ? targetBlock.getLocation().clone().add(0.5, 0.5, 0.5) : null);
-        if (blockCenter == null) {
+        if (blockCenter == null || !BotExecutionContext.isSameWorld(currentLoc, blockCenter)) {
+            context.getWorldAdapter().setSprinting(bot, false);
             return false;
         }
 
@@ -73,6 +77,7 @@ public class MineAction implements BotAction {
         AiBehaviorConfig config = context.getConfig();
         if (config != null && config.isAllowBlockBreak()) {
             context.getWorldAdapter().breakBlock(bot, targetBlock);
+            context.getWorldAdapter().collectNearbyDrops(bot, 4.0);
         } else {
             context.getWorldAdapter().playBlockHitEffect(bot, targetBlock);
         }
@@ -83,5 +88,74 @@ public class MineAction implements BotAction {
     @Override
     public void onStop(BotExecutionContext context) {
         context.getWorldAdapter().setSprinting(context.getBot(), false);
+    }
+
+    private static Block resolveOrScanTarget(BotExecutionContext context) {
+        Block targetBlock = context.getTargetBlock();
+        if (targetBlock != null && !isUnmineableBlock(targetBlock)) {
+            return targetBlock;
+        }
+        Block scanned = context.getWorldAdapter().findNearestBlock(
+                context.getBot(), AUTO_SCAN_H_RADIUS, AUTO_SCAN_V_RADIUS, MineAction::isAutoMineableMaterial);
+        if (scanned != null && !isUnmineableBlock(scanned)) {
+            context.setTargetBlock(scanned);
+            Location blockLoc = scanned.getLocation();
+            context.setTargetLocation(blockLoc != null ? blockLoc.clone().add(0.5, 0.5, 0.5) : null);
+            return scanned;
+        }
+        return null;
+    }
+
+    static boolean isUnmineableBlock(Block block) {
+        if (block == null) {
+            return true;
+        }
+        Material type = block.getType();
+        if (type == null) {
+            // Preserve compatibility with unstubbed Mockito Block mocks in unit tests
+            return false;
+        }
+        return type.isAir()
+                || type == Material.WATER
+                || type == Material.LAVA
+                || type == Material.BUBBLE_COLUMN
+                || type == Material.BEDROCK
+                || type == Material.BARRIER
+                || type == Material.COMMAND_BLOCK
+                || type == Material.CHAIN_COMMAND_BLOCK
+                || type == Material.REPEATING_COMMAND_BLOCK
+                || type == Material.STRUCTURE_BLOCK
+                || type == Material.END_PORTAL
+                || type == Material.END_PORTAL_FRAME
+                || type == Material.NETHER_PORTAL;
+    }
+
+    static boolean isAutoMineableMaterial(Material mat) {
+        if (mat == null || !mat.isBlock() || mat.isAir()) {
+            return false;
+        }
+        String name = mat.name();
+        if (name.endsWith("_LOG")
+                || name.endsWith("_WOOD")
+                || name.endsWith("_STEM")
+                || name.endsWith("_HYPHAE")
+                || name.endsWith("_ORE")) {
+            return true;
+        }
+        return mat == Material.STONE
+                || mat == Material.COBBLESTONE
+                || mat == Material.MOSSY_COBBLESTONE
+                || mat == Material.DEEPSLATE
+                || mat == Material.COBBLED_DEEPSLATE
+                || mat == Material.ANDESITE
+                || mat == Material.DIORITE
+                || mat == Material.GRANITE
+                || mat == Material.TUFF
+                || mat == Material.BLACKSTONE
+                || mat == Material.BASALT
+                || mat == Material.ANCIENT_DEBRIS
+                || mat == Material.SANDSTONE
+                || mat == Material.NETHERRACK
+                || mat == Material.CLAY;
     }
 }

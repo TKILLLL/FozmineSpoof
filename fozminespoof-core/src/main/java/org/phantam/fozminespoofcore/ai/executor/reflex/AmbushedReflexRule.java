@@ -1,8 +1,11 @@
 package org.phantam.fozminespoofcore.ai.executor.reflex;
 
+import org.bukkit.Location;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Monster;
 import org.phantam.fozminespoofcore.ai.model.ReflexState;
+
+import java.util.Objects;
 
 /**
  * Detects close hostile {@link Monster} ambushes or active threat-hold decay.
@@ -21,9 +24,12 @@ public class AmbushedReflexRule implements ReflexRule {
         }
         Entity threat = context.getNearestThreat();
         if (threat instanceof Monster) {
-            double distSq = context.getLocation().distanceSquared(threat.getLocation());
-            if (distSq <= ReflexContext.AMBUSH_HOSTILE_RADIUS * ReflexContext.AMBUSH_HOSTILE_RADIUS) {
-                return context.triggerThreatReflex(threat, "hostile_ambush");
+            Location threatLoc = threat.getLocation();
+            if (threatLoc != null && Objects.equals(context.getLocation().getWorld(), threatLoc.getWorld())) {
+                double distSq = context.getLocation().distanceSquared(threatLoc);
+                if (distSq <= ReflexContext.AMBUSH_HOSTILE_RADIUS * ReflexContext.AMBUSH_HOSTILE_RADIUS) {
+                    return context.triggerThreatReflex(threat, "hostile_ambush");
+                }
             }
         }
         if (context.consumeHeldThreatIfActive()) {

@@ -225,4 +225,18 @@ class BotEquipmentManagerTest {
         manager.removeBot(botId);
         assertEquals("weapon=NONE, armor=0/4, offhand=NONE", manager.summarizeEquipped(botId));
     }
+
+    @Test
+    @DisplayName("hasShears and selectShears detect and equip SHEARS from backpack without creating items")
+    void testHasAndSelectShears() {
+        assertFalse(manager.hasShears(bot));
+        assertFalse(manager.selectShears(bot));
+        assertEquals(0, inv.totalNonNullItems());
+
+        inv.slots[18] = new ItemStack(Material.SHEARS, 1);
+        assertTrue(manager.hasShears(bot));
+        assertTrue(manager.selectShears(bot));
+        assertEquals(Material.SHEARS, inv.slots[inv.heldSlot].getType());
+        assertNull(inv.slots[18]);
+    }
 }

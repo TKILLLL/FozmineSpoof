@@ -5,7 +5,9 @@ import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.entity.Entity;
+import org.bukkit.entity.Monster;
 import org.bukkit.entity.Player;
+import org.bukkit.entity.Zombie;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.PlayerInventory;
 import org.bukkit.util.Vector;
@@ -528,5 +530,62 @@ class BotActionExecutorTest {
         monitor.triggerThreatReflex(bot, attacker2, 0.25, "damaged_by_entity");
         assertEquals(StrategicState.FLEE, executor.getCurrentStrategicState(bot.getUniqueId()),
                 "Low-health bot must FLEE rather than counter-attack");
+    }
+
+    @Test
+    @DisplayName("Dead or offline bot rejects applyStrategicDecision and interruptForReflex")
+    void testDeadBotGuard() {
+        when(adapter.isBotAliveAndOnline(bot)).thenReturn(false);
+
+        executor.applyStrategicDecision(bot, new BatchDecisionResponse.BotCommand(
+                bot.getUniqueId().toString(), StrategicState.MOVE_TO,
+                10.0, 64.0, 10.0, null, null, 20, 0.8, "dead"));
+        assertEquals(StrategicState.IDLE, executor.getCurrentStrategicState(bot.getUniqueId()));
+
+        executor.interruptForReflex(bot, ReflexState.AMBUSHED, new Location(normalWorld, 2.0, 64.0, 2.0));
+        assertEquals(StrategicState.IDLE, executor.getCurrentStrategicState(bot.getUniqueId()));
+        assertEquals(ReflexState.NONE, executor.getCurrentReflexState(bot.getUniqueId()));
+    }
+
+    @Test
+    @DisplayName("LOW_HEALTH_RETREAT blocks resumeSuspendedIfSafe while HP <= retreatThreshold and resumes after healing")
+    void testLowHealthRetreatResumeGuardAndSafetyHelpers() {
+        BotPlanController controller = new BotPlanController(config);
+        executor.setPlanController(controller);
+
+        BotGoalPlan goal = controller.startGoal(bot.getUniqueId(), GoalType.BUILD_SHELTER, "tiny_shelter");
+        assertNotNull(goal);
+        goal.setPhase(BotGoalPlan.Phase.BUILDING);
+
+        // Interrupt for LOW_HEALTH_RETREAT at 2% HP
+        when(adapter.getHealthRatio(bot)).thenReturn(0.02);
+        executor.interruptForReflex(bot, ReflexState.LOW_HEALTH_RETREAT, new Location(normalWorld, 2.0, 64.0, 0.0));
+        assertTrue(goal.isSuspended());
+        assertEquals(StrategicState.FLEE, executor.getCurrentStrategicState(bot.getUniqueId()));
+
+        // Run through 50-tick FLEE duration while HP is still 2% -> expires to IDLE and must NOT resume suspended goal
+        for (int i = 0; i <= BotActionExecutor.DEFAULT_REFLEX_FLEE_DURATION_TICKS; i++) {
+            executor.tickBot(bot);
+        }
+        assertEquals(StrategicState.IDLE, executor.getCurrentStrategicState(bot.getUniqueId()));
+        assertTrue(goal.isSuspended(), "Suspended goal must remain suspended while healthRatio <= retreatThreshold");
+        assertSame(goal, controller.getSuspendedGoal(bot.getUniqueId()));
+
+        // Safety snapshot helpers reflect low HP and nearby Monster threat
+        Monster zombie = mock(Zombie.class);
+        when(zombie.getUniqueId()).thenReturn(UUID.randomUUID());
+        when(zombie.isValid()).thenReturn(true);
+        when(zombie.isDead()).thenReturn(false);
+        when(zombie.getLocation()).thenReturn(botLoc.clone().add(3.0, 0.0, 0.0));
+        when(adapter.getNearbyEntities(eq(bot), anyDouble(), anyDouble(), anyDouble())).thenReturn(List.of(zombie));
+        assertTrue(executor.hasImmediateThreatNearby(bot, 8.0));
+        assertFalse(executor.buildSafetySnapshotData(bot).hasSafeFood());
+
+        // Heal bot above retreat threshold -> next IDLE tick safely resumes suspended goal
+        when(adapter.getHealthRatio(bot)).thenReturn(0.60);
+        when(adapter.getNearbyEntities(eq(bot), anyDouble(), anyDouble(), anyDouble())).thenReturn(List.of());
+        executor.tickBot(bot);
+        assertFalse(goal.isSuspended(), "Suspended goal should resume once healthRatio > retreatThreshold");
+        assertSame(goal, controller.getActiveGoal(bot.getUniqueId()));
     }
 }

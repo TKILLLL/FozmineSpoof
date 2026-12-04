@@ -309,7 +309,7 @@ public class BotMotionHumanizer {
         );
     }
 
-    private ServerBehaviorProfile currentProfile() {
+    public ServerBehaviorProfile currentProfile() {
         ServerBehaviorProfile profile = (profileProvider != null) ? profileProvider.getCurrentProfile() : null;
         return (profile != null) ? profile.validated() : ServerBehaviorProfile.coldStartDefault();
     }

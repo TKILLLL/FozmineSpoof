@@ -1,6 +1,7 @@
 package org.phantam.fozminespoofcore.ai.executor.action;
 
 import org.bukkit.Location;
+import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
@@ -107,6 +108,7 @@ public class BotExecutionContext {
         public double fallDistance = 0.0;
         public boolean onGround = true;
         public boolean actionCompleted = true;
+        public String lastSuspendReason = "";
 
         public void resetForAction(StrategicState nextState, int maxDurationTicks) {
             this.strategicState = nextState != null ? nextState : StrategicState.IDLE;
@@ -244,6 +246,12 @@ public class BotExecutionContext {
     public Entity getTargetEntity() {
         synchronized (state) {
             return state.targetEntity;
+        }
+    }
+
+    public void setTargetEntity(Entity targetEntity) {
+        synchronized (state) {
+            state.targetEntity = targetEntity;
         }
     }
 
@@ -412,6 +420,10 @@ public class BotExecutionContext {
             cleaned = cleaned.substring(0, MAX_CHAT_LENGTH).trim();
         }
         return cleaned;
+    }
+
+    public static boolean isSameWorld(Location a, Location b) {
+        return a != null && b != null && Objects.equals(a.getWorld(), b.getWorld());
     }
 
     public static double horizontalDistSq(Location a, Location b) {

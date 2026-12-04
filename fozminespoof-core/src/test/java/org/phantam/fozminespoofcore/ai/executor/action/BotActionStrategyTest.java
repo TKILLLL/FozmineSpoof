@@ -1,11 +1,13 @@
 package org.phantam.fozminespoofcore.ai.executor.action;
 
+import org.bukkit.GameMode;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
+import org.bukkit.entity.Sheep;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.PlayerInventory;
 import org.bukkit.util.Vector;
@@ -217,5 +219,124 @@ class BotActionStrategyTest {
                 null, null, null, null, "fallback chat", 5, 0.5, "test"));
         executor.tickBot(bot);
         verify(adapter, times(1)).sendChat(bot, "fallback chat");
+    }
+
+    @Test
+    @DisplayName("GatherAction shears target sheep and avoids 1-tick exit by scanning logs via findNearestBlock")
+    void testGatherActionSheepShearingAndBlockHarvest() {
+        // 1. Target SHEEP with SHEARS in inventory -> approaches/shears sheep and collects wool drops
+        slots[3] = new ItemStack(Material.SHEARS, 1);
+        Sheep sheep = mock(Sheep.class);
+        when(sheep.getUniqueId()).thenReturn(UUID.randomUUID());
+        when(sheep.isValid()).thenReturn(true);
+        when(sheep.isDead()).thenReturn(false);
+        when(sheep.isSheared()).thenReturn(false);
+        when(sheep.isAdult()).thenReturn(true);
+        when(sheep.getLocation()).thenReturn(new Location(world, 9.0, 64.0, 8.0));
+        when(adapter.findEntity(eq(bot), eq("@sheep"), anyDouble())).thenReturn(sheep);
+        when(adapter.shearEntity(bot, sheep)).thenReturn(true);
+
+        executor.applyStrategicDecision(bot, new BatchDecisionResponse.BotCommand(
+                bot.getUniqueId().toString(), StrategicState.GATHER,
+                null, null, null, "@sheep", null, 30, 0.9, "shear"));
+        executor.tickBot(bot);
+
+        verify(adapter).shearEntity(bot, sheep);
+        verify(adapter).collectNearbyDrops(bot, 4.0);
+        assertEquals(StrategicState.IDLE, executor.getCurrentStrategicState(bot.getUniqueId()));
+
+        // 2. GATHER with no coords/entity -> scans OAK_LOG via findNearestBlock (does NOT exit in 1 tick at botLoc)
+        slots[3] = null;
+        slots[1] = new ItemStack(Material.IRON_AXE, 1);
+        Block oakLog = mock(Block.class);
+        when(oakLog.getType()).thenReturn(Material.OAK_LOG);
+        when(oakLog.getLocation()).thenReturn(new Location(world, 9.0, 64.0, 8.0));
+        when(adapter.findNearestBlock(eq(bot), anyInt(), anyInt(), any())).thenReturn(oakLog);
+
+        executor.applyStrategicDecision(bot, new BatchDecisionResponse.BotCommand(
+                bot.getUniqueId().toString(), StrategicState.GATHER,
+                null, null, null, null, null, 0, 0.9, "chop"));
+        assertEquals(StrategicState.GATHER, executor.getCurrentStrategicState(bot.getUniqueId()));
+
+        executor.tickBot(bot);
+        assertEquals(StrategicState.GATHER, executor.getCurrentStrategicState(bot.getUniqueId()),
+                "GatherAction must not exit in 1 tick when harvesting a nearby log");
+
+        for (int i = 0; i < GatherAction.DEFAULT_GATHER_MINE_TICKS; i++) {
+            executor.tickBot(bot);
+        }
+        verify(adapter).breakBlock(bot, oakLog);
+        verify(adapter, atLeast(2)).collectNearbyDrops(bot, 4.0);
+        assertEquals(StrategicState.IDLE, executor.getCurrentStrategicState(bot.getUniqueId()));
+    }
+
+    @Test
+    @DisplayName("MineAction auto-scans nearby logs/stone/ores when target block is AIR or BEDROCK")
+    void testMineActionAutoScansWhenTargetUnmineable() {
+        when(world.getMinHeight()).thenReturn(-64);
+        when(world.getMaxHeight()).thenReturn(320);
+        Block bedrock = mock(Block.class);
+        when(bedrock.getType()).thenReturn(Material.BEDROCK);
+        when(bedrock.getLocation()).thenReturn(new Location(world, 8.0, 64.0, 8.0));
+        when(world.getBlockAt(any(Location.class))).thenReturn(bedrock);
+
+        Block ironOre = mock(Block.class);
+        when(ironOre.getType()).thenReturn(Material.IRON_ORE);
+        when(ironOre.getLocation()).thenReturn(new Location(world, 9.0, 64.0, 8.0));
+        when(adapter.findNearestBlock(eq(bot), eq(10), eq(4), any())).thenReturn(ironOre);
+        slots[0] = new ItemStack(Material.IRON_PICKAXE, 1);
+
+        executor.mine(bot, bedrock);
+        for (int i = 0; i < MineAction.DEFAULT_MINE_TICKS; i++) {
+            executor.tickBot(bot);
+        }
+        verify(adapter, never()).breakBlock(bot, bedrock);
+        verify(adapter).breakBlock(bot, ironOre);
+        verify(adapter).collectNearbyDrops(bot, 4.0);
+    }
+
+    @Test
+    @DisplayName("AttackAction stops immediately on Creative target, collects drops on kill, and handles cross-world /tphere safely")
+    void testAttackActionCreativeAndCrossWorldGuards() {
+        Player creativeTarget = mock(Player.class);
+        when(creativeTarget.getUniqueId()).thenReturn(UUID.randomUUID());
+        when(creativeTarget.isValid()).thenReturn(true);
+        when(creativeTarget.isDead()).thenReturn(false);
+        when(creativeTarget.getGameMode()).thenReturn(GameMode.CREATIVE);
+        when(creativeTarget.getLocation()).thenReturn(new Location(world, 9.0, 64.0, 8.0));
+
+        executor.attack(bot, creativeTarget);
+        executor.tickBot(bot);
+        verify(adapter, never()).attackEntity(eq(bot), eq(creativeTarget), anyBoolean());
+        assertEquals(StrategicState.IDLE, executor.getCurrentStrategicState(bot.getUniqueId()));
+
+        // Cross-world /tphere safety on AttackAction, FollowAction, MoveToAction
+        World nether = mock(World.class);
+        when(nether.getName()).thenReturn("world_nether");
+        Entity mob = mock(Entity.class);
+        when(mob.isValid()).thenReturn(true);
+        when(mob.isDead()).thenReturn(false);
+        when(mob.getLocation()).thenReturn(new Location(world, 9.0, 64.0, 8.0));
+
+        executor.attack(bot, mob);
+        botLoc = new Location(nether, 0.0, 64.0, 0.0);
+        assertDoesNotThrow(() -> executor.tickBot(bot));
+        assertEquals(StrategicState.IDLE, executor.getCurrentStrategicState(bot.getUniqueId()));
+
+        executor.moveTo(bot, new Location(world, 20.0, 64.0, 20.0));
+        assertDoesNotThrow(() -> executor.tickBot(bot));
+        assertEquals(StrategicState.IDLE, executor.getCurrentStrategicState(bot.getUniqueId()));
+
+        // Target dies after hit -> collects nearby drops
+        botLoc = new Location(world, 8.0, 64.0, 8.0);
+        executor.attack(bot, mob);
+        doAnswer(inv -> {
+            when(mob.isValid()).thenReturn(false);
+            when(mob.isDead()).thenReturn(true);
+            return null;
+        }).when(adapter).attackEntity(eq(bot), eq(mob), anyBoolean());
+        executor.tickBot(bot);
+        verify(adapter).collectNearbyDrops(bot, 4.0);
+        assertEquals(StrategicState.IDLE, executor.getCurrentStrategicState(bot.getUniqueId()));
     }
 }
