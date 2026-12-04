@@ -31,6 +31,52 @@ class StructureBlueprintTest {
     }
 
     @Test
+    @DisplayName("GoalType supports all 13 enum values, aliases in fromString, and strict isBuildGoal")
+    void testGoalTypeAliasesAndBuildFlags() {
+        assertEquals(13, GoalType.values().length);
+
+        assertEquals(GoalType.HUNT_PLAYER, GoalType.fromString("kill-player"));
+        assertEquals(GoalType.HUNT_PLAYER, GoalType.fromString("PVP"));
+        assertEquals(GoalType.HUNT_PLAYER, GoalType.fromString("duel player"));
+
+        assertEquals(GoalType.GATHER_WOOL, GoalType.fromString("collect_wool"));
+        assertEquals(GoalType.GATHER_WOOL, GoalType.fromString("shear sheep"));
+        assertEquals(GoalType.GATHER_WOOL, GoalType.fromString("wool"));
+
+        assertEquals(GoalType.HARVEST_ANIMALS, GoalType.fromString("hunt_animals"));
+        assertEquals(GoalType.HARVEST_ANIMALS, GoalType.fromString("gather_meat"));
+        assertEquals(GoalType.HARVEST_ANIMALS, GoalType.fromString("farm_animals"));
+
+        assertEquals(GoalType.GATHER_RESOURCES, GoalType.fromString("chop_wood"));
+        assertEquals(GoalType.GATHER_RESOURCES, GoalType.fromString("gather_wood"));
+
+        assertEquals(GoalType.MINE_ORES, GoalType.fromString("mine_resource"));
+        assertEquals(GoalType.MINE_ORES, GoalType.fromString("mine_stone"));
+        assertEquals(GoalType.MINE_ORES, GoalType.fromString("mining"));
+
+        assertEquals(GoalType.HUNT_MOBS, GoalType.fromString("slay_mobs"));
+        assertEquals(GoalType.HUNT_MOBS, GoalType.fromString("slay_hostiles"));
+
+        assertEquals(GoalType.FORAGE_FOOD, GoalType.fromString("find_food"));
+        assertEquals(GoalType.FORAGE_FOOD, GoalType.fromString("recover_hunger"));
+
+        assertEquals(GoalType.PATROL_AREA, GoalType.fromString("guard_area"));
+        assertEquals(GoalType.PATROL_AREA, GoalType.fromString("patrol"));
+
+        assertEquals(GoalType.EXPLORE, GoalType.fromString("scout"));
+        assertEquals(GoalType.EXPLORE, GoalType.fromString("roam"));
+
+        assertEquals(GoalType.SOCIAL_FOLLOW, GoalType.fromString("socialize_player"));
+        assertEquals(GoalType.SOCIAL_FOLLOW, GoalType.fromString("companion"));
+        assertEquals(GoalType.SOCIAL_FOLLOW, GoalType.fromString("follow_player"));
+
+        for (GoalType goalType : GoalType.values()) {
+            boolean expectedBuild = (goalType == GoalType.BUILD_SHELTER || goalType == GoalType.BUILD_HOUSE);
+            assertEquals(expectedBuild, goalType.isBuildGoal(), "Unexpected isBuildGoal for " + goalType);
+        }
+    }
+
+    @Test
     @DisplayName("Blueprints sort bottom-up (dy ascending), expose material counts, and resolve bounds")
     void testBlueprintOrderingBoundsAndFactories() {
         StructureBlueprint shelter = StructureBlueprint.tinyShelter();
