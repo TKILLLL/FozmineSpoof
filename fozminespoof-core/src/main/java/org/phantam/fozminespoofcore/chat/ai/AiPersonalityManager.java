@@ -191,6 +191,30 @@ public class AiPersonalityManager {
         return getProfile(uuid, botName);
     }
 
+    /**
+     * Read-only profile lookup that never auto-inserts a new entry into {@code botProfiles}
+     * or {@code traitProfilesByName}. Safe to call from async formatting paths.
+     */
+    public BotProfile getExistingProfileOrNull(UUID uuid, String botName) {
+        UUID resolvedUuid = uuid;
+        String nameLower = normalizeName(botName);
+        if (resolvedUuid == null && nameLower != null) {
+            resolvedUuid = nameLowerToUuid.get(nameLower);
+        }
+
+        BotProfile profile = null;
+        if (resolvedUuid != null) {
+            profile = profilesByUuid.get(resolvedUuid);
+        }
+        if (profile == null && nameLower != null) {
+            profile = botProfiles.get(nameLower);
+        }
+        if (profile == null) {
+            return null;
+        }
+        return enrichWithLiveSituation(resolvedUuid, botName, profile);
+    }
+
     public BotProfile getProfile(String botName) {
         return getProfile(null, botName);
     }

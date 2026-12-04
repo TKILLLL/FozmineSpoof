@@ -6,9 +6,11 @@ import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.entity.FoodLevelChangeEvent;
 import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.plugin.Plugin;
+import org.bukkit.scheduler.BukkitTask;
 import org.phantam.fozminespoofcore.ai.config.AiBehaviorConfig;
 import org.phantam.fozminespoofcore.ai.debug.AiDebugTracer;
 import org.phantam.fozminespoofcore.ai.perception.BotPerceptionService;
@@ -18,6 +20,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.logging.Level;
@@ -40,6 +43,14 @@ public class BotSurvivalLifecycleHandler implements Listener {
         default boolean isMortalMode(UUID botId) {
             return false;
         }
+
+        /**
+         * Respawns {@code bot} cleanly while preserving fake-player entity registration and mortality.
+         * Returns the live replacement {@link Player}, or {@code null} to fall back to {@code spigot().respawn()}.
+         */
+        default Player respawnBot(Player bot) {
+            return null;
+        }
     }
 
     /**
@@ -60,6 +71,11 @@ public class BotSurvivalLifecycleHandler implements Listener {
 
     private final Set<UUID> survivalInitializedBots = ConcurrentHashMap.newKeySet();
     private final Set<UUID> pendingRespawns = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<UUID, Long> pendingRespawnTokens = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<UUID, BukkitTask> pendingRespawnTasks = new ConcurrentHashMap<>();
+    private final AtomicLong respawnTokenGen = new AtomicLong(0L);
+    private final Plugin plugin;
+    private volatile Consumer<Player> respawnCallback;
 
     public BotSurvivalLifecycleHandler(AiBehaviorConfig config,
                                        BotWorldDistributor worldDistributor,
@@ -78,7 +94,7 @@ public class BotSurvivalLifecycleHandler implements Listener {
                                        Consumer<UUID> clearMovementCallback,
                                        Logger logger) {
         this(config, worldDistributor, mortalModeController, isBot,
-                defaultScheduler(plugin), clearMovementCallback, logger);
+                defaultScheduler(plugin), clearMovementCallback, logger, plugin);
     }
 
     public BotSurvivalLifecycleHandler(AiBehaviorConfig config,
@@ -88,6 +104,18 @@ public class BotSurvivalLifecycleHandler implements Listener {
                                        RespawnScheduler respawnScheduler,
                                        Consumer<UUID> clearMovementCallback,
                                        Logger logger) {
+        this(config, worldDistributor, mortalModeController, isBot,
+                respawnScheduler, clearMovementCallback, logger, null);
+    }
+
+    private BotSurvivalLifecycleHandler(AiBehaviorConfig config,
+                                        BotWorldDistributor worldDistributor,
+                                        MortalModeController mortalModeController,
+                                        Predicate<UUID> isBot,
+                                        RespawnScheduler respawnScheduler,
+                                        Consumer<UUID> clearMovementCallback,
+                                        Logger logger,
+                                        Plugin plugin) {
         this.config = Objects.requireNonNull(config, "config");
         this.worldDistributor = Objects.requireNonNull(worldDistributor, "worldDistributor");
         this.mortalModeController = mortalModeController != null ? mortalModeController : (id, mortal) -> {};
@@ -95,8 +123,13 @@ public class BotSurvivalLifecycleHandler implements Listener {
         this.logger = logger != null ? logger : Logger.getLogger(BotSurvivalLifecycleHandler.class.getName());
         this.respawnScheduler = respawnScheduler != null ? respawnScheduler : defaultScheduler(null);
         this.clearMovementCallback = clearMovementCallback;
+        this.plugin = plugin;
 
         this.worldDistributor.setRestoreGodModeCallback(this::restoreGodMode);
+    }
+
+    public void setRespawnCallback(Consumer<Player> respawnCallback) {
+        this.respawnCallback = respawnCallback;
     }
 
     /**
@@ -147,10 +180,24 @@ public class BotSurvivalLifecycleHandler implements Listener {
         mortalModeController.setMortalMode(botId, false);
         bot.setInvulnerable(true);
         survivalInitializedBots.remove(botId);
-        pendingRespawns.remove(botId);
+        cancelPendingRespawn(botId);
 
         AiDebugTracer.trace(AiDebugTracer.Category.WORLD, logger,
                 "Restored god-mode for bot %s (mortal=false, invulnerable=true).", botId);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onBotFoodLevelChange(FoodLevelChangeEvent event) {
+        if (event == null || !(event.getEntity() instanceof Player bot) || bot.getUniqueId() == null) {
+            return;
+        }
+        if (!isBot.test(bot.getUniqueId())) {
+            return;
+        }
+        if (config.isGodMode() || !config.isEnableHunger()) {
+            event.setCancelled(true);
+            event.setFoodLevel(20);
+        }
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
@@ -166,7 +213,7 @@ public class BotSurvivalLifecycleHandler implements Listener {
         if (!isBot.test(botId)) {
             return;
         }
-        if (config.isGodMode() || !config.isAutoRespawnOnDeath()) {
+        if (config.isGodMode()) {
             return;
         }
 
@@ -178,15 +225,32 @@ public class BotSurvivalLifecycleHandler implements Listener {
             }
         }
 
+        if (!config.isAutoRespawnOnDeath()) {
+            return;
+        }
+
         if (!pendingRespawns.add(botId)) {
             return;
         }
 
+        long token = respawnTokenGen.incrementAndGet();
+        pendingRespawnTokens.put(botId, token);
         long delayTicks = Range.parse(config.getRespawnDelaySeconds(), 4.0, 9.0).getRandomTicks();
         AiDebugTracer.trace(AiDebugTracer.Category.WORLD, logger,
                 "Bot %s died in survival mode; scheduling auto-respawn in %d ticks.", botId, delayTicks);
 
-        respawnScheduler.scheduleLater(delayTicks, () -> executeDelayedRespawn(victim));
+        Runnable task = () -> executeDelayedRespawn(victim, token);
+        if (plugin != null && Bukkit.getServer() != null) {
+            try {
+                if (plugin.isEnabled()) {
+                    BukkitTask scheduled = Bukkit.getScheduler().runTaskLater(plugin, task, Math.max(1L, delayTicks));
+                    pendingRespawnTasks.put(botId, scheduled);
+                    return;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        respawnScheduler.scheduleLater(delayTicks, task);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
@@ -201,8 +265,41 @@ public class BotSurvivalLifecycleHandler implements Listener {
             return;
         }
         survivalInitializedBots.remove(botId);
-        pendingRespawns.remove(botId);
+        cancelPendingRespawn(botId);
         worldDistributor.onBotDespawn(botId);
+    }
+
+    /**
+     * Cancels all pending respawn tasks and clears per-bot lifecycle tracking (e.g. on disable/reload).
+     */
+    public void clear() {
+        for (BukkitTask task : pendingRespawnTasks.values()) {
+            if (task != null) {
+                try {
+                    task.cancel();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        pendingRespawnTasks.clear();
+        pendingRespawns.clear();
+        pendingRespawnTokens.clear();
+        survivalInitializedBots.clear();
+    }
+
+    private void cancelPendingRespawn(UUID botId) {
+        if (botId == null) {
+            return;
+        }
+        pendingRespawns.remove(botId);
+        pendingRespawnTokens.remove(botId);
+        BukkitTask task = pendingRespawnTasks.remove(botId);
+        if (task != null) {
+            try {
+                task.cancel();
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     public boolean isRespawnPending(UUID botId) {
@@ -213,12 +310,19 @@ public class BotSurvivalLifecycleHandler implements Listener {
         return botId != null && survivalInitializedBots.contains(botId);
     }
 
-    private void executeDelayedRespawn(Player victim) {
+    private void executeDelayedRespawn(Player victim, long token) {
         if (victim == null || victim.getUniqueId() == null) {
             return;
         }
         UUID botId = victim.getUniqueId();
-        pendingRespawns.remove(botId);
+        pendingRespawnTasks.remove(botId);
+        if (!pendingRespawns.remove(botId)
+                || !pendingRespawnTokens.remove(botId, token)
+                || !config.isEnabled()
+                || config.isGodMode()
+                || !isBot.test(botId)) {
+            return;
+        }
 
         if (!isBotOnline(victim)) {
             AiDebugTracer.trace(AiDebugTracer.Category.WORLD, logger,
@@ -226,30 +330,46 @@ public class BotSurvivalLifecycleHandler implements Listener {
             return;
         }
 
-        performRespawnReset(victim);
+        Player liveVictim = performRespawnReset(victim);
         survivalInitializedBots.remove(botId);
-        applySurvivalMode(victim);
-        boolean queued = worldDistributor.enqueueBotPlacement(victim);
+        applySurvivalMode(liveVictim);
+        boolean queued = worldDistributor.enqueueBotPlacement(liveVictim);
+
+        Consumer<Player> callback = this.respawnCallback;
+        if (callback != null) {
+            try {
+                callback.accept(liveVictim);
+            } catch (Throwable t) {
+                logger.log(Level.WARNING, "[AI-WORLD] Respawn callback failed for " + botId + ": " + t.getMessage(), t);
+            }
+        }
 
         AiDebugTracer.trace(AiDebugTracer.Category.WORLD, logger,
                 "Executed delayed respawn for bot %s (queuedPlacement=%s).", botId, queued);
     }
 
-    private void performRespawnReset(Player victim) {
+    private Player performRespawnReset(Player victim) {
+        Player resolved = victim;
         try {
-            Player.Spigot spigot = victim.spigot();
-            if (spigot != null) {
-                spigot.respawn();
+            Player bridgeRespawned = mortalModeController.respawnBot(victim);
+            if (bridgeRespawned != null) {
+                resolved = bridgeRespawned;
+            } else {
+                Player.Spigot spigot = victim.spigot();
+                if (spigot != null) {
+                    spigot.respawn();
+                }
             }
         } catch (Throwable ignored) {
             // Fallback for mock/unit-test environments or when entity is already alive
         }
 
         try {
-            victim.setFireTicks(0);
-            victim.setFallDistance(0.0f);
+            resolved.setFireTicks(0);
+            resolved.setFallDistance(0.0f);
         } catch (Throwable ignored) {
         }
+        return resolved;
     }
 
     private static RespawnScheduler defaultScheduler(Plugin plugin) {

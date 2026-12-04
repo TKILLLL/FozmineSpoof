@@ -4,6 +4,7 @@ import org.bukkit.command.CommandSender;
 import org.bukkit.command.ConsoleCommandSender;
 import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofcore.FozmineSpoofCore;
+import org.phantam.fozminespoofcore.ai.config.AiBehaviorConfig;
 import org.phantam.fozminespoofcore.ai.debug.AiDebugTracer;
 import org.phantam.fozminespoofcore.config.AiConfig;
 import org.phantam.fozminespoofcore.config.ChatConfig;
@@ -188,6 +189,16 @@ public class ReloadCommand implements SubCommand {
             List<String> warnings = aiConfig.collectDiagnostics();
             for (String warning : warnings) {
                 plugin.getLogger().warning("[AI] " + warning);
+                if (!(sender instanceof ConsoleCommandSender)) {
+                    sender.sendMessage(prefix + "§e⚠ " + warning);
+                }
+            }
+        }
+
+        AiBehaviorConfig behaviorConfig = plugin.getAiBehaviorConfig();
+        if (behaviorConfig != null) {
+            for (String warning : behaviorConfig.collectDiagnostics()) {
+                plugin.getLogger().warning("[AI-Behavior] " + warning);
                 if (!(sender instanceof ConsoleCommandSender)) {
                     sender.sendMessage(prefix + "§e⚠ " + warning);
                 }

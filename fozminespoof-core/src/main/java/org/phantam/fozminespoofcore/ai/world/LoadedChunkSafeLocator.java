@@ -84,6 +84,14 @@ public class LoadedChunkSafeLocator {
          */
         Material getBlockType(World world, int x, int y, int z);
 
+        /**
+         * Returns the block {@link Material} at {@code (x, y, z)}, enforcing loaded-chunk safety
+         * when {@code requireLoadedChunks} is {@code true}.
+         */
+        default Material getBlockType(World world, int x, int y, int z, boolean requireLoadedChunks) {
+            return getBlockType(world, x, y, z);
+        }
+
         Location getSpawnLocation(World world);
 
         List<Player> getPlayers(World world);
@@ -137,13 +145,18 @@ public class LoadedChunkSafeLocator {
 
         @Override
         public Material getBlockType(World world, int x, int y, int z) {
+            return getBlockType(world, x, y, z, true);
+        }
+
+        @Override
+        public Material getBlockType(World world, int x, int y, int z, boolean requireLoadedChunks) {
             if (world == null) {
                 return null;
             }
             int chunkX = x >> 4;
             int chunkZ = z >> 4;
             try {
-                if (!world.isChunkLoaded(chunkX, chunkZ)) {
+                if (requireLoadedChunks && !world.isChunkLoaded(chunkX, chunkZ)) {
                     return null;
                 }
                 return world.getBlockAt(x, y, z).getType();
@@ -256,15 +269,23 @@ public class LoadedChunkSafeLocator {
             return new ProbeResult(null, 0);
         }
 
+        boolean requireLoaded = config.isRequireLoadedChunks();
         List<ChunkCoord> loadedChunks = worldAccess.getLoadedChunks(targetWorld);
+        List<ChunkCoord> orderedCandidates;
         if (loadedChunks == null || loadedChunks.isEmpty()) {
-            AiDebugTracer.trace(AiDebugTracer.Category.WORLD, logger,
-                    "No loaded chunks available in world '%s' (0 safe loaded chunks found).",
-                    safeWorldName(targetWorld));
-            return new ProbeResult(null, 0);
+            if (requireLoaded) {
+                AiDebugTracer.trace(AiDebugTracer.Category.WORLD, logger,
+                        "No loaded chunks available in world '%s' (0 safe loaded chunks found).",
+                        safeWorldName(targetWorld));
+                return new ProbeResult(null, 0);
+            }
+            Location spawnLoc = worldAccess.getSpawnLocation(targetWorld);
+            int cx = spawnLoc != null ? (spawnLoc.getBlockX() >> 4) : 0;
+            int cz = spawnLoc != null ? (spawnLoc.getBlockZ() >> 4) : 0;
+            orderedCandidates = List.of(new ChunkCoord(cx, cz));
+        } else {
+            orderedCandidates = buildTieredCandidates(targetWorld, loadedChunks, requireLoaded);
         }
-
-        List<ChunkCoord> orderedCandidates = buildTieredCandidates(targetWorld, loadedChunks);
         if (orderedCandidates.isEmpty()) {
             AiDebugTracer.trace(AiDebugTracer.Category.WORLD, logger,
                     "No loaded chunk candidates found in world '%s'.",
@@ -286,13 +307,13 @@ public class LoadedChunkSafeLocator {
                 if (probesUsed >= maxProbesBudget) {
                     break;
                 }
-                if (chunk == null || !worldAccess.isChunkLoaded(targetWorld, chunk.x(), chunk.z())) {
+                if (chunk == null || (requireLoaded && !worldAccess.isChunkLoaded(targetWorld, chunk.x(), chunk.z()))) {
                     continue;
                 }
                 probesUsed++;
                 int blockX = (chunk.x() << 4) + localX;
                 int blockZ = (chunk.z() << 4) + localZ;
-                ColumnScanResult scan = scanSafeColumnY(targetWorld, blockX, blockZ);
+                ColumnScanResult scan = scanSafeColumnY(targetWorld, blockX, blockZ, requireLoaded);
                 if (scan.primaryY() != null) {
                     int safeY = scan.primaryY();
                     float yaw = rng.nextFloat() * 360.0f;
@@ -320,7 +341,7 @@ public class LoadedChunkSafeLocator {
 
         AiDebugTracer.trace(AiDebugTracer.Category.WORLD, logger,
                 "Found 0 safe loaded chunks in '%s' after %d probes (loadedChunks=%d).",
-                safeWorldName(targetWorld), probesUsed, loadedChunks.size());
+                safeWorldName(targetWorld), probesUsed, loadedChunks != null ? loadedChunks.size() : 0);
         return new ProbeResult(null, probesUsed);
     }
 
@@ -328,7 +349,7 @@ public class LoadedChunkSafeLocator {
         return material != null && HAZARDOUS_BLOCKS.contains(material);
     }
 
-    private List<ChunkCoord> buildTieredCandidates(World world, List<ChunkCoord> loadedChunks) {
+    private List<ChunkCoord> buildTieredCandidates(World world, List<ChunkCoord> loadedChunks, boolean requireLoaded) {
         List<Location> realPlayerLocations = collectRealPlayerLocations(world);
         boolean preferPlayers = config.isPreferNearRealPlayers() && !realPlayerLocations.isEmpty();
         int minDist = Math.max(0, config.getMinPlayerDistance());
@@ -340,7 +361,7 @@ public class LoadedChunkSafeLocator {
         List<ChunkCoord> tier3 = new ArrayList<>();
 
         for (ChunkCoord chunk : loadedChunks) {
-            if (chunk == null || !worldAccess.isChunkLoaded(world, chunk.x(), chunk.z())) {
+            if (chunk == null || (requireLoaded && !worldAccess.isChunkLoaded(world, chunk.x(), chunk.z()))) {
                 continue;
             }
             double centerX = (chunk.x() << 4) + 8.0;
@@ -402,11 +423,11 @@ public class LoadedChunkSafeLocator {
     }
 
     private Integer findSafeColumnY(World world, int x, int z) {
-        ColumnScanResult result = scanSafeColumnY(world, x, z);
+        ColumnScanResult result = scanSafeColumnY(world, x, z, config.isRequireLoadedChunks());
         return result.primaryY() != null ? result.primaryY() : result.bedrockFallbackY();
     }
 
-    private ColumnScanResult scanSafeColumnY(World world, int x, int z) {
+    private ColumnScanResult scanSafeColumnY(World world, int x, int z, boolean requireLoaded) {
         int minHeight = worldAccess.getMinHeight(world);
         int maxHeight = worldAccess.getMaxHeight(world);
         if (maxHeight <= minHeight) {
@@ -425,8 +446,8 @@ public class LoadedChunkSafeLocator {
             return new ColumnScanResult(null, null);
         }
 
-        Material head = worldAccess.getBlockType(world, x, maxY + 1, z);
-        Material feet = worldAccess.getBlockType(world, x, maxY, z);
+        Material head = worldAccess.getBlockType(world, x, maxY + 1, z, requireLoaded);
+        Material feet = worldAccess.getBlockType(world, x, maxY, z, requireLoaded);
         if (head == null || feet == null) {
             return new ColumnScanResult(null, null);
         }
@@ -437,7 +458,7 @@ public class LoadedChunkSafeLocator {
         Integer bedrockFallbackY = null;
 
         for (int y = maxY; y >= minY; y--) {
-            Material ground = worldAccess.getBlockType(world, x, y - 1, z);
+            Material ground = worldAccess.getBlockType(world, x, y - 1, z, requireLoaded);
             if (ground == null) {
                 return new ColumnScanResult(null, bedrockFallbackY);
             }
@@ -445,7 +466,7 @@ public class LoadedChunkSafeLocator {
                 if (!avoidBedrockPocket || y > bedrockCeilingY) {
                     return new ColumnScanResult(y, null);
                 }
-                if (bedrockFallbackY == null && !sawSolidAbove && hasOpenBedrockClearance(world, x, y, z, maxHeight)) {
+                if (bedrockFallbackY == null && !sawSolidAbove && hasOpenBedrockClearance(world, x, y, z, maxHeight, requireLoaded)) {
                     bedrockFallbackY = y;
                 }
             }
@@ -458,11 +479,11 @@ public class LoadedChunkSafeLocator {
         return new ColumnScanResult(null, bedrockFallbackY);
     }
 
-    private boolean hasOpenBedrockClearance(World world, int x, int y, int z, int maxHeight) {
+    private boolean hasOpenBedrockClearance(World world, int x, int y, int z, int maxHeight, boolean requireLoaded) {
         if (y + 2 >= maxHeight) {
             return false;
         }
-        Material thirdAir = worldAccess.getBlockType(world, x, y + 2, z);
+        Material thirdAir = worldAccess.getBlockType(world, x, y + 2, z, requireLoaded);
         if (!isSafeAirSpace(thirdAir)) {
             return false;
         }
@@ -470,10 +491,10 @@ public class LoadedChunkSafeLocator {
         for (int[] offset : adj) {
             int ax = x + offset[0];
             int az = z + offset[1];
-            if (!worldAccess.isChunkLoaded(world, ax >> 4, az >> 4)) {
+            if (requireLoaded && !worldAccess.isChunkLoaded(world, ax >> 4, az >> 4)) {
                 continue;
             }
-            if (isSafeAirSpace(worldAccess.getBlockType(world, ax, y, az))) {
+            if (isSafeAirSpace(worldAccess.getBlockType(world, ax, y, az, requireLoaded))) {
                 return true;
             }
         }

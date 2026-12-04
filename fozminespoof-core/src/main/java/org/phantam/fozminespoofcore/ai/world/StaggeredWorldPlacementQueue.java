@@ -162,6 +162,10 @@ public class StaggeredWorldPlacementQueue {
         }
     }
 
+    public boolean isQueued(UUID botId) {
+        return isPending(botId);
+    }
+
     /**
      * Starts periodic batch processing on the Bukkit main thread.
      */

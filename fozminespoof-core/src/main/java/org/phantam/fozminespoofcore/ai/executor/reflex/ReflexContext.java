@@ -247,11 +247,8 @@ public class ReflexContext {
             Location threatLoc = (threatSource != null)
                     ? threatSource.getLocation()
                     : (worldAdapter != null ? worldAdapter.getLocation(bot) : location);
-            if (shouldCounterAttack(threatSource, threatLoc, nextReflex, reasonPrefix)) {
-                executor.interruptForReflex(bot, nextReflex, threatSource, threatLoc, true);
-            } else {
-                executor.interruptForReflex(bot, nextReflex, threatLoc);
-            }
+            boolean counter = shouldCounterAttack(threatSource, threatLoc, nextReflex, reasonPrefix);
+            executor.interruptForReflex(bot, nextReflex, threatSource, threatLoc, counter);
         }
 
         if (dirtyBotNotifier != null && !wasAlreadyRetreating) {
@@ -339,6 +336,9 @@ public class ReflexContext {
         }
         AiBehaviorConfig cfg = (config != null) ? config : (executor != null ? executor.getConfig() : null);
         if (cfg != null && !cfg.isAllowCombatDamage()) {
+            return false;
+        }
+        if (cfg != null && !cfg.isEnableMobTargeting() && !(threatSource instanceof Player)) {
             return false;
         }
         if (location == null || threatLoc == null || !Objects.equals(location.getWorld(), threatLoc.getWorld())) {

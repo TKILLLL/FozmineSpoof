@@ -34,9 +34,16 @@ import org.phantam.fozminespoofcore.ai.model.ReflexState;
 import org.phantam.fozminespoofcore.ai.model.StrategicState;
 import org.phantam.fozminespoofcore.ai.plan.BotGoalPlan;
 import org.phantam.fozminespoofcore.ai.plan.BotPlanController;
+import org.phantam.fozminespoofcore.ai.plan.BotTaskInstance;
 import org.phantam.fozminespoofcore.ai.plan.GoalType;
+import org.phantam.fozminespoofcore.ai.plan.TaskExceptionAction;
+import org.phantam.fozminespoofcore.ai.plan.TaskExceptionDecision;
+import org.phantam.fozminespoofcore.ai.plan.TaskExceptionTrigger;
+import org.phantam.fozminespoofcore.ai.plan.TaskSafetySnapshot;
+import org.phantam.fozminespoofcore.ai.plan.TaskStepSpec;
 import org.phantam.fozminespoofcore.config.ConfigManager;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -44,6 +51,7 @@ import java.util.Objects;
 import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import java.util.logging.Logger;
 
@@ -89,6 +97,8 @@ public class BotActionExecutor implements DecisionApplier {
     private final BotExecutionContext.ChatCooldownTracker chatCooldowns;
     private final Logger logger;
     private final ConcurrentHashMap<UUID, BotExecutionContext.BotState> botStates = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<UUID, AtomicLong> botTickCounters = new ConcurrentHashMap<>();
+    private final java.util.Set<UUID> handlingPlanFailure = ConcurrentHashMap.newKeySet();
 
     private volatile BiConsumer<Player, String> behaviorChatHandler;
     private volatile BotPlanController planController;
@@ -453,21 +463,48 @@ public class BotActionExecutor implements DecisionApplier {
             synchronized (state) {
                 state.lastSuspendReason = next.name();
             }
+            long currentTick = currentBotTick(botId);
+            TaskSafetySnapshot safetySnapshot = buildControllerSafetySnapshot(bot, currentTick);
             BotPlanController controller = this.planController;
+            TaskExceptionDecision decision = null;
             if (controller != null) {
-                controller.suspendForInterrupt(botId, next.name());
+                TaskExceptionTrigger trigger = resolveReflexTrigger(next, threatEntity);
+                decision = controller.handleException(botId, trigger, safetySnapshot);
             }
-            boolean safeCounterAttack = counterAttack
+
+            boolean mobBlocked = config != null && !config.isEnableMobTargeting()
+                    && threatEntity != null && !(threatEntity instanceof Player);
+            boolean invulnerableAttacker = ReflexContext.isInvulnerableAttacker(threatEntity);
+            boolean decisionAllowsCounter = (decision == null)
+                    ? counterAttack
+                    : (decision.action() == TaskExceptionAction.COUNTER_ATTACK_THEN_RESUME && counterAttack);
+
+            boolean safeCounterAttack = decisionAllowsCounter
                     && threatEntity != null
-                    && !ReflexContext.isInvulnerableAttacker(threatEntity)
+                    && !invulnerableAttacker
+                    && !mobBlocked
+                    && (config == null || config.isAllowCombatDamage())
                     && next == ReflexState.AMBUSHED;
+
+            Location botLoc = worldAdapter.getLocation(bot);
+            Location effectiveThreatLoc = threatLoc != null ? threatLoc : botLoc;
             if (safeCounterAttack) {
                 if (getCurrentStrategicState(botId) != StrategicState.ATTACK) {
                     attack(bot, threatEntity, 80);
                 }
+            } else if (next == ReflexState.LOW_HEALTH_RETREAT
+                    && safetySnapshot.hasSafeFood()
+                    && !isThreatWithinRange(botLoc, effectiveThreatLoc, 5.0)
+                    && !hasImmediateThreatNearby(bot, 5.0)) {
+                if (getCurrentStrategicState(botId) != StrategicState.EAT) {
+                    eat(bot, EatAction.EAT_CADENCE_TICKS);
+                }
             } else if (!isInDefensiveState(botId)
                     || getCurrentStrategicState(botId) == StrategicState.ATTACK) {
-                flee(bot, threatLoc != null ? threatLoc : worldAdapter.getLocation(bot), DEFAULT_REFLEX_FLEE_DURATION_TICKS);
+                int fleeTicks = (decision != null && decision.recoveryDurationTicks() > 0)
+                        ? Math.min(decision.recoveryDurationTicks(), DEFAULT_REFLEX_FLEE_DURATION_TICKS)
+                        : DEFAULT_REFLEX_FLEE_DURATION_TICKS;
+                flee(bot, effectiveThreatLoc, fleeTicks);
             }
         }
         setReflexState(botId, next);
@@ -505,21 +542,47 @@ public class BotActionExecutor implements DecisionApplier {
                             || existing.getPhase() == BotGoalPlan.Phase.FAILED) {
                         controller.startGoal(botId, goalType, command.blueprintId());
                     }
-                    Location dest = resolveTargetLocation(botLoc, command.targetX(), command.targetY(), command.targetZ());
-                    executeBuildState(bot, botLoc, dest, command.durationTicks());
+                    if (command.sequence() != null && !command.sequence().isEmpty()) {
+                        List<BatchDecisionResponse.PlannedStep> seq = command.sequence();
+                        enqueueRemainingSteps(controller, botId, seq);
+                        applyPlannedStep(bot, seq.get(0));
+                    } else {
+                        Location dest = resolveTargetLocation(botLoc, command.targetX(), command.targetY(), command.targetZ());
+                        executeBuildState(bot, botLoc, dest, command.durationTicks());
+                    }
+                } else {
+                    controller.startTask(botId, goalType, command.targetEntity(), command.blueprintId(), command.targetCount());
+                    TaskExceptionDecision decision = controller.handleException(
+                            botId,
+                            TaskExceptionTrigger.CONFIG_PERMISSION_BLOCKED,
+                            buildControllerSafetySnapshot(bot, currentBotTick(botId))
+                    );
+                    applyFallbackOrActiveTaskStep(bot, botLoc, controller, decision);
                 }
                 return;
             }
-            controller.startGoal(botId, goalType, command.blueprintId());
+
+            BotTaskInstance task = controller.startTask(
+                    botId, goalType, command.targetEntity(), command.blueprintId(), command.targetCount());
+            List<BatchDecisionResponse.PlannedStep> seq = command.sequence();
+            if (seq != null && !seq.isEmpty()) {
+                enqueueRemainingSteps(controller, botId, seq);
+                applyPlannedStep(bot, seq.get(0));
+                return;
+            }
+            if (task != null) {
+                List<BatchDecisionResponse.PlannedStep> templateSteps = buildStepsFromTask(botLoc, task);
+                if (!templateSteps.isEmpty()) {
+                    enqueueRemainingSteps(controller, botId, templateSteps);
+                    applyPlannedStep(bot, templateSteps.get(0));
+                    return;
+                }
+            }
         }
 
         if (command.sequence() != null && !command.sequence().isEmpty() && controller != null) {
             List<BatchDecisionResponse.PlannedStep> seq = command.sequence();
-            if (seq.size() > 1) {
-                controller.enqueueSequence(botId, seq.subList(1, seq.size()), true);
-            } else {
-                controller.enqueueSequence(botId, List.of(), true);
-            }
+            enqueueRemainingSteps(controller, botId, seq);
             applyPlannedStep(bot, seq.get(0));
             return;
         }
@@ -537,6 +600,16 @@ public class BotActionExecutor implements DecisionApplier {
         );
     }
 
+    private void enqueueRemainingSteps(BotPlanController controller,
+                                       UUID botId,
+                                       List<BatchDecisionResponse.PlannedStep> seq) {
+        if (seq.size() > 1) {
+            controller.enqueueSequence(botId, seq.subList(1, seq.size()), true);
+        } else {
+            controller.enqueueSequence(botId, List.of(), true);
+        }
+    }
+
     private void applyPlannedStep(Player bot, BatchDecisionResponse.PlannedStep step) {
         if (bot == null || step == null) {
             return;
@@ -550,6 +623,7 @@ public class BotActionExecutor implements DecisionApplier {
             });
             return;
         }
+        String effectiveTargetEntity = resolveEffectiveTargetEntity(bot.getUniqueId(), stepState, step.targetEntity());
         executeCommandState(
                 bot,
                 botLoc,
@@ -557,7 +631,7 @@ public class BotActionExecutor implements DecisionApplier {
                 step.targetX(),
                 step.targetY(),
                 step.targetZ(),
-                step.targetEntity(),
+                effectiveTargetEntity,
                 step.chatMessage(),
                 step.durationTicks()
         );
@@ -618,8 +692,14 @@ public class BotActionExecutor implements DecisionApplier {
                 }
             }
             case GATHER -> {
-                Entity target = resolveTargetEntity(bot, targetEntity);
+                String effectiveTarget = resolveEffectiveTargetEntity(bot.getUniqueId(), StrategicState.GATHER, targetEntity);
+                Entity target = resolveTargetEntity(bot, effectiveTarget);
                 boolean hasCoords = targetX != null || targetY != null || targetZ != null;
+                if (target == null && !hasCoords && isSheepGatherTask(bot.getUniqueId(), effectiveTarget)) {
+                    cancelCurrentAction(bot);
+                    advancePlanAfterActionFinish(bot, StrategicState.GATHER, "no_resource_found");
+                    return;
+                }
                 Location dest = hasCoords
                         ? resolveTargetLocation(botLoc, targetX, targetY, targetZ)
                         : (target != null ? target.getLocation() : null);
@@ -631,11 +711,18 @@ public class BotActionExecutor implements DecisionApplier {
                 });
             }
             case ATTACK -> {
-                Entity target = resolveTargetEntity(bot, targetEntity);
-                if (target != null && !ReflexContext.isInvulnerableAttacker(target)) {
+                String effectiveTarget = resolveEffectiveTargetEntity(bot.getUniqueId(), StrategicState.ATTACK, targetEntity);
+                Entity target = resolveTargetEntity(bot, effectiveTarget);
+                boolean mobBlocked = config != null && !config.isEnableMobTargeting()
+                        && target != null && !(target instanceof Player);
+                if (target != null && !ReflexContext.isInvulnerableAttacker(target) && !mobBlocked) {
                     attack(bot, target, durationTicks);
                 } else {
                     cancelCurrentAction(bot);
+                    String outcome = (target != null && ReflexContext.isInvulnerableAttacker(target))
+                            ? "invulnerable_target"
+                            : (mobBlocked ? "config_blocked" : "no_resource_found");
+                    advancePlanAfterActionFinish(bot, StrategicState.ATTACK, outcome);
                 }
             }
             case FLEE -> {
@@ -742,6 +829,8 @@ public class BotActionExecutor implements DecisionApplier {
     public void removeBot(UUID botId) {
         if (botId != null) {
             botStates.remove(botId);
+            botTickCounters.remove(botId);
+            handlingPlanFailure.remove(botId);
             motionHumanizer.removeBot(botId);
             equipmentManager.removeBot(botId);
             chatCooldowns.removeBot(botId);
@@ -754,6 +843,8 @@ public class BotActionExecutor implements DecisionApplier {
 
     public void clearAll() {
         botStates.clear();
+        botTickCounters.clear();
+        handlingPlanFailure.clear();
         motionHumanizer.clear();
         equipmentManager.clearAll();
         chatCooldowns.clear();
@@ -783,6 +874,14 @@ public class BotActionExecutor implements DecisionApplier {
         }
 
         UUID botId = bot.getUniqueId();
+        long currentTick = nextBotTick(botId);
+        if (config != null && !config.isEnableHunger() && worldAdapter.getFoodLevel(bot) < 20) {
+            try {
+                bot.setFoodLevel(20);
+                bot.setSaturation(5.0f);
+            } catch (Throwable ignored) {
+            }
+        }
         equipmentManager.onTick(botId);
         equipmentManager.equipBestArmorAndOffhand(bot);
 
@@ -876,6 +975,11 @@ public class BotActionExecutor implements DecisionApplier {
             if (currentLoc.getWorld() != null) {
                 currentLoc = currentLoc.clone().add(0.0, 0.12, 0.0);
             }
+        }
+
+        BotPlanController controller = this.planController;
+        if (controller != null) {
+            controller.tickWatchdog(botId, strategicSnapshot, currentTick);
         }
 
         BotAction action = actionRegistry.get(strategicSnapshot);
@@ -980,21 +1084,71 @@ public class BotActionExecutor implements DecisionApplier {
         if (finishedState != null && finishedState != StrategicState.IDLE) {
             controller.recordActionOutcome(botId, finishedState.name(), "", outcome != null ? outcome : "ok");
         }
+
+        long currentTick = currentBotTick(botId);
+        TaskSafetySnapshot safetySnapshot = buildControllerSafetySnapshot(bot, currentTick);
+
+        if (isFailureOutcome(outcome)) {
+            if (!handlingPlanFailure.add(botId)) {
+                return;
+            }
+            try {
+                TaskExceptionTrigger trigger = mapFailureOutcomeToTrigger(outcome);
+                TaskExceptionDecision decision = controller.handleException(botId, trigger, safetySnapshot);
+                applyFallbackOrActiveTaskStep(bot, worldAdapter.getLocation(bot), controller, decision);
+                return;
+            } finally {
+                handlingPlanFailure.remove(botId);
+            }
+        }
+
+        if (finishedState == StrategicState.FLEE
+                && safetySnapshot.healthRatio() <= safetySnapshot.retreatThreshold()
+                && safetySnapshot.hasSafeFood()
+                && !safetySnapshot.immediateThreatNearby()) {
+            eat(bot, EatAction.EAT_CADENCE_TICKS);
+            return;
+        }
+        if (finishedState == StrategicState.EAT
+                && safetySnapshot.healthRatio() <= safetySnapshot.retreatThreshold()
+                && safetySnapshot.hasSafeFood()
+                && !safetySnapshot.immediateThreatNearby()) {
+            eat(bot, EatAction.EAT_CADENCE_TICKS);
+            return;
+        }
+
         if (isInDefensiveState(botId)) {
             return;
         }
 
         BatchDecisionResponse.PlannedStep nextStep = controller.pollNextStep(botId);
         if (nextStep != null) {
+            if (finishedState != null && finishedState != StrategicState.IDLE) {
+                BotTaskInstance activeTask = controller.getActiveTask(botId);
+                if (activeTask != null) {
+                    activeTask.advanceStep();
+                }
+            }
             applyPlannedStep(bot, nextStep);
             return;
         }
 
-        if (!canResumeSuspendedPlan(bot, controller)) {
-            return;
+        if (finishedState != null && finishedState != StrategicState.IDLE) {
+            BotTaskInstance activeTask = controller.getActiveTask(botId);
+            if (activeTask != null) {
+                if (activeTask.advanceStep() && activeTask.currentStep() != null) {
+                    BatchDecisionResponse.PlannedStep nextTaskStep = toPlannedStepForBot(worldAdapter.getLocation(bot), activeTask);
+                    if (nextTaskStep != null) {
+                        applyPlannedStep(bot, nextTaskStep);
+                        return;
+                    }
+                } else {
+                    controller.completeOrClearTask(botId);
+                }
+            }
         }
 
-        if (controller.resumeSuspendedIfSafe(botId)) {
+        if (controller.resumeSuspendedIfSafe(botId, safetySnapshot)) {
             BotExecutionContext.BotState state = botStates.get(botId);
             if (state != null) {
                 synchronized (state) {
@@ -1006,6 +1160,14 @@ public class BotActionExecutor implements DecisionApplier {
                 applyPlannedStep(bot, resumedStep);
                 return;
             }
+            BotTaskInstance resumedTask = controller.getActiveTask(botId);
+            if (resumedTask != null && resumedTask.currentStep() != null) {
+                BatchDecisionResponse.PlannedStep taskStep = toPlannedStepForBot(worldAdapter.getLocation(bot), resumedTask);
+                if (taskStep != null) {
+                    applyPlannedStep(bot, taskStep);
+                    return;
+                }
+            }
             BotGoalPlan resumedGoal = controller.getActiveGoal(botId);
             if (resumedGoal != null && resumedGoal.getGoalType().isBuildGoal()
                     && resumedGoal.getPhase() != BotGoalPlan.Phase.COMPLETED
@@ -1015,32 +1177,186 @@ public class BotActionExecutor implements DecisionApplier {
         }
     }
 
-    private boolean canResumeSuspendedPlan(Player bot, BotPlanController controller) {
+    private long nextBotTick(UUID botId) {
+        return botTickCounters.computeIfAbsent(botId, ignored -> new AtomicLong(0L)).incrementAndGet();
+    }
+
+    private long currentBotTick(UUID botId) {
+        AtomicLong counter = botTickCounters.get(botId);
+        return counter != null ? counter.get() : 0L;
+    }
+
+    private TaskSafetySnapshot buildControllerSafetySnapshot(Player bot, long currentTick) {
+        SafetySnapshotData data = buildSafetySnapshotData(bot);
+        double retreatThreshold = motionHumanizer.currentProfile().getRetreatHealthThreshold();
+        return new TaskSafetySnapshot(
+                data.healthRatio(),
+                retreatThreshold,
+                data.foodLevel(),
+                data.hasSafeFood(),
+                data.hasImmediateThreat(),
+                currentTick
+        );
+    }
+
+    private static TaskExceptionTrigger resolveReflexTrigger(ReflexState reflexState, Entity threatEntity) {
+        if (reflexState == ReflexState.LOW_HEALTH_RETREAT) {
+            return TaskExceptionTrigger.LOW_HEALTH;
+        }
+        if (ReflexContext.isInvulnerableAttacker(threatEntity)) {
+            return TaskExceptionTrigger.ATTACKED_BY_INVULNERABLE;
+        }
+        if (threatEntity instanceof Player) {
+            return TaskExceptionTrigger.AMBUSHED_BY_PLAYER;
+        }
+        return TaskExceptionTrigger.AMBUSHED_BY_MOB;
+    }
+
+    private static boolean isThreatWithinRange(Location botLoc, Location threatLoc, double maxBlocks) {
+        if (botLoc == null || threatLoc == null || !Objects.equals(botLoc.getWorld(), threatLoc.getWorld())) {
+            return false;
+        }
+        return botLoc.distanceSquared(threatLoc) <= maxBlocks * maxBlocks;
+    }
+
+    private static boolean isFailureOutcome(String outcome) {
+        return "no_resource_found".equals(outcome)
+                || "target_invalid".equals(outcome)
+                || "invulnerable_target".equals(outcome)
+                || "config_blocked".equals(outcome);
+    }
+
+    private static TaskExceptionTrigger mapFailureOutcomeToTrigger(String outcome) {
+        if ("no_resource_found".equals(outcome)) {
+            return TaskExceptionTrigger.NO_RESOURCE_FOUND;
+        }
+        if ("invulnerable_target".equals(outcome)) {
+            return TaskExceptionTrigger.ATTACKED_BY_INVULNERABLE;
+        }
+        if ("config_blocked".equals(outcome)) {
+            return TaskExceptionTrigger.CONFIG_PERMISSION_BLOCKED;
+        }
+        return TaskExceptionTrigger.TARGET_LOST_OR_INVALID;
+    }
+
+    private void applyFallbackOrActiveTaskStep(Player bot,
+                                               Location botLoc,
+                                               BotPlanController controller,
+                                               TaskExceptionDecision decision) {
+        if (bot == null || controller == null || decision == null) {
+            return;
+        }
         UUID botId = bot.getUniqueId();
-        BotGoalPlan suspendedGoal = controller.getSuspendedGoal(botId);
-        BotExecutionContext.BotState state = botStates.get(botId);
-
-        String goalReason = (suspendedGoal != null) ? suspendedGoal.getSuspendReason() : "";
-        String stateReason = "";
-        ReflexState currentReflex = ReflexState.NONE;
-        if (state != null) {
-            synchronized (state) {
-                stateReason = state.lastSuspendReason != null ? state.lastSuspendReason : "";
-                currentReflex = state.reflexState;
+        if (decision.action() == TaskExceptionAction.SWITCH_FALLBACK_GOAL) {
+            BotTaskInstance fallbackTask = controller.getActiveTask(botId);
+            if (fallbackTask != null) {
+                List<BatchDecisionResponse.PlannedStep> steps = buildStepsFromTask(botLoc, fallbackTask);
+                if (!steps.isEmpty()) {
+                    enqueueRemainingSteps(controller, botId, steps);
+                    applyPlannedStep(bot, steps.get(0));
+                }
+            }
+        } else if (decision.action() == TaskExceptionAction.SKIP_TO_NEXT_STEP) {
+            BatchDecisionResponse.PlannedStep nextQueued = controller.pollNextStep(botId);
+            if (nextQueued != null) {
+                applyPlannedStep(bot, nextQueued);
+                return;
+            }
+            BotTaskInstance activeTask = controller.getActiveTask(botId);
+            if (activeTask != null && activeTask.currentStep() != null) {
+                BatchDecisionResponse.PlannedStep step = toPlannedStepForBot(botLoc, activeTask);
+                if (step != null) {
+                    applyPlannedStep(bot, step);
+                }
             }
         }
+    }
 
-        boolean lowHealthRetreat = "LOW_HEALTH_RETREAT".equalsIgnoreCase(goalReason)
-                || "LOW_HEALTH_RETREAT".equalsIgnoreCase(stateReason)
-                || currentReflex == ReflexState.LOW_HEALTH_RETREAT;
-        if (lowHealthRetreat) {
-            double healthRatio = worldAdapter.getHealthRatio(bot);
-            double retreatThreshold = motionHumanizer.currentProfile().getRetreatHealthThreshold();
-            if (healthRatio <= retreatThreshold) {
-                return false;
+    private List<BatchDecisionResponse.PlannedStep> buildStepsFromTask(Location botLoc, BotTaskInstance task) {
+        if (task == null || task.getTemplate() == null || task.getTemplate().steps().isEmpty()) {
+            return List.of();
+        }
+        List<TaskStepSpec> specs = task.getTemplate().steps();
+        List<BatchDecisionResponse.PlannedStep> steps = new ArrayList<>(specs.size());
+        for (int i = Math.max(0, task.getCurrentStepIndex()); i < specs.size(); i++) {
+            steps.add(toPlannedStepForBot(botLoc, task, specs.get(i)));
+        }
+        return steps;
+    }
+
+    private BatchDecisionResponse.PlannedStep toPlannedStepForBot(Location botLoc, BotTaskInstance task) {
+        return toPlannedStepForBot(botLoc, task, task.currentStep());
+    }
+
+    private BatchDecisionResponse.PlannedStep toPlannedStepForBot(Location botLoc,
+                                                                  BotTaskInstance task,
+                                                                  TaskStepSpec spec) {
+        if (task == null || spec == null) {
+            return null;
+        }
+        Double tx = null;
+        Double ty = null;
+        Double tz = null;
+        if (botLoc != null && (spec.state() == StrategicState.MOVE_TO || spec.state() == StrategicState.WANDER)) {
+            Location dest = physicsEngine.pickWanderDestination(botLoc);
+            if (dest != null) {
+                tx = dest.getX();
+                ty = dest.getY();
+                tz = dest.getZ();
             }
         }
-        return true;
+        return task.toPlannedStep(spec, tx, ty, tz);
+    }
+
+    private String resolveEffectiveTargetEntity(UUID botId, StrategicState state, String explicitTarget) {
+        if (explicitTarget != null && !explicitTarget.isBlank()) {
+            return explicitTarget;
+        }
+        BotPlanController controller = this.planController;
+        if (controller == null || botId == null) {
+            return explicitTarget;
+        }
+        BotTaskInstance activeTask = controller.getActiveTask(botId);
+        if (activeTask == null) {
+            return explicitTarget;
+        }
+        if (state == StrategicState.GATHER) {
+            if (activeTask.getGoalType() == GoalType.GATHER_WOOL) {
+                return (activeTask.getTargetName() != null && !activeTask.getTargetName().isBlank())
+                        ? activeTask.getTargetName()
+                        : "@sheep";
+            }
+            return activeTask.resolveCurrentEntityHint();
+        }
+        if (state == StrategicState.ATTACK) {
+            String hint = activeTask.resolveCurrentEntityHint();
+            if (hint != null && !hint.isBlank()) {
+                return hint;
+            }
+            return switch (activeTask.getGoalType()) {
+                case HUNT_PLAYER -> "@mortal_player";
+                case HARVEST_ANIMALS -> "@animal";
+                case HUNT_MOBS -> "@hostile";
+                default -> explicitTarget;
+            };
+        }
+        if (state == StrategicState.FOLLOW || state == StrategicState.SOCIALIZE) {
+            return activeTask.resolveCurrentEntityHint();
+        }
+        return explicitTarget;
+    }
+
+    private boolean isSheepGatherTask(UUID botId, String targetEntity) {
+        if (targetEntity != null && ("@sheep".equalsIgnoreCase(targetEntity.trim())
+                || "sheep".equalsIgnoreCase(targetEntity.trim()))) {
+            return true;
+        }
+        BotPlanController controller = this.planController;
+        if (controller == null || botId == null) {
+            return false;
+        }
+        BotTaskInstance activeTask = controller.getActiveTask(botId);
+        return activeTask != null && activeTask.getGoalType() == GoalType.GATHER_WOOL;
     }
 
     // --- Package-private hooks for BotReflexMonitor ---

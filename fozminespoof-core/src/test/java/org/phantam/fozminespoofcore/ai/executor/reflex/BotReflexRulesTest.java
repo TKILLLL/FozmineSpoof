@@ -83,7 +83,7 @@ class BotReflexRulesTest {
                 bot, botLoc, 0.20, 0.30, false, true, true,
                 worldAdapter, executor, dirtyNotifier, uuid -> true, tracker);
         assertEquals(ReflexState.LOW_HEALTH_RETREAT, new LowHealthRetreatReflexRule().evaluate(lowHpCtx));
-        verify(executor).interruptForReflex(eq(bot), eq(ReflexState.LOW_HEALTH_RETREAT), any());
+        verify(executor).interruptForReflex(eq(bot), eq(ReflexState.LOW_HEALTH_RETREAT), eq(zombie), any(), eq(false));
 
         // High health triggers AmbushedReflexRule instead
         ReflexContext healthyCtx = new ReflexContext(
@@ -137,7 +137,7 @@ class BotReflexRulesTest {
                 worldAdapter, executor, dirtyNotifier, uuid -> true, tracker, () -> fakeClockMs[0]);
         assertEquals(ReflexState.AMBUSHED, ambushRule.evaluate(ctx1));
         assertFalse(ctx1.wasThreatTriggerSuppressed());
-        verify(executor, times(1)).interruptForReflex(eq(bot), eq(ReflexState.AMBUSHED), any());
+        verify(executor, times(1)).interruptForReflex(eq(bot), eq(ReflexState.AMBUSHED), eq(zombie), any(), eq(false));
 
         // Subsequent ticks while defensive and same health within cooldown -> suppressed
         when(executor.isInDefensiveState(bot.getUniqueId())).thenReturn(true);
@@ -150,7 +150,7 @@ class BotReflexRulesTest {
             assertEquals(ReflexState.AMBUSHED, ambushRule.evaluate(ctxSuppressed));
             assertTrue(ctxSuppressed.wasThreatTriggerSuppressed());
         }
-        verify(executor, times(1)).interruptForReflex(any(), any(), any());
+        verify(executor, times(1)).interruptForReflex(any(), any(), any(), any(), anyBoolean());
 
         // Further health drop overrides cooldown immediately
         ReflexContext ctxHealthDrop = new ReflexContext(
@@ -158,7 +158,7 @@ class BotReflexRulesTest {
                 worldAdapter, executor, dirtyNotifier, uuid -> true, tracker, () -> fakeClockMs[0]);
         assertEquals(ReflexState.AMBUSHED, ambushRule.evaluate(ctxHealthDrop));
         assertFalse(ctxHealthDrop.wasThreatTriggerSuppressed());
-        verify(executor, times(2)).interruptForReflex(eq(bot), eq(ReflexState.AMBUSHED), any());
+        verify(executor, times(2)).interruptForReflex(eq(bot), eq(ReflexState.AMBUSHED), eq(zombie), any(), eq(false));
     }
 
     @Test

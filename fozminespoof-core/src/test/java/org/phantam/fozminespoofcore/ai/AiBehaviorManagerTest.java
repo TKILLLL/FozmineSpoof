@@ -294,11 +294,13 @@ class AiBehaviorManagerTest {
         when(plugin.getServerContextTracker()).thenReturn(tracker);
 
         AiLanguageService languageService = mock(AiLanguageService.class);
-        when(languageService.resolveTargetLanguage(isNull(), eq("vi"))).thenReturn("vi");
-        when(languageService.ensureTargetLanguage("going mining now", "vi")).thenReturn("di dao khoang ne");
+        when(languageService.resolveTargetLanguageDetailed(isNull(), eq("vi")))
+                .thenReturn(new AiLanguageService.LanguageResolution("vi", AiLanguageService.ResolutionConfidence.FIXED));
+        when(languageService.ensureTargetLanguage(eq("going mining now"), any(AiLanguageService.LanguageResolution.class)))
+                .thenReturn("di dao khoang ne");
 
         AiChatProcessor chatProcessor = mock(AiChatProcessor.class);
-        when(chatProcessor.dispatchBehaviorChat(bot, "di dao khoang ne")).thenReturn(true);
+        when(chatProcessor.dispatchBehaviorChat(bot, "going mining now")).thenReturn(true);
 
         BotActionExecutor executor = mock(BotActionExecutor.class);
         when(executor.getCurrentStrategicState(botId)).thenReturn(StrategicState.MINE);
@@ -325,8 +327,8 @@ class AiBehaviorManagerTest {
         );
 
         assertTrue(manager.handleBehaviorChat(bot, "going mining now"));
-        verify(languageService).ensureTargetLanguage("going mining now", "vi");
-        verify(chatProcessor).dispatchBehaviorChat(bot, "di dao khoang ne");
+        verify(languageService, never()).ensureTargetLanguage(anyString(), anyString());
+        verify(chatProcessor).dispatchBehaviorChat(bot, "going mining now");
 
         // Live situation enrichment pulls world/health/held-item + strategic action
         AiPersonalityManager.BotProfile enriched = pm.getProfile(botId, "MinerBot");

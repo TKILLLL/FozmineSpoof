@@ -1,5 +1,6 @@
 package org.phantam.fozminespoofcore.ai.command;
 
+import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.World;
 import org.bukkit.command.CommandSender;
@@ -18,6 +19,8 @@ import org.phantam.fozminespoofcore.ai.model.StrategicState;
 import org.phantam.fozminespoofcore.ai.perception.BotPerceptionService;
 import org.phantam.fozminespoofcore.ai.plan.BotGoalPlan;
 import org.phantam.fozminespoofcore.ai.plan.BotPlanController;
+import org.phantam.fozminespoofcore.ai.plan.BotTaskInstance;
+import org.phantam.fozminespoofcore.ai.world.BotSurvivalLifecycleHandler;
 import org.phantam.fozminespoofcore.ai.world.BotWorldDistributor;
 import org.phantam.fozminespoofcore.ai.world.StaggeredWorldPlacementQueue;
 import org.phantam.fozminespoofcore.chat.ai.AiPersonalityManager;
@@ -182,7 +185,7 @@ public class AiDebugCommand implements SubCommand {
 
     private void handleLearn(CommandSender sender, String prefix, AiBehaviorManager manager) {
         sender.sendMessage(prefix + "§eTriggering asynchronous profile learning...");
-        manager.getLearner().triggerLearnNowAsync().whenComplete((profile, err) -> {
+        manager.getLearner().triggerLearnNowAsync().whenComplete((profile, err) -> runReplyOnMainThread(() -> {
             if (err != null) {
                 sender.sendMessage(prefix + "§cProfile learning failed: " + err.getMessage());
                 return;
@@ -193,19 +196,19 @@ public class AiDebugCommand implements SubCommand {
             } else {
                 sender.sendMessage(prefix + "§eProfile learning completed with no changes.");
             }
-        });
+        }));
     }
 
     private void handleDispatch(CommandSender sender, String prefix, AiBehaviorManager manager) {
         sender.sendMessage(prefix + "§eTriggering immediate multi-bot AI batch dispatch...");
-        manager.getDispatcher().dispatchNowAsync().whenComplete((response, err) -> {
+        manager.getDispatcher().dispatchNowAsync().whenComplete((response, err) -> runReplyOnMainThread(() -> {
             if (err != null) {
                 sender.sendMessage(prefix + "§cBatch dispatch failed: " + err.getMessage());
                 return;
             }
             int count = response != null ? response.decisions().size() : 0;
             sender.sendMessage(prefix + "§aBatch dispatch completed: §b" + count + " decision(s) applied.");
-        });
+        }));
     }
 
     private void handleState(CommandSender sender, String prefix, AiBehaviorManager manager, String[] args) {
@@ -291,9 +294,16 @@ public class AiDebugCommand implements SubCommand {
                         displayGoal.isSuspended() ? ", suspended" : "");
             }
             int queuedSteps = planController.getQueuedStepCount(botId);
+            BotTaskInstance activeTask = planController.getActiveTask(botId);
+            BotTaskInstance displayTask = (activeTask != null) ? activeTask : planController.getSuspendedTask(botId);
+            String taskLine = "none";
+            if (displayTask != null) {
+                taskLine = displayTask.getTemplate().templateId() + " [" + displayTask.toCompactSummary() + "]";
+            }
             String memoryLog = planController.formatMemoryForPrompt(botId);
             String memoryDisplay = (memoryLog != null && !memoryLog.isBlank()) ? memoryLog : "empty";
             sender.sendMessage(" §7• Plan Goal: §b" + goalLine);
+            sender.sendMessage(" §7• Active Task: §b" + taskLine);
             sender.sendMessage(" §7• Queued Steps: §b" + queuedSteps);
             sender.sendMessage(" §7• Action Memory: §f" + memoryDisplay);
         }
@@ -321,6 +331,19 @@ public class AiDebugCommand implements SubCommand {
         if (bot == null) {
             sender.sendMessage(prefix + "§cBot '§e" + args[2] + "§c' is not currently online.");
             return;
+        }
+        if (manager.isExcludedHelperBot(bot)) {
+            sender.sendMessage(prefix + "§cBot '§e" + bot.getName() + "§c' is the excluded AI helper bot and cannot be summoned into survival.");
+            return;
+        }
+        BotSurvivalLifecycleHandler lifecycle = manager.getSurvivalLifecycleHandler();
+        if (isBotDeadSafe(bot) || (lifecycle != null && lifecycle.isRespawnPending(bot.getUniqueId()))) {
+            sender.sendMessage(prefix + "§cBot '§e" + bot.getName() + "§c' is currently dead or awaiting respawn.");
+            return;
+        }
+        StaggeredWorldPlacementQueue placementQueue = manager.getPlacementQueue();
+        if (placementQueue != null) {
+            placementQueue.cancel(bot.getUniqueId());
         }
         bot.teleport(player.getLocation());
         manager.getDispatcher().markDirty(bot, "SUMMONED");
@@ -358,7 +381,7 @@ public class AiDebugCommand implements SubCommand {
 
     private void handleSave(CommandSender sender, String prefix, AiBehaviorManager manager) {
         sender.sendMessage(prefix + "§eSaving behavior bank and server profile to disk...");
-        manager.saveAllAsync().whenComplete((ok, err) -> {
+        manager.saveAllAsync().whenComplete((ok, err) -> runReplyOnMainThread(() -> {
             if (err != null) {
                 sender.sendMessage(prefix + "§cSave failed: " + err.getMessage());
             } else if (Boolean.TRUE.equals(ok)) {
@@ -366,7 +389,29 @@ public class AiDebugCommand implements SubCommand {
             } else {
                 sender.sendMessage(prefix + "§eSave completed with warnings; check console log.");
             }
-        });
+        }));
+    }
+
+    private void runReplyOnMainThread(Runnable replyTask) {
+        if (replyTask == null) {
+            return;
+        }
+        if (plugin.isEnabled() && Bukkit.getServer() != null && !Bukkit.isPrimaryThread()) {
+            try {
+                Bukkit.getScheduler().runTask(plugin, replyTask);
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
+        replyTask.run();
+    }
+
+    private static boolean isBotDeadSafe(Player bot) {
+        try {
+            return bot.isDead();
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private Player resolveOnlineBot(String name) {

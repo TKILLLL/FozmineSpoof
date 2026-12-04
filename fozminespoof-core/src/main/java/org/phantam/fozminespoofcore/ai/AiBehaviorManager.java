@@ -36,6 +36,7 @@ import org.phantam.fozminespoofcore.ai.world.LoadedChunkSafeLocator;
 import org.phantam.fozminespoofcore.ai.world.StaggeredWorldPlacementQueue;
 import org.phantam.fozminespoofcore.chat.ai.AiChatProcessor;
 import org.phantam.fozminespoofcore.chat.ai.AiLanguageService;
+import org.phantam.fozminespoofcore.chat.ai.AiOutputSanitizer;
 import org.phantam.fozminespoofcore.chat.ai.AiPersonalityManager;
 import org.phantam.fozminespoofcore.chat.ai.BehaviorTraitProfile;
 import org.phantam.fozminespoofcore.chat.ai.ServerContextTracker;
@@ -276,6 +277,13 @@ public class AiBehaviorManager {
         this.executor.setPlanController(this.planController);
         this.dispatcher.setPlanController(this.planController);
         this.dispatcher.setActiveBotsSupplier(this::getOnlineActiveBots);
+        this.dispatcher.setBotEligibilityPredicate(this::isBotEligibleForRuntime);
+        this.worldDistributor.setLiveBotLookup(uuid -> findOnlineBot(uuid, null));
+        this.survivalLifecycleHandler.setRespawnCallback(bot -> {
+            if (bot != null) {
+                this.dispatcher.markDirty(bot, "RESPAWN");
+            }
+        });
         if (this.personalityManager != null) {
             this.dispatcher.setPersonaProvider(this::resolvePersonaInfo);
             this.personalityManager.setLiveSituationSupplier(this::resolveLiveSituation);
@@ -498,7 +506,7 @@ public class AiBehaviorManager {
 
         List<Player> activeBots = new ArrayList<>(onlineBots.size());
         for (Player bot : onlineBots) {
-            if (bot != null && !isExcludedHelperBot(bot) && isBotInActiveWorld(bot)) {
+            if (isRuntimeActiveBot(bot) && isBotInActiveWorld(bot)) {
                 activeBots.add(bot);
             }
         }
@@ -524,11 +532,43 @@ public class AiBehaviorManager {
         }
         List<Player> result = new ArrayList<>(bots.size());
         for (Player bot : bots) {
-            if (bot != null && !isExcludedHelperBot(bot)) {
+            if (isRuntimeActiveBot(bot)) {
                 result.add(bot);
             }
         }
         return List.copyOf(result);
+    }
+
+    private boolean isRuntimeActiveBot(Player bot) {
+        if (bot == null || isExcludedHelperBot(bot) || isBotDeadSafe(bot)) {
+            return false;
+        }
+        UUID botId = bot.getUniqueId();
+        if (botId != null) {
+            if (survivalLifecycleHandler.isRespawnPending(botId) || placementQueue.isPending(botId)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    boolean isBotEligibleForRuntime(UUID botId) {
+        if (botId == null || !isActiveBotUuid(botId)) {
+            return false;
+        }
+        if (survivalLifecycleHandler.isRespawnPending(botId) || placementQueue.isPending(botId)) {
+            return false;
+        }
+        Player bot = findOnlineBot(botId, null);
+        return bot == null || !isBotDeadSafe(bot);
+    }
+
+    private static boolean isBotDeadSafe(Player bot) {
+        try {
+            return bot.isDead();
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     /**
@@ -571,6 +611,8 @@ public class AiBehaviorManager {
     private void stopRuntimeSubsystems(boolean returnBotsToBotWorld) {
         stopTickAndListeners();
         worldDistributor.stop();
+        placementQueue.clear();
+        survivalLifecycleHandler.clear();
         started = false;
         try {
             collector.stop();
@@ -789,24 +831,53 @@ public class AiBehaviorManager {
             return false;
         }
 
-        String enforced = rawMessage.trim();
+        String trimmed = rawMessage.trim();
+        if (config.isDelegateToChatEngine() && aiChatProcessor != null) {
+            return aiChatProcessor.dispatchBehaviorChat(bot, trimmed);
+        }
+
+        String safeInitial = AiOutputSanitizer.sanitizeForPublicBotChat(trimmed);
+        if (safeInitial == null || safeInitial.isBlank()) {
+            return false;
+        }
+
         if (languageService != null) {
             ServerContextTracker tracker = (plugin != null) ? plugin.getServerContextTracker() : null;
             String recentLang = (tracker != null && tracker.getSnapshot() != null)
                     ? tracker.getSnapshot().inferredLanguage()
                     : "";
-            String targetLang = languageService.resolveTargetLanguage(null, recentLang);
-            String translated = languageService.ensureTargetLanguage(enforced, targetLang);
-            if (translated != null && !translated.isBlank()) {
-                enforced = translated.trim();
+            AiLanguageService.LanguageResolution resolution =
+                    languageService.resolveTargetLanguageDetailed(null, recentLang);
+            if (resolution != null && resolution.shouldForceTranslate()) {
+                final String baseSafe = safeInitial;
+                if (plugin != null && plugin.isEnabled() && Bukkit.getServer() != null) {
+                    Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+                        String translated = languageService.ensureTargetLanguage(baseSafe, resolution);
+                        String candidate = (translated != null && !translated.isBlank())
+                                ? AiOutputSanitizer.sanitizeForPublicBotChat(translated.trim())
+                                : baseSafe;
+                        if (candidate == null || candidate.isBlank()) {
+                            return;
+                        }
+                        Bukkit.getScheduler().runTask(plugin, () -> {
+                            if (runtimeEnabled && started && bot.isOnline() && !isBotDeadSafe(bot)) {
+                                executor.getWorldAdapter().sendChat(bot, candidate);
+                            }
+                        });
+                    });
+                    return true;
+                }
+                String translated = languageService.ensureTargetLanguage(baseSafe, resolution);
+                if (translated != null && !translated.isBlank()) {
+                    safeInitial = AiOutputSanitizer.sanitizeForPublicBotChat(translated.trim());
+                }
+                if (safeInitial == null || safeInitial.isBlank()) {
+                    return false;
+                }
             }
         }
 
-        if (config.isDelegateToChatEngine() && aiChatProcessor != null) {
-            return aiChatProcessor.dispatchBehaviorChat(bot, enforced);
-        }
-
-        executor.getWorldAdapter().sendChat(bot, enforced);
+        executor.getWorldAdapter().sendChat(bot, safeInitial);
         return true;
     }
 
@@ -815,6 +886,7 @@ public class AiBehaviorManager {
             return;
         }
         clearCachedSituation(botId);
+        dispatcher.removeBot(botId);
         executor.removeBot(botId);
         reflexMonitor.removeBot(botId);
         humanizer.removeBot(botId);
@@ -891,6 +963,25 @@ public class AiBehaviorManager {
             public boolean isMortalMode(UUID botId) {
                 FozminespoofApi bridge = (plugin != null) ? plugin.getBridge() : null;
                 return bridge != null && botId != null && bridge.isBotMortalMode(botId);
+            }
+
+            @Override
+            public Player respawnBot(Player bot) {
+                FozminespoofApi bridge = (plugin != null) ? plugin.getBridge() : null;
+                if (bridge == null || bot == null || bot.getUniqueId() == null) {
+                    return null;
+                }
+                if (!bridge.isFakePlayer(bot.getUniqueId())) {
+                    return null;
+                }
+                Player respawned = bridge.respawnFakePlayer(bot.getUniqueId());
+                if (respawned != null) {
+                    FakePlayerManager fpm = plugin.getFakePlayerManager();
+                    if (fpm != null && bot.getName() != null) {
+                        fpm.updateOnlineBotEntity(bot.getName(), respawned);
+                    }
+                }
+                return respawned;
             }
         };
     }

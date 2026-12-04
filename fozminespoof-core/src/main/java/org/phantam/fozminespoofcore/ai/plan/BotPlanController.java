@@ -773,8 +773,23 @@ public class BotPlanController {
                                         double combatWeight,
                                         double gatherWeight,
                                         double wanderWeight) {
+        boolean allowCombatDamage = config == null || config.isAllowCombatDamage();
+        return selectProactiveTask(botId, null, combatWeight, gatherWeight, wanderWeight, allowCombatDamage);
+    }
+
+    /**
+     * Selects the next diverse proactive {@link GoalType} across survival, resource, combat,
+     * social, exploration, and shelter templates, respecting explicit combat permission and config flags.
+     */
+    public GoalType selectProactiveTask(UUID botId,
+                                        Player bot,
+                                        double combatWeight,
+                                        double gatherWeight,
+                                        double wanderWeight,
+                                        boolean allowCombatDamage) {
         boolean allowBuild = config == null || config.isAllowBuilding();
-        boolean allowCombat = config == null || config.isAllowCombatDamage();
+        boolean allowCombat = allowCombatDamage && (config == null || config.isAllowCombatDamage());
+        boolean allowMobTargeting = config == null || config.isEnableMobTargeting();
 
         double safeCombat = Math.max(0.0, Double.isFinite(combatWeight) ? combatWeight : 1.0);
         double safeGather = Math.max(0.0, Double.isFinite(gatherWeight) ? gatherWeight : 1.0);
@@ -792,7 +807,7 @@ public class BotPlanController {
         if (safeGather > 0.0) {
             candidates.add(GoalType.MINE_ORES);
         }
-        if (allowCombat && safeCombat > 0.0) {
+        if (allowCombat && allowMobTargeting && safeCombat > 0.0) {
             candidates.add(GoalType.HUNT_MOBS);
             candidates.add(GoalType.HARVEST_ANIMALS);
         }
@@ -831,11 +846,24 @@ public class BotPlanController {
                                                                          double combatWeight,
                                                                          double gatherWeight,
                                                                          double wanderWeight) {
+        GoalType selectedGoal = selectProactiveTask(botId, bot, combatWeight, gatherWeight, wanderWeight,
+                config == null || config.isAllowCombatDamage());
+        return generateProactivePlanForGoal(botId, bot, selectedGoal);
+    }
+
+    /**
+     * Generates a varied multi-step autonomous plan for an explicitly selected {@link GoalType}.
+     */
+    public List<BatchDecisionResponse.PlannedStep> generateProactivePlanForGoal(UUID botId,
+                                                                                Player bot,
+                                                                                GoalType selectedGoal) {
+        GoalType effectiveGoal = (selectedGoal != null && selectedGoal != GoalType.NONE)
+                ? selectedGoal
+                : GoalType.EXPLORE;
         int minSteps = config != null ? Math.max(1, config.getSequenceMinSteps()) : 3;
         int maxSteps = config != null ? Math.max(minSteps, config.getSequenceMaxSteps()) : 6;
 
-        GoalType selectedGoal = selectProactiveTask(botId, combatWeight, gatherWeight, wanderWeight);
-        TaskTemplate template = TaskTemplateRegistry.forGoal(selectedGoal);
+        TaskTemplate template = TaskTemplateRegistry.forGoal(effectiveGoal);
 
         int cycle = botId != null
                 ? Math.max(0, planCycles.computeIfAbsent(botId, ignored -> new AtomicInteger()).get() - 1)
@@ -884,9 +912,11 @@ public class BotPlanController {
                     tz = oz + offsetZ;
                 }
                 String entityHint = switch (spec.targetKind()) {
-                    case SHEEP -> "SHEEP";
-                    case PASSIVE_ANIMAL -> "COW";
-                    case HOSTILE_MOB -> "ZOMBIE";
+                    case HOSTILE_PLAYER -> "@mortal_player";
+                    case NAMED_OR_NEAREST_PLAYER -> "@player";
+                    case SHEEP -> "@sheep";
+                    case PASSIVE_ANIMAL -> "@animal";
+                    case HOSTILE_MOB -> "@hostile";
                     default -> null;
                 };
                 String reason = spec.description().isEmpty()
@@ -903,10 +933,10 @@ public class BotPlanController {
             BatchDecisionResponse.PlannedStep extra = switch (extraIdx % 3) {
                 case 0 -> new BatchDecisionResponse.PlannedStep(
                         StrategicState.LOOK_AROUND, null, null, null, null, null, 150,
-                        "survey surroundings after " + selectedGoal.name().toLowerCase(Locale.ROOT));
+                        "survey surroundings after " + effectiveGoal.name().toLowerCase(Locale.ROOT));
                 case 1 -> new BatchDecisionResponse.PlannedStep(
                         StrategicState.WANDER, ox + dx2, oy, oz + dz2, null, null, 200,
-                        "reposition for " + selectedGoal.name().toLowerCase(Locale.ROOT));
+                        "reposition for " + effectiveGoal.name().toLowerCase(Locale.ROOT));
                 default -> new BatchDecisionResponse.PlannedStep(
                         StrategicState.SOCIALIZE, null, null, null, null, null, 160,
                         "check on nearby players");

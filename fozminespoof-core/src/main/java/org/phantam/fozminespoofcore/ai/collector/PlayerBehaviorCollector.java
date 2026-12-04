@@ -252,11 +252,23 @@ public class PlayerBehaviorCollector implements Listener {
      */
     public void flushBlockingOnShutdown() {
         stop();
-        int drained = drainPendingToBank();
-        boolean saved = bank.saveAtomically();
-        AiDebugTracer.trace(AiDebugTracer.Category.COLLECT, logger,
-                "Shutdown bank flush completed (drained=%d, saved=%s, bankSize=%d)",
-                drained, saved, bank.size());
+        long deadline = System.currentTimeMillis() + 2000L;
+        boolean acquired = flushInFlight.compareAndSet(false, true);
+        while (!acquired && System.currentTimeMillis() < deadline) {
+            Thread.onSpinWait();
+            acquired = flushInFlight.compareAndSet(false, true);
+        }
+        try {
+            int drained = drainPendingToBank();
+            boolean saved = bank.saveAtomically();
+            AiDebugTracer.trace(AiDebugTracer.Category.COLLECT, logger,
+                    "Shutdown bank flush completed (drained=%d, saved=%s, bankSize=%d)",
+                    drained, saved, bank.size());
+        } finally {
+            if (acquired) {
+                flushInFlight.set(false);
+            }
+        }
     }
 
     // --- Event Listeners ---
@@ -541,11 +553,18 @@ public class PlayerBehaviorCollector implements Listener {
     }
 
     private void flushIfDirty() {
-        drainPendingToBank();
-        if (bank.isDirty()) {
-            boolean saved = bank.saveAtomically();
-            AiDebugTracer.trace(AiDebugTracer.Category.COLLECT, logger,
-                    "Periodic bank flush completed (saved=%s, bankSize=%d)", saved, bank.size());
+        if (!flushInFlight.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            drainPendingToBank();
+            if (bank.isDirty()) {
+                boolean saved = bank.saveAtomically();
+                AiDebugTracer.trace(AiDebugTracer.Category.COLLECT, logger,
+                        "Periodic bank flush completed (saved=%s, bankSize=%d)", saved, bank.size());
+            }
+        } finally {
+            flushInFlight.set(false);
         }
     }
 

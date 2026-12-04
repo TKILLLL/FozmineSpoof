@@ -128,6 +128,16 @@ public class PrivateMessageListener implements Listener {
         }
 
         boolean targetsHelpBot = isHelpBotTarget(resolvedTarget, helpBotName);
+        if (!targetsHelpBot && Bukkit.getServer() != null) {
+            Player exactReal = Bukkit.getPlayerExact(resolvedTarget);
+            if (exactReal != null && exactReal.isOnline() && !isBotSender(exactReal)) {
+                AiDebugTracer.trace(AiDebugTracer.Category.CHAT_PM, plugin.getLogger(),
+                        "PM target '%s' matched exact online real player; skipping bot prefix match.",
+                        resolvedTarget);
+                clearPartnerIfRealPlayer(sender, resolvedTarget);
+                return;
+            }
+        }
         Player bot = findOnlineBotFlexible(fpm, resolvedTarget);
         if (bot == null) {
             if (targetsHelpBot) {
@@ -220,9 +230,13 @@ public class PrivateMessageListener implements Listener {
         if (resolvedTarget == null || resolvedTarget.isEmpty() || isVanillaSelector(resolvedTarget) || Bukkit.getServer() == null) {
             return;
         }
-        Player realTarget = Bukkit.getPlayer(resolvedTarget);
+        Player realTarget = Bukkit.getPlayerExact(resolvedTarget);
+        if (realTarget == null) {
+            realTarget = Bukkit.getPlayer(resolvedTarget);
+        }
         if (realTarget != null && !isBotSender(realTarget)) {
             lastPmTargetByPlayer.remove(sender.getUniqueId());
+            lastPmTargetByPlayer.remove(realTarget.getUniqueId());
         }
     }
 

@@ -246,14 +246,27 @@ public class BotTaskInstance {
         );
     }
 
+    /**
+     * Resolves the entity selector/name hint for the active step (or {@code null} when none applies).
+     */
+    public synchronized String resolveCurrentEntityHint() {
+        TaskStepSpec step = currentStep();
+        return step != null ? resolveEntityHint(step.targetKind()) : null;
+    }
+
     private String resolveEntityHint(TaskTargetKind kind) {
         if (targetName != null && !targetName.isBlank()) {
             return targetName;
         }
+        if (kind == null) {
+            return null;
+        }
         return switch (kind) {
-            case SHEEP -> "SHEEP";
-            case PASSIVE_ANIMAL -> "COW";
-            case HOSTILE_MOB -> "ZOMBIE";
+            case HOSTILE_PLAYER -> "@mortal_player";
+            case NAMED_OR_NEAREST_PLAYER -> "@player";
+            case SHEEP -> "@sheep";
+            case PASSIVE_ANIMAL -> "@animal";
+            case HOSTILE_MOB -> "@hostile";
             default -> null;
         };
     }

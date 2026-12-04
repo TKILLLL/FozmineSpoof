@@ -518,8 +518,8 @@ public class AiChatProcessor {
             return false;
         }
         String botName = bot.getName();
-        String safe = sanitizeForPublicBotChat(rawMessage);
-        if (safe == null || safe.isBlank()) {
+        String safeInitial = sanitizeForPublicBotChat(rawMessage);
+        if (safeInitial == null || safeInitial.isBlank()) {
             return false;
         }
 
@@ -530,15 +530,40 @@ public class AiChatProcessor {
                     : "";
             AiLanguageService.LanguageResolution resolution =
                     languageService.resolveTargetLanguageDetailed(null, recentLang);
-            String enforced = languageService.ensureTargetLanguage(safe, resolution);
-            if (enforced != null && !enforced.isBlank()) {
-                safe = sanitizeForPublicBotChat(enforced);
-            }
-            if (safe == null || safe.isBlank()) {
-                return false;
+            if (resolution != null && resolution.shouldForceTranslate()) {
+                final String baseSafe = safeInitial;
+                if (plugin != null && plugin.isEnabled() && Bukkit.getServer() != null) {
+                    Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+                        String enforced = languageService.ensureTargetLanguage(baseSafe, resolution);
+                        String candidate = (enforced != null && !enforced.isBlank())
+                                ? sanitizeForPublicBotChat(enforced)
+                                : baseSafe;
+                        if (candidate == null || candidate.isBlank()) {
+                            return;
+                        }
+                        Bukkit.getScheduler().runTask(plugin, () -> {
+                            if (plugin.isEnabled() && isBotActive(bot)) {
+                                deliverSanitizedBehaviorChat(bot, candidate);
+                            }
+                        });
+                    });
+                    return true;
+                }
+                String enforced = languageService.ensureTargetLanguage(baseSafe, resolution);
+                if (enforced != null && !enforced.isBlank()) {
+                    safeInitial = sanitizeForPublicBotChat(enforced);
+                }
+                if (safeInitial == null || safeInitial.isBlank()) {
+                    return false;
+                }
             }
         }
 
+        return deliverSanitizedBehaviorChat(bot, safeInitial);
+    }
+
+    private boolean deliverSanitizedBehaviorChat(Player bot, String safe) {
+        String botName = bot.getName();
         AiAntiRepetitionMemory.CheckResult rep = antiRepetitionMemory.checkAndRecord(botName, safe);
         if (rep.repetitive()) {
             AiDebugTracer.trace(AiDebugTracer.Category.BEHAVIOR, logger,
@@ -1438,7 +1463,7 @@ public class AiChatProcessor {
             if (line == null || line.botName() == null || line.message() == null) {
                 continue;
             }
-            AiPersonalityManager.BotProfile profile = getPersonaProfile(null, line.botName());
+            AiPersonalityManager.BotProfile profile = getExistingPersonaProfile(null, line.botName());
             String style = (profile != null) ? profile.speakingStyle() : "";
 
             AiOutputSanitizer.SanitizationResult san = outputSanitizer.sanitizeDetailed(
@@ -1993,6 +2018,13 @@ public class AiChatProcessor {
             return null;
         }
         return (uuid != null) ? personalityManager.getProfile(uuid, botName) : personalityManager.getProfile(botName);
+    }
+
+    private AiPersonalityManager.BotProfile getExistingPersonaProfile(UUID uuid, String botName) {
+        if (personalityManager == null) {
+            return null;
+        }
+        return personalityManager.getExistingProfileOrNull(uuid, botName);
     }
 
     private static AiDebugTracer.Category resolveChatCategory(boolean isHelpMode, boolean isPrivateMsg) {

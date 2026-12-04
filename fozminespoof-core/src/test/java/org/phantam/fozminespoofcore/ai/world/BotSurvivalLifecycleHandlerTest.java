@@ -124,6 +124,7 @@ class BotSurvivalLifecycleHandlerTest {
     @DisplayName("Bot death clears movement state, schedules delayed respawn in range, respawns, and enqueues relocation")
     void testDeathSchedulesDelayedRespawnAndEnqueuesRelocation() throws Exception {
         AiBehaviorConfig config = writeConfig("""
+                enabled: true
                 survival:
                   god-mode: false
                   auto-respawn-on-death: true

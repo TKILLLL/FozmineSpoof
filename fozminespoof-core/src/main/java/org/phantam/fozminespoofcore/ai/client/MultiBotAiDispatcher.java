@@ -950,7 +950,12 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
         }
 
         double attackWeight = resolveEffectiveWeight(StrategicState.ATTACK, persona);
+        boolean mobTargetingAllowed = config.isEnableMobTargeting();
+        boolean nearestIsPlayer = ctx.getNearestEntityType() >= 0.9;
+        boolean canTargetNearest = nearestIsPlayer || mobTargetingAllowed;
         if (attackWeight > 0.0
+                && config.isAllowCombatDamage()
+                && canTargetNearest
                 && ctx.getNearestEntityType() >= 0.45
                 && ctx.getNearestEntityDist() <= 0.40
                 && Math.abs(ctx.getHeldItemCategory() - ContextVector.HeldItemCategory.WEAPON.getValue()) < 0.15) {
@@ -976,29 +981,38 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
             if (botUuid != null && !controller.hasPendingWork(botUuid)) {
                 double gatherWeight = resolveEffectiveWeight(StrategicState.GATHER, persona);
                 double wanderWeight = resolveEffectiveWeight(StrategicState.WANDER, persona);
-                List<BatchDecisionResponse.PlannedStep> proactiveSteps = controller.generateProactivePlan(
-                        botUuid, botEntity, attackWeight, gatherWeight, wanderWeight);
+                GoalType selectedGoal = controller.selectProactiveTask(
+                        botUuid, botEntity, attackWeight, gatherWeight, wanderWeight, config.isAllowCombatDamage());
+                List<BatchDecisionResponse.PlannedStep> proactiveSteps = controller.generateProactivePlanForGoal(
+                        botUuid, botEntity, selectedGoal);
                 if (proactiveSteps != null && !proactiveSteps.isEmpty()) {
                     BatchDecisionResponse.PlannedStep first = proactiveSteps.get(0);
-                    boolean hasBuildStep = config.isAllowBuilding() && proactiveSteps.stream()
-                            .anyMatch(step -> step.state() == StrategicState.BUILD);
-                    String goalType = hasBuildStep ? GoalType.BUILD_SHELTER.name() : null;
-                    String blueprintId = hasBuildStep ? "tiny_shelter" : null;
+                    String goalType = (selectedGoal != null && selectedGoal != GoalType.NONE)
+                            ? selectedGoal.name()
+                            : null;
+                    String blueprintId = (selectedGoal != null && selectedGoal.isBuildGoal())
+                            ? "tiny_shelter"
+                            : null;
+                    String targetEntity = first.targetEntity();
+                    if ((targetEntity == null || targetEntity.isBlank()) && selectedGoal != null) {
+                        targetEntity = defaultTargetEntityForGoal(selectedGoal);
+                    }
                     int durationTicks = first.durationTicks() > 0 ? first.durationTicks() : 160;
                     String reason = !first.reason().isBlank() ? first.reason() : "proactive:autonomy";
                     AiDebugTracer.trace(AiDebugTracer.Category.PLAN, logger,
-                            "Generated proactive %d-step sequence for %s (first=%s, goal=%s)",
+                            "Generated proactive %d-step sequence for %s (first=%s, goal=%s, target=%s)",
                             proactiveSteps.size(),
                             !bot.botName().isBlank() ? bot.botName() : bot.botId(),
                             first.state().name(),
-                            goalType != null ? goalType : "NONE");
+                            goalType != null ? goalType : "NONE",
+                            targetEntity != null ? targetEntity : "none");
                     return new BatchDecisionResponse.BotCommand(
                             bot.botId(),
                             first.state(),
                             first.targetX(),
                             first.targetY(),
                             first.targetZ(),
-                            first.targetEntity(),
+                            targetEntity,
                             first.chatMessage(),
                             durationTicks,
                             0.5,
@@ -1037,6 +1051,20 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
                 null, null, null, null, null,
                 80, 0.3, "heuristic:cold_start_roam"
         );
+    }
+
+    private static String defaultTargetEntityForGoal(GoalType goalType) {
+        if (goalType == null) {
+            return null;
+        }
+        return switch (goalType) {
+            case HUNT_PLAYER -> "@mortal_player";
+            case GATHER_WOOL -> "@sheep";
+            case HARVEST_ANIMALS -> "@animal";
+            case HUNT_MOBS -> "@hostile";
+            case SOCIAL_FOLLOW -> "@player";
+            default -> null;
+        };
     }
 
     double resolveEffectiveWeight(StrategicState state, BotPersonaInfo persona) {

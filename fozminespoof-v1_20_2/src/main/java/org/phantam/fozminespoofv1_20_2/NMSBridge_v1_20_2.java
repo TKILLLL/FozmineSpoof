@@ -1,5 +1,6 @@
 package org.phantam.fozminespoofv1_20_2;
 
+import com.mojang.authlib.properties.Property;
 import io.netty.channel.embedded.EmbeddedChannel;
 import net.minecraft.network.Connection;
 import net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket;
@@ -20,8 +21,11 @@ import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.player.PlayerRespawnEvent;
+import org.bukkit.inventory.ItemStack;
 import org.bukkit.metadata.FixedMetadataValue;
 import org.bukkit.plugin.Plugin;
+import org.bukkit.potion.PotionEffect;
 import org.spigotmc.event.player.PlayerSpawnLocationEvent;
 import org.phantam.fozminespoofapi.FozminespoofApi;
 import org.phantam.fozminespoofapi.utils.DebugLogger;
@@ -34,6 +38,8 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Locale;
@@ -57,6 +63,8 @@ public class NMSBridge_v1_20_2 implements FozminespoofApi {
 
     private final Map<UUID, ServerPlayer> activeFakePlayers = new ConcurrentHashMap<>();
     private final Set<UUID> skinUpdatingUuids = ConcurrentHashMap.newKeySet();
+    private final Set<UUID> respawnReplacingUuids = ConcurrentHashMap.newKeySet();
+    private final Set<UUID> hiddenTabUuids = ConcurrentHashMap.newKeySet();
     private final Map<UUID, Location> pendingSpawnLocations = new ConcurrentHashMap<>();
     private final AtomicBoolean spawnLocationListenerRegistered = new AtomicBoolean(false);
     private volatile Plugin pluginInstance;
@@ -132,6 +140,20 @@ public class NMSBridge_v1_20_2 implements FozminespoofApi {
                         Location target = pendingSpawnLocations.get(event.getPlayer().getUniqueId());
                         if (target != null) {
                             event.setSpawnLocation(target.clone());
+                        }
+                    }
+
+                    @EventHandler(priority = EventPriority.MONITOR)
+                    public void onFakePlayerRespawn(PlayerRespawnEvent event) {
+                        UUID uuid = event.getPlayer().getUniqueId();
+                        if (!respawnReplacingUuids.contains(uuid) && activeFakePlayers.containsKey(uuid)) {
+                            boolean wasMortal = isBotMortalMode(uuid);
+                            if (event.getPlayer() instanceof CraftPlayer craftPlayer) {
+                                activeFakePlayers.put(uuid, craftPlayer.getHandle());
+                                if (wasMortal) {
+                                    setBotMortalMode(uuid, true);
+                                }
+                            }
                         }
                     }
                 }, plugin);
@@ -224,6 +246,11 @@ public class NMSBridge_v1_20_2 implements FozminespoofApi {
 
         FakePlayerPacketSender packetSender = new FakePlayerPacketSender(server.getPlayerList());
         packetSender.sendSpawnPackets(fakePlayer, name, hideTab);
+        if (hideTab) {
+            hiddenTabUuids.add(uuid);
+        } else {
+            hiddenTabUuids.remove(uuid);
+        }
 
         DebugLogger.log(Bukkit.getLogger(), "NMSBridge_v1_20_2: spawnPlayer completed for %s", name);
 
@@ -236,6 +263,7 @@ public class NMSBridge_v1_20_2 implements FozminespoofApi {
         DebugLogger.log(Bukkit.getLogger(), "NMSBridge_v1_20_2: despawnPlayer(%s)", uuid);
 
         ServerPlayer fakePlayer = activeFakePlayers.remove(uuid);
+        hiddenTabUuids.remove(uuid);
         if (fakePlayer == null) {
             DebugLogger.log(Bukkit.getLogger(), "NMSBridge_v1_20_2: despawnPlayer(%s) not found", uuid);
             return;
@@ -272,6 +300,7 @@ public class NMSBridge_v1_20_2 implements FozminespoofApi {
         }
 
         boolean wasMortal = isBotMortalMode(uuid);
+        SurvivalStateSnapshot survivalSnapshot = wasMortal ? captureSurvivalState(oldPlayer.getBukkitEntity()) : null;
         MinecraftServer server = ((CraftServer) Bukkit.getServer()).getServer();
         ServerLevel level = oldPlayer.serverLevel();
         Location currentLoc = oldPlayer.getBukkitEntity().getLocation();
@@ -313,6 +342,12 @@ public class NMSBridge_v1_20_2 implements FozminespoofApi {
             setConnectionLatency(newPlayer, preservedLatency);
             if (wasMortal) {
                 setBotMortalMode(uuid, true);
+                restoreSurvivalState(bukkitPlayer, survivalSnapshot);
+            }
+            if (hideTab) {
+                hiddenTabUuids.add(uuid);
+            } else {
+                hiddenTabUuids.remove(uuid);
             }
             packetSender.sendSpawnPackets(newPlayer, name, hideTab);
 
@@ -461,6 +496,150 @@ public class NMSBridge_v1_20_2 implements FozminespoofApi {
         if (uuid == null) return false;
         ServerPlayer fakePlayer = activeFakePlayers.get(uuid);
         return fakePlayer instanceof FakeServerPlayer fsp && fsp.isMortalMode();
+    }
+
+    @Override
+    public Player respawnFakePlayer(UUID uuid) {
+        if (uuid == null) return null;
+        ServerPlayer oldPlayer = activeFakePlayers.get(uuid);
+        if (oldPlayer == null) return null;
+
+        boolean wasMortal = isBotMortalMode(uuid);
+        boolean hideTab = hiddenTabUuids.contains(uuid);
+        MinecraftServer server = ((CraftServer) Bukkit.getServer()).getServer();
+        ServerLevel level = oldPlayer.serverLevel();
+        Location respawnLoc = (level != null && level.getWorld() != null)
+                ? level.getWorld().getSpawnLocation()
+                : oldPlayer.getBukkitEntity().getLocation();
+        String name = oldPlayer.getGameProfile().getName();
+        String[] tex = extractTextureAndSignature(oldPlayer);
+        int prevLatency = oldPlayer.connection != null ? oldPlayer.connection.latency() : 0;
+        int preservedLatency = prevLatency > 0 ? prevLatency : ThreadLocalRandom.current().nextInt(20, 201);
+
+        FakePlayerPacketSender packetSender = new FakePlayerPacketSender(server.getPlayerList());
+        respawnReplacingUuids.add(uuid);
+        try {
+            packetSender.sendDespawnPackets(uuid, oldPlayer.getId());
+            cleanupFakePlayer(server, oldPlayer);
+
+            ServerPlayer newPlayer = FakePlayerFactory.create(server, level, name, uuid, respawnLoc, tex[0], tex[1]);
+            activeFakePlayers.put(uuid, newPlayer);
+
+            Player bukkitPlayer = newPlayer.getBukkitEntity();
+            bukkitPlayer.setPersistent(false);
+            Plugin plugin = getPluginInstance();
+            if (plugin != null) {
+                bukkitPlayer.setMetadata("NPC", new FixedMetadataValue(plugin, true));
+            }
+
+            ensureSpawnLocationListenerRegistered(plugin);
+            pendingSpawnLocations.put(uuid, respawnLoc.clone());
+            try {
+                Connection connection = newPlayer.connection.connection;
+                CommonListenerCookie cookie = CommonListenerCookie.createInitial(newPlayer.getGameProfile());
+                server.getPlayerList().placeNewPlayer(connection, newPlayer, cookie);
+            } catch (RuntimeException e) {
+                activeFakePlayers.remove(uuid, newPlayer);
+                cleanupFakePlayer(server, newPlayer);
+                throw e;
+            } finally {
+                pendingSpawnLocations.remove(uuid);
+            }
+
+            setConnectionLatency(newPlayer, preservedLatency);
+            if (wasMortal) {
+                setBotMortalMode(uuid, true);
+            }
+            packetSender.sendSpawnPackets(newPlayer, name, hideTab);
+            return bukkitPlayer;
+        } finally {
+            respawnReplacingUuids.remove(uuid);
+        }
+    }
+
+    private static String[] extractTextureAndSignature(ServerPlayer player) {
+        if (player == null || player.getGameProfile() == null) {
+            return new String[]{null, null};
+        }
+        Collection<Property> props = player.getGameProfile().getProperties().get("textures");
+        if (props != null) {
+            for (Property prop : props) {
+                if (prop != null) {
+                    return new String[]{prop.value(), prop.signature()};
+                }
+            }
+        }
+        return new String[]{null, null};
+    }
+
+    private record SurvivalStateSnapshot(
+            double health,
+            int foodLevel,
+            float saturation,
+            float exhaustion,
+            int heldSlot,
+            ItemStack[] contents,
+            Collection<PotionEffect> effects,
+            int fireTicks,
+            float fallDistance
+    ) {}
+
+    private static SurvivalStateSnapshot captureSurvivalState(Player oldBukkit) {
+        if (oldBukkit == null) {
+            return null;
+        }
+        ItemStack[] raw = oldBukkit.getInventory().getContents();
+        ItemStack[] cloned = new ItemStack[raw.length];
+        for (int i = 0; i < raw.length; i++) {
+            cloned[i] = raw[i] != null ? raw[i].clone() : null;
+        }
+        return new SurvivalStateSnapshot(
+                oldBukkit.getHealth(),
+                oldBukkit.getFoodLevel(),
+                oldBukkit.getSaturation(),
+                oldBukkit.getExhaustion(),
+                oldBukkit.getInventory().getHeldItemSlot(),
+                cloned,
+                new ArrayList<>(oldBukkit.getActivePotionEffects()),
+                oldBukkit.getFireTicks(),
+                oldBukkit.getFallDistance()
+        );
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void restoreSurvivalState(Player newBukkit, SurvivalStateSnapshot snap) {
+        if (newBukkit == null || snap == null) {
+            return;
+        }
+        try {
+            if (snap.contents() != null) {
+                ItemStack[] copy = new ItemStack[snap.contents().length];
+                for (int i = 0; i < snap.contents().length; i++) {
+                    copy[i] = snap.contents()[i] != null ? snap.contents()[i].clone() : null;
+                }
+                newBukkit.getInventory().setContents(copy);
+            }
+            newBukkit.getInventory().setHeldItemSlot(snap.heldSlot());
+        } catch (Throwable ignored) {
+        }
+        try {
+            double maxHp = newBukkit.getMaxHealth();
+            if (snap.health() > 0.0 && maxHp > 0.0) {
+                newBukkit.setHealth(Math.min(snap.health(), maxHp));
+            }
+            newBukkit.setFoodLevel(Math.max(0, Math.min(20, snap.foodLevel())));
+            newBukkit.setSaturation(snap.saturation());
+            newBukkit.setExhaustion(snap.exhaustion());
+            newBukkit.setFireTicks(snap.fireTicks());
+            newBukkit.setFallDistance(snap.fallDistance());
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (snap.effects() != null && !snap.effects().isEmpty()) {
+                newBukkit.addPotionEffects(snap.effects());
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private void cleanupFakePlayer(MinecraftServer server, ServerPlayer fakePlayer) {

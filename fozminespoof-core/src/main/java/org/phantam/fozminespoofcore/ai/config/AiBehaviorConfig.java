@@ -482,6 +482,7 @@ public class AiBehaviorConfig {
         }
 
         String effProvider = getEffectiveProvider();
+        String effModel = getEffectiveModel();
         boolean isCloud = "GEMINI".equals(effProvider) || "OPENAI".equals(effProvider) || "GROQ".equals(effProvider);
         if (isCloud && !hasConfiguredApiKey()) {
             warnings.add("AI behavior engine is enabled (provider=" + effProvider
@@ -495,13 +496,73 @@ public class AiBehaviorConfig {
                 warnings.add(fileName + " api.provider is CUSTOM, but api.endpoint ('" + effEndpoint
                         + "') is blank or not a valid http/https URI.");
             }
-            String effModel = getEffectiveModel();
             if (effModel.isBlank()) {
                 warnings.add(fileName + " api.provider is CUSTOM, but api.model is blank.");
             }
+        } else {
+            if (effModel.isBlank()) {
+                warnings.add(fileName + " api.provider is " + effProvider + ", but api.model is blank.");
+            } else if ("GEMINI".equals(effProvider)) {
+                if (isRetiredGeminiModel(effModel)) {
+                    warnings.add("Configured Gemini model '" + effModel
+                            + "' in " + fileName + " is retired/deprecated and will return HTTP 404. Update api.model to \""
+                            + DEFAULT_MODEL + "\" or \"gemini-3.8-flash\".");
+                } else if (isLegacyNewKeyGeminiModel(effModel)) {
+                    warnings.add("Configured Gemini model '" + effModel
+                            + "' in " + fileName + " is no longer available to newer Gemini API keys (returns HTTP 404). Update api.model to \""
+                            + DEFAULT_MODEL + "\" or \"gemini-3.8-flash\".");
+                }
+            }
+        }
+
+        if (!activeWorlds.isEmpty() && !hasAnyPotentiallyEligibleActiveWorld()) {
+            warnings.add(fileName + " worlds.active-worlds (" + activeWorlds
+                    + ") is completely excluded by worlds.world-blacklist / botworld, leaving an empty effective world pool.");
         }
 
         return Collections.unmodifiableList(warnings);
+    }
+
+    private boolean hasAnyPotentiallyEligibleActiveWorld() {
+        java.util.Set<String> blacklistLower = new java.util.HashSet<>();
+        blacklistLower.add("botworld");
+        for (String b : worldBlacklist) {
+            if (b != null && !b.isBlank()) {
+                blacklistLower.add(b.trim().toLowerCase(Locale.ROOT));
+            }
+        }
+        for (String world : activeWorlds) {
+            if (world != null && !world.isBlank() && !blacklistLower.contains(world.trim().toLowerCase(Locale.ROOT))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isRetiredGeminiModel(String rawModel) {
+        if (rawModel == null || rawModel.isBlank()) {
+            return false;
+        }
+        String normalized = rawModel.trim().toLowerCase(Locale.ROOT);
+        if (normalized.startsWith("models/")) {
+            normalized = normalized.substring("models/".length());
+        }
+        return normalized.startsWith("gemini-1.5-")
+                || normalized.startsWith("gemini-1.0-")
+                || normalized.startsWith("gemini-2.0-")
+                || normalized.equals("gemini-pro")
+                || normalized.equals("gemini-pro-vision");
+    }
+
+    private static boolean isLegacyNewKeyGeminiModel(String rawModel) {
+        if (rawModel == null || rawModel.isBlank()) {
+            return false;
+        }
+        String normalized = rawModel.trim().toLowerCase(Locale.ROOT);
+        if (normalized.startsWith("models/")) {
+            normalized = normalized.substring("models/".length());
+        }
+        return normalized.equals("gemini-2.5-flash");
     }
 
     public static boolean isValidApiKey(String key) {

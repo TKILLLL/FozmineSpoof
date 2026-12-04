@@ -167,4 +167,15 @@ public interface FozminespoofApi {
     default boolean isBotMortalMode(UUID uuid) {
         return false;
     }
+
+    /**
+     * Respawns an active fake player cleanly while preserving fake-player entity tracking,
+     * mortality state, and {@code PlayerList} consistency.
+     *
+     * @param uuid the UUID of the fake player to respawn
+     * @return the respawned Bukkit {@link Player} handle, or {@code null} if missing or unsupported
+     */
+    default Player respawnFakePlayer(UUID uuid) {
+        return null;
+    }
 }

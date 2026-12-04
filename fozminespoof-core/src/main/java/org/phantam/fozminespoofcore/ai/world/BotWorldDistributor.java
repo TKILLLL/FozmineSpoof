@@ -46,6 +46,7 @@ public class BotWorldDistributor {
     private final Random random;
 
     private volatile Consumer<Player> restoreGodModeCallback;
+    private volatile Function<UUID, Player> liveBotLookup;
 
     public BotWorldDistributor(AiBehaviorConfig config,
                                ConfigManager coreConfig,
@@ -82,6 +83,14 @@ public class BotWorldDistributor {
      */
     public void setRestoreGodModeCallback(Consumer<Player> restoreGodModeCallback) {
         this.restoreGodModeCallback = restoreGodModeCallback;
+    }
+
+    /**
+     * Registers an optional live bot lookup (e.g., via {@code FakePlayerManager}) so queued
+     * placements always resolve the latest entity handle even after async skin replacement.
+     */
+    public void setLiveBotLookup(Function<UUID, Player> liveBotLookup) {
+        this.liveBotLookup = liveBotLookup;
     }
 
     /**
@@ -228,7 +237,7 @@ public class BotWorldDistributor {
         UUID botId = bot.getUniqueId();
         boolean added = placementQueue.enqueue(
                 botId,
-                () -> bot,
+                () -> resolveLiveBot(botId, bot),
                 () -> isWorldEligible(chosen) ? chosen : pickRandomEligibleWorld().orElse(null),
                 onPlaced
         );
@@ -237,6 +246,29 @@ public class BotWorldDistributor {
                     "Queued bot %s for placement in world '%s'.", botId, chosen.getName());
         }
         return added;
+    }
+
+    private Player resolveLiveBot(UUID botId, Player fallbackBot) {
+        Function<UUID, Player> lookup = this.liveBotLookup;
+        if (lookup != null && botId != null) {
+            try {
+                Player resolved = lookup.apply(botId);
+                if (resolved != null && isBotOnline(resolved)) {
+                    return resolved;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (botId != null && Bukkit.getServer() != null) {
+            try {
+                Player live = Bukkit.getPlayer(botId);
+                if (live != null && isBotOnline(live)) {
+                    return live;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return fallbackBot;
     }
 
     /**

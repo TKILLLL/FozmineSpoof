@@ -506,15 +506,17 @@ class BotActionExecutorTest {
         assertNull(controller.getActiveGoal(bot.getUniqueId()));
         assertSame(plan, controller.getSuspendedGoal(bot.getUniqueId()));
 
-        // Tick combat once, then attacker dies -> ATTACK ends -> suspended BUILD_SHELTER resumes seamlessly!
+        // Tick combat once, then attacker dies -> ATTACK ends; once 40-tick cooldown elapses safely, BUILD_SHELTER resumes!
         executor.tickBot(bot);
         verify(adapter, atLeastOnce()).attackEntity(bot, attacker, true);
 
         when(attacker.isValid()).thenReturn(false);
         when(attacker.isDead()).thenReturn(true);
-        executor.tickBot(bot);
+        for (int i = 0; i < BotPlanController.MIN_SUSPEND_COOLDOWN_TICKS && plan.isSuspended(); i++) {
+            executor.tickBot(bot);
+        }
 
-        assertFalse(plan.isSuspended(), "Suspended build plan must auto-resume once combat ends");
+        assertFalse(plan.isSuspended(), "Suspended build plan must auto-resume once combat ends and safety cooldown elapses");
         assertSame(plan, controller.getActiveGoal(bot.getUniqueId()));
         assertEquals(StrategicState.BUILD, executor.getCurrentStrategicState(bot.getUniqueId()));
         assertEquals(placedBeforeCombat, plan.totalBlockCount() - plan.remainingBlockCount(),
