@@ -12,10 +12,12 @@ import org.phantam.fozminespoofcore.ai.model.ServerBehaviorProfile;
 import org.phantam.fozminespoofcore.ai.model.StrategicState;
 import org.phantam.fozminespoofcore.ai.plan.GoalType;
 
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * Constructs structured system and user prompts for batch bot strategic decisions and
@@ -69,16 +71,21 @@ public final class AiBehaviorPromptBuilder {
                   - Behavior chat is currently disabled: NEVER select state "CHAT" and ALWAYS set "chatMessage": null.
                   """;
 
+        String goalTypeOptions = Arrays.stream(GoalType.values())
+                .map(GoalType::name)
+                .collect(Collectors.joining("|"));
+
         String planningGuidance = planningEnabled
                 ? String.format(Locale.ROOT, """
                   MULTI-STEP SEQUENCE & GOAL PLANNING:
-                  - Plan realistic %d-%d step sequences totaling %ss via "sequence": [{"state":..., "durationTicks":..., "reason":...}, ...] AND/OR initiate a high-level goal via "goalType": "NONE|BUILD_SHELTER|BUILD_HOUSE|GATHER_RESOURCES|EXPLORE|HUNT_MOBS|PATROL_AREA" and "blueprintId": "tiny_shelter|wooden_cabin|stone_outpost" (nullable).
+                  - Plan realistic %d-%d step sequences totaling %ss via "sequence": [{"state":..., "durationTicks":..., "reason":...}, ...] AND/OR initiate a high-level goal via "goalType": "%s" and "blueprintId": "tiny_shelter|wooden_cabin|stone_outpost" (nullable).
                   - Always keep top-level "state" as the immediate step 1 action for compatibility.
                   - Continue naturally from each bot's "recentActionLog" and "activeGoalSummary" without repeating identical idle loops.
                   %s""",
                   minSteps,
                   maxSteps,
                   durationSeconds,
+                  goalTypeOptions,
                   allowBuilding
                           ? "- Use BUILD / BUILD_SHELTER / BUILD_HOUSE with a matching blueprintId when building shelter or camps.\n"
                           : "- Building is currently disabled: avoid BUILD, BUILD_SHELTER, and BUILD_HOUSE (use goalType \"NONE\" or non-build goals).\n")
@@ -86,9 +93,9 @@ public final class AiBehaviorPromptBuilder {
 
         String responseSchemaHint = planningEnabled
                 ? """
-                  {"decisions":[{"botId":"...","state":"IDLE|WANDER|MOVE_TO|MINE|GATHER|ATTACK|FLEE|EAT|CHAT|LOOK_AROUND|FOLLOW|SOCIALIZE|BUILD","targetX":0.0,"targetY":64.0,"targetZ":0.0,"targetEntity":null,"chatMessage":null,"durationTicks":80,"urgency":0.5,"reason":"max 5 short words","goalType":"NONE","blueprintId":null,"sequence":[{"state":"GATHER","durationTicks":240,"reason":"max 5 short words"}]}]}"""
+                  {"decisions":[{"botId":"...","state":"IDLE|WANDER|MOVE_TO|MINE|GATHER|ATTACK|FLEE|EAT|CHAT|LOOK_AROUND|FOLLOW|SOCIALIZE|BUILD","targetX":0,"targetY":64,"targetZ":0,"targetEntity":null,"targetCount":null,"chatMessage":null,"durationTicks":80,"urgency":"NORMAL","reason":"max 5 short words","goalType":"NONE","blueprintId":null,"sequence":[{"state":"GATHER","durationTicks":240,"reason":"max 5 short words"}]}]}"""
                 : """
-                  {"decisions":[{"botId":"...","state":"IDLE|WANDER|MOVE_TO|MINE|GATHER|ATTACK|FLEE|EAT|CHAT|LOOK_AROUND|FOLLOW|SOCIALIZE|BUILD","targetX":0.0,"targetY":64.0,"targetZ":0.0,"targetEntity":null,"chatMessage":null,"durationTicks":80,"urgency":0.5,"reason":"max 5 short words"}]}""";
+                  {"decisions":[{"botId":"...","state":"IDLE|WANDER|MOVE_TO|MINE|GATHER|ATTACK|FLEE|EAT|CHAT|LOOK_AROUND|FOLLOW|SOCIALIZE|BUILD","targetX":0,"targetY":64,"targetZ":0,"targetEntity":null,"targetCount":null,"chatMessage":null,"durationTicks":80,"urgency":"NORMAL","reason":"max 5 short words"}]}""";
 
         return String.format(Locale.ROOT, """
                 You are a Minecraft multiplayer bot strategic coordinator.
@@ -97,7 +104,7 @@ public final class AiBehaviorPromptBuilder {
                 Match each bot's action choice to its personality, equipmentSummary, biome, world, and context.
                 %s%sRespond strictly with valid JSON matching:
                 %s
-                Echo each bot's "botId" exactly. Keep targetX/Y/Z null unless state is MOVE_TO, MINE, GATHER, BUILD, or FLEE. Keep "reason" <= 5 short words, single-line JSON with no newlines or verbose prose.
+                Echo each bot's "botId" exactly. Use integer coordinates for targetX/Y/Z (keep null unless state is MOVE_TO, MINE, GATHER, BUILD, or FLEE). Set "urgency" to LOW|NORMAL|HIGH|CRITICAL. Set "targetEntity" to a player name or entity/mob type ("SHEEP", "COW", "ZOMBIE", etc.) and "targetCount" (integer or null) when targeting a quantity. Keep "reason" <= 5 short words, single-line JSON with no newlines or verbose prose.
                 """.trim(),
                 combat, gather, wander, socialize, flee, idle, chatGuidance, planningGuidance, responseSchemaHint);
     }
@@ -170,13 +177,23 @@ public final class AiBehaviorPromptBuilder {
 
         itemProps.add("state", buildStrategicStateSchema());
 
-        itemProps.add("targetX", schemaNullable("NUMBER"));
-        itemProps.add("targetY", schemaNullable("NUMBER"));
-        itemProps.add("targetZ", schemaNullable("NUMBER"));
+        itemProps.add("targetX", schemaNullable("INTEGER"));
+        itemProps.add("targetY", schemaNullable("INTEGER"));
+        itemProps.add("targetZ", schemaNullable("INTEGER"));
         itemProps.add("targetEntity", schemaNullable("STRING"));
+        itemProps.add("targetCount", schemaNullable("INTEGER"));
         itemProps.add("chatMessage", schemaNullable("STRING"));
         itemProps.add("durationTicks", schemaType("INTEGER"));
-        itemProps.add("urgency", schemaType("NUMBER"));
+
+        JsonObject urgencySchema = schemaType("STRING");
+        JsonArray urgencyEnum = new JsonArray();
+        urgencyEnum.add("LOW");
+        urgencyEnum.add("NORMAL");
+        urgencyEnum.add("HIGH");
+        urgencyEnum.add("CRITICAL");
+        urgencySchema.add("enum", urgencyEnum);
+        itemProps.add("urgency", urgencySchema);
+
         itemProps.add("reason", schemaType("STRING"));
 
         JsonObject goalTypeSchema = schemaNullable("STRING");
@@ -197,9 +214,9 @@ public final class AiBehaviorPromptBuilder {
 
         JsonObject stepProps = new JsonObject();
         stepProps.add("state", buildStrategicStateSchema());
-        stepProps.add("targetX", schemaNullable("NUMBER"));
-        stepProps.add("targetY", schemaNullable("NUMBER"));
-        stepProps.add("targetZ", schemaNullable("NUMBER"));
+        stepProps.add("targetX", schemaNullable("INTEGER"));
+        stepProps.add("targetY", schemaNullable("INTEGER"));
+        stepProps.add("targetZ", schemaNullable("INTEGER"));
         stepProps.add("targetEntity", schemaNullable("STRING"));
         stepProps.add("chatMessage", schemaNullable("STRING"));
         stepProps.add("durationTicks", schemaType("INTEGER"));

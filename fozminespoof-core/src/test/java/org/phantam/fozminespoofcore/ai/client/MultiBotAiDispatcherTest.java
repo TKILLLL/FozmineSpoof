@@ -18,7 +18,10 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
+import org.phantam.fozminespoofapi.model.FakePlayerData;
+import org.phantam.fozminespoofapi.utils.DebugLogger;
 import org.phantam.fozminespoofcore.ai.config.AiBehaviorConfig;
+import org.phantam.fozminespoofcore.manager.FakePlayerManager;
 import org.phantam.fozminespoofcore.ai.model.BatchDecisionRequest;
 import org.phantam.fozminespoofcore.ai.model.BatchDecisionResponse;
 import org.phantam.fozminespoofcore.ai.model.DecisionApplier;
@@ -44,6 +47,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
 import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -850,6 +856,282 @@ class MultiBotAiDispatcherTest {
         }
     }
 
+    @Test
+    @DisplayName("Filters dead, zero-health, and ineligible bots from collection, batch selection, and main-thread delivery")
+    void testDeadAndIneligibleBotsFilteredInSelectionAndDelivery() throws Exception {
+        AiBehaviorConfig config = writeConfig("""
+                enabled: true
+                api:
+                  provider: "GEMINI"
+                  api-key: "AIzaDeadFilterKey"
+                dispatcher:
+                  enabled: true
+                  min-decision-cooldown-ticks: 0
+                """);
+
+        UUID aliveId = UUID.randomUUID();
+        UUID deadFlagId = UUID.randomUUID();
+        UUID zeroHpId = UUID.randomUUID();
+        UUID ineligibleId = UUID.randomUUID();
+        UUID diesInFlightId = UUID.randomUUID();
+        UUID throwingHealthId = UUID.randomUUID();
+
+        Player aliveBot = mockBot(aliveId, "AliveBot", 20.0, 20, Material.IRON_SWORD);
+        Player deadFlagBot = mockBot(deadFlagId, "DeadFlagBot", 20.0, 20, Material.AIR);
+        when(deadFlagBot.isDead()).thenReturn(true);
+        Player zeroHpBot = mockBot(zeroHpId, "ZeroHpBot", 0.0, 20, Material.AIR);
+        Player ineligibleBot = mockBot(ineligibleId, "RespawnPendingBot", 20.0, 20, Material.AIR);
+        Player diesInFlightBot = mockBot(diesInFlightId, "DiesInFlightBot", 20.0, 20, Material.AIR);
+        Player throwingHealthBot = mockBot(throwingHealthId, "ThrowingHealthBot", 20.0, 20, Material.AIR);
+        when(throwingHealthBot.getHealth()).thenThrow(new IllegalStateException("mock health unavailable"));
+
+        // Verify collectOnlineBotPlayers excludes dead entities
+        FakePlayerManager fpm = mock(FakePlayerManager.class);
+        FakePlayerData dAlive = mock(FakePlayerData.class);
+        when(dAlive.getName()).thenReturn("AliveBot");
+        FakePlayerData dDead = mock(FakePlayerData.class);
+        when(dDead.getName()).thenReturn("DeadFlagBot");
+        when(fpm.getOnlineBotsData()).thenReturn(List.of(dAlive, dDead));
+        when(fpm.getOnlineBotEntity("AliveBot")).thenReturn(aliveBot);
+        when(fpm.getOnlineBotEntity("DeadFlagBot")).thenReturn(deadFlagBot);
+        var collected = MultiBotAiDispatcher.collectOnlineBotPlayers(fpm);
+        assertEquals(1, collected.size());
+        assertSame(aliveBot, collected.iterator().next());
+
+        CompletableFuture<BatchDecisionResponse> inFlightFuture = new CompletableFuture<>();
+        List<BatchDecisionRequest> capturedRequests = new ArrayList<>();
+        AiApiClient mockClient = mock(AiApiClient.class);
+        when(mockClient.isConfigured()).thenReturn(true);
+        when(mockClient.isRateLimited()).thenReturn(false);
+        when(mockClient.requestBatchDecisions(any())).thenAnswer(inv -> {
+            capturedRequests.add(inv.getArgument(0));
+            return inFlightFuture;
+        });
+
+        DecisionApplier applier = mock(DecisionApplier.class);
+        when(applier.getCurrentStrategicState(any())).thenReturn(StrategicState.IDLE);
+        when(applier.getCurrentReflexState(any())).thenReturn(ReflexState.NONE);
+
+        MultiBotAiDispatcher dispatcher = new MultiBotAiDispatcher(
+                config, mockClient, ServerBehaviorProfile::coldStartDefault, applier,
+                () -> List.of(aliveBot, deadFlagBot, zeroHpBot, ineligibleBot, diesInFlightBot, throwingHealthBot),
+                () -> "DAY", () -> "", Runnable::run, () -> 100L, silentLogger()
+        );
+        dispatcher.setBotEligibilityPredicate(id -> !ineligibleId.equals(id));
+
+        try {
+            dispatcher.markDirty(deadFlagBot, "DEAD_CHECK");
+            dispatcher.markDirty(zeroHpBot, "ZERO_HP_CHECK");
+            dispatcher.markDirty(ineligibleBot, "INELIGIBLE_CHECK");
+            dispatcher.markDirty(aliveBot, "ALIVE_CHECK");
+            dispatcher.markDirty(diesInFlightBot, "IN_FLIGHT_CHECK");
+            dispatcher.markDirty(throwingHealthBot, "THROWING_HEALTH_CHECK");
+
+            CompletableFuture<BatchDecisionResponse> cycleFuture = dispatcher.flushBatchCycle();
+            assertEquals(1, capturedRequests.size());
+            List<String> sentIds = capturedRequests.get(0).bots().stream()
+                    .map(BatchDecisionRequest.BotSnapshot::botId)
+                    .toList();
+            assertEquals(3, sentIds.size(), "Only alive, eligible bots (plus safe throwing-health mock) must enter batch");
+            assertTrue(sentIds.contains(aliveId.toString()));
+            assertTrue(sentIds.contains(diesInFlightId.toString()));
+            assertTrue(sentIds.contains(throwingHealthId.toString()));
+            assertFalse(sentIds.contains(deadFlagId.toString()));
+            assertFalse(sentIds.contains(zeroHpId.toString()));
+            assertFalse(sentIds.contains(ineligibleId.toString()));
+
+            // Bot dies while LLM request is in flight -> must be skipped at delivery
+            when(diesInFlightBot.isDead()).thenReturn(true);
+            inFlightFuture.complete(new BatchDecisionResponse(List.of(
+                    new BatchDecisionResponse.BotCommand(aliveId.toString(), StrategicState.WANDER, null, null, null, null, null, 60, 0.5, "ok"),
+                    new BatchDecisionResponse.BotCommand(diesInFlightId.toString(), StrategicState.MINE, null, null, null, null, null, 60, 0.5, "ok"),
+                    new BatchDecisionResponse.BotCommand(throwingHealthId.toString(), StrategicState.LOOK_AROUND, null, null, null, null, null, 40, 0.3, "ok")
+            )));
+
+            BatchDecisionResponse applied = cycleFuture.get(5, TimeUnit.SECONDS);
+            assertEquals(2, applied.decisions().size());
+            verify(applier, times(1)).applyStrategicDecision(eq(aliveBot), any());
+            verify(applier, times(1)).applyStrategicDecision(eq(throwingHealthBot), any());
+            verify(applier, never()).applyStrategicDecision(eq(diesInFlightBot), any());
+        } finally {
+            dispatcher.stop();
+        }
+    }
+
+    @Test
+    @DisplayName("Skips stale pre-interrupt response when urgent interrupt occurred after dispatchedTick while bot is in defensive/combat state")
+    void testStaleInFlightResponseSkippedAfterUrgentInterrupt() throws Exception {
+        AiBehaviorConfig config = writeConfig("""
+                enabled: true
+                api:
+                  provider: "GEMINI"
+                  api-key: "AIzaStaleGuardKey"
+                dispatcher:
+                  enabled: true
+                  min-decision-cooldown-ticks: 0
+                """);
+
+        UUID bot1Id = UUID.randomUUID();
+        UUID bot2Id = UUID.randomUUID();
+        Player bot1 = mockBot(bot1Id, "InterruptedBot", 20.0, 20, Material.IRON_SWORD);
+        Player bot2 = mockBot(bot2Id, "SafeBot", 20.0, 20, Material.IRON_PICKAXE);
+
+        CompletableFuture<BatchDecisionResponse> inFlightFuture = new CompletableFuture<>();
+        AiApiClient mockClient = mock(AiApiClient.class);
+        when(mockClient.isConfigured()).thenReturn(true);
+        when(mockClient.isRateLimited()).thenReturn(false);
+        when(mockClient.requestBatchDecisions(any())).thenReturn(inFlightFuture);
+
+        DecisionApplier applier = mock(DecisionApplier.class);
+        when(applier.getCurrentStrategicState(any())).thenReturn(StrategicState.IDLE);
+        when(applier.getCurrentReflexState(any())).thenReturn(ReflexState.NONE);
+
+        List<String> logs = new ArrayList<>();
+        DebugLogger.setDebugEnabled(true);
+        AtomicLong tickClock = new AtomicLong(100L);
+        MultiBotAiDispatcher dispatcher = new MultiBotAiDispatcher(
+                config, mockClient, ServerBehaviorProfile::coldStartDefault, applier,
+                () -> List.of(bot1, bot2), () -> "DAY", () -> "",
+                Runnable::run, tickClock::get, capturingAllLogger("stale-guard", logs)
+        );
+
+        try {
+            dispatcher.markDirty(bot1, "PERIODIC_REFRESH");
+            dispatcher.markDirty(bot2, "PERIODIC_REFRESH");
+            CompletableFuture<BatchDecisionResponse> cycleFuture = dispatcher.flushBatchCycle();
+
+            // Advance tick and simulate urgent interrupt on bot1 while HTTP call is still in flight
+            tickClock.set(105L);
+            dispatcher.markDirty(bot1, "DAMAGED");
+            when(applier.getCurrentStrategicState(bot1Id)).thenReturn(StrategicState.FLEE);
+            when(applier.getCurrentReflexState(bot1Id)).thenReturn(ReflexState.AMBUSHED);
+
+            // Stale response from dispatchedTick=100 arrives
+            tickClock.set(110L);
+            inFlightFuture.complete(new BatchDecisionResponse(List.of(
+                    new BatchDecisionResponse.BotCommand(bot1Id.toString(), StrategicState.WANDER, null, null, null, null, null, 80, 0.3, "stale wander"),
+                    new BatchDecisionResponse.BotCommand(bot2Id.toString(), StrategicState.MINE, null, null, null, null, null, 80, 0.5, "mine")
+            )));
+
+            BatchDecisionResponse applied = cycleFuture.get(5, TimeUnit.SECONDS);
+            assertEquals(1, applied.decisions().size());
+            assertEquals(bot2Id.toString(), applied.decisions().get(0).botId());
+            verify(applier, never()).applyStrategicDecision(eq(bot1), any());
+            verify(applier, times(1)).applyStrategicDecision(eq(bot2), argThat(c -> c.state() == StrategicState.MINE));
+            assertTrue(logs.stream().anyMatch(m -> m.contains("[AI-BEHAVIOR]") && m.contains("Skipped stale decision")),
+                    "Expected stale decision trace log, got: " + logs);
+        } finally {
+            DebugLogger.setDebugEnabled(false);
+            dispatcher.stop();
+        }
+    }
+
+    @Test
+    @DisplayName("Throttles repetitive skip debug logs across ticks and logs suppressed count on interval, state change, or clear")
+    void testSkipDebugLogThrottling() throws Exception {
+        AiBehaviorConfig config = writeConfig("""
+                enabled: true
+                api:
+                  provider: "GEMINI"
+                  api-key: "AIzaThrottleKey"
+                dispatcher:
+                  enabled: true
+                  min-decision-cooldown-ticks: 0
+                  periodic-refresh-ticks: 100
+                planning:
+                  enabled: true
+                """);
+
+        UUID bot1Id = UUID.randomUUID();
+        UUID bot2Id = UUID.randomUUID();
+        Player bot1 = mockBot(bot1Id, "BusyBot1", 20.0, 20, Material.OAK_PLANKS);
+        Player bot2 = mockBot(bot2Id, "BusyBot2", 20.0, 20, Material.OAK_PLANKS);
+
+        BotPlanController planController = new BotPlanController(config);
+        planController.enqueueSequence(bot1Id, List.of(
+                new BatchDecisionResponse.PlannedStep(StrategicState.BUILD, 0.0, 64.0, 0.0, null, null, 200, "build1")
+        ), true);
+
+        CompletableFuture<BatchDecisionResponse> heldFuture = new CompletableFuture<>();
+        AiApiClient mockClient = mock(AiApiClient.class);
+        when(mockClient.isConfigured()).thenReturn(true);
+        when(mockClient.isRateLimited()).thenReturn(false);
+        when(mockClient.requestBatchDecisions(any())).thenReturn(heldFuture);
+
+        DecisionApplier applier = mock(DecisionApplier.class);
+        when(applier.getCurrentStrategicState(any())).thenReturn(StrategicState.IDLE);
+        when(applier.getCurrentReflexState(any())).thenReturn(ReflexState.NONE);
+
+        List<String> logs = new ArrayList<>();
+        DebugLogger.setDebugEnabled(true);
+        AtomicLong tickClock = new AtomicLong(100L);
+        MultiBotAiDispatcher dispatcher = new MultiBotAiDispatcher(
+                config, mockClient, ServerBehaviorProfile::coldStartDefault, applier,
+                () -> List.of(bot1, bot2), () -> "DAY", () -> "",
+                Runnable::run, tickClock::get, capturingAllLogger("throttle-test", logs)
+        );
+        dispatcher.setPlanController(planController);
+
+        try {
+            // 1. Test in-flight batch skip throttling across repeated flushes within 300 ticks
+            dispatcher.flushBatchCycle(); // starts heldFuture (dispatches bot2)
+            assertTrue(dispatcher.isBatchInFlight());
+
+            tickClock.set(110L);
+            dispatcher.flushBatchCycle().get(5, TimeUnit.SECONDS); // logged
+            tickClock.set(120L);
+            dispatcher.flushBatchCycle().get(5, TimeUnit.SECONDS); // suppressed
+            tickClock.set(130L);
+            dispatcher.flushBatchCycle().get(5, TimeUnit.SECONDS); // suppressed
+            tickClock.set(420L); // >= 300 ticks later
+            dispatcher.flushBatchCycle().get(5, TimeUnit.SECONDS); // logged with suppressed=2
+
+            long inFlightSkipCount = logs.stream()
+                    .filter(m -> m.contains("Skipped batch flush because another batch is already in flight"))
+                    .count();
+            assertEquals(2, inFlightSkipCount, "Expected exactly 2 in-flight skip logs (initial + after 300 ticks): " + logs);
+            assertTrue(logs.stream().anyMatch(m -> m.contains("(suppressed=2)")),
+                    "Expected suppressed count on interval elapsed: " + logs);
+
+            // Suppress one more, then complete heldFuture -> clear message logs suppressed count
+            tickClock.set(430L);
+            dispatcher.flushBatchCycle().get(5, TimeUnit.SECONDS);
+            heldFuture.complete(new BatchDecisionResponse(List.of()));
+            assertTrue(logs.stream().anyMatch(m -> m.contains("In-flight batch skip cleared after suppressing 1 repeat log(s)")),
+                    "Expected clear log on in-flight completion: " + logs);
+
+            // 2. Test busy-plan skip & batch cycle skip throttling when all bots are busy
+            logs.clear();
+            planController.enqueueSequence(bot2Id, List.of(
+                    new BatchDecisionResponse.PlannedStep(StrategicState.BUILD, 0.0, 64.0, 0.0, null, null, 200, "build2")
+            ), true);
+
+            tickClock.set(500L);
+            dispatcher.flushBatchCycle().get(5, TimeUnit.SECONDS); // logs busy=2 and batch cycle skipped
+            tickClock.set(520L);
+            dispatcher.flushBatchCycle().get(5, TimeUnit.SECONDS); // suppressed
+            tickClock.set(540L);
+            dispatcher.flushBatchCycle().get(5, TimeUnit.SECONDS); // suppressed
+            tickClock.set(800L); // +300 ticks -> logs again with suppressed=2
+            dispatcher.flushBatchCycle().get(5, TimeUnit.SECONDS);
+
+            long busyLogs = logs.stream().filter(m -> m.contains("Skipped 2 busy-plan bot(s)")).count();
+            long cycleLogs = logs.stream().filter(m -> m.contains("Batch cycle skipped")).count();
+            assertEquals(2, busyLogs, "Expected 2 busy-plan skip logs across 300-tick window: " + logs);
+            assertEquals(2, cycleLogs, "Expected 2 batch cycle skip logs across 300-tick window: " + logs);
+
+            // State/count change (bot1 finishes plan -> busy=1) logs immediately without waiting 300 ticks
+            planController.pollNextStep(bot1Id);
+            tickClock.set(820L);
+            dispatcher.flushBatchCycle().get(5, TimeUnit.SECONDS);
+            assertTrue(logs.stream().anyMatch(m -> m.contains("Skipped 1 busy-plan bot(s)")),
+                    "Expected immediate log on busy-plan count change: " + logs);
+        } finally {
+            DebugLogger.setDebugEnabled(false);
+            dispatcher.stop();
+        }
+    }
+
     private AiBehaviorConfig writeConfig(String yaml) throws Exception {
         Files.writeString(tempDir.resolve("ai-behavior.yml"), yaml);
         return new AiBehaviorConfig(tempDir.toFile(), silentLogger(), null);
@@ -893,6 +1175,25 @@ class MultiBotAiDispatcherTest {
     private static Logger silentLogger() {
         Logger logger = Logger.getLogger("MultiBotAiDispatcherTest-" + UUID.randomUUID());
         logger.setUseParentHandlers(false);
+        return logger;
+    }
+
+    private static Logger capturingAllLogger(String name, List<String> logs) {
+        Logger logger = Logger.getLogger("MultiBotAiDispatcherTest-" + name + "-" + UUID.randomUUID());
+        logger.setUseParentHandlers(false);
+        logger.setLevel(Level.ALL);
+        logger.addHandler(new Handler() {
+            @Override
+            public void publish(LogRecord record) {
+                logs.add(record.getMessage());
+            }
+
+            @Override
+            public void flush() {}
+
+            @Override
+            public void close() {}
+        });
         return logger;
     }
 }

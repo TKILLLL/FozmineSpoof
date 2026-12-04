@@ -204,6 +204,82 @@ class BatchDecisionResponseTest {
         );
         assertEquals("BUILD_SHELTER", fullCmd.goalType());
         assertNull(fullCmd.blueprintId());
+        assertEquals(0, fullCmd.targetCount());
         assertEquals(1, fullCmd.sequence().size());
+
+        BatchDecisionResponse.BotCommand fourteenArgCmd = new BatchDecisionResponse.BotCommand(
+                "bot-4",
+                StrategicState.GATHER,
+                10.0, 64.0, -5.0, "OAK_LOG", null,
+                120, 0.7, "chop logs",
+                List.of(), null, null, -3
+        );
+        assertEquals(0, fourteenArgCmd.targetCount());
+    }
+
+    @Test
+    @DisplayName("Parses enum and numeric urgency, targetCount, and recovers trailing complete-structured object")
+    void testEnumUrgencyTargetCountAndTrailingPartialRecovery() {
+        String json = """
+                {
+                  "decisions": [
+                    {"botId":"b1","state":"IDLE","durationTicks":40,"urgency":"LOW","targetCount":5,"reason":"low"},
+                    {"botId":"b2","state":"WANDER","durationTicks":40,"urgency":"normal","target_count":12,"reason":"normal"},
+                    {"botId":"b3","state":"MINE","durationTicks":40,"urgency":"MEDIUM","targetCount":-4,"reason":"medium"},
+                    {"botId":"b4","state":"GATHER","durationTicks":40,"urgency":"HIGH","reason":"high"},
+                    {"botId":"b5","state":"FLEE","durationTicks":40,"urgency":"critical","reason":"crit"},
+                    {"botId":"b6","state":"ATTACK","durationTicks":40,"urgency":80,"reason":"pct"},
+                    {"botId":"b7","state":"EAT","durationTicks":40,"urgency":150,"reason":"pct_clamp"},
+                    {"botId":"b8","state":"CHAT","durationTicks":40,"urgency":0.35,"reason":"unit"}
+                  ]
+                }
+                """;
+        BatchDecisionResponse resp = BatchDecisionResponse.parseLenient(json);
+        assertEquals(8, resp.decisions().size());
+        assertEquals(0.25, resp.decisions().get(0).urgency(), 1e-6);
+        assertEquals(5, resp.decisions().get(0).targetCount());
+        assertEquals(0.5, resp.decisions().get(1).urgency(), 1e-6);
+        assertEquals(12, resp.decisions().get(1).targetCount());
+        assertEquals(0.5, resp.decisions().get(2).urgency(), 1e-6);
+        assertEquals(0, resp.decisions().get(2).targetCount());
+        assertEquals(0.8, resp.decisions().get(3).urgency(), 1e-6);
+        assertEquals(1.0, resp.decisions().get(4).urgency(), 1e-6);
+        assertEquals(0.8, resp.decisions().get(5).urgency(), 1e-6);
+        assertEquals(1.0, resp.decisions().get(6).urgency(), 1e-6);
+        assertEquals(0.35, resp.decisions().get(7).urgency(), 1e-6);
+
+        // Trailing incomplete object with complete fields up to truncation should recover
+        String trailingCompleteFields = """
+                {"decisions":[
+                  {"botId":"Bot1","state":"WANDER","durationTicks":60,"urgency":"LOW","reason":"roam"},
+                  {"botId":"Bot2","state":"GATHER","targetEntity":"SHEEP","targetCount":6,"durationTicks":120,"urgency":"HIGH","reason":"wool"
+                """;
+        BatchDecisionResponse recovered = BatchDecisionResponse.parseLenient(trailingCompleteFields);
+        assertEquals(2, recovered.decisions().size());
+        assertEquals("Bot1", recovered.decisions().get(0).botId());
+        assertEquals("Bot2", recovered.decisions().get(1).botId());
+        assertEquals("SHEEP", recovered.decisions().get(1).targetEntity());
+        assertEquals(6, recovered.decisions().get(1).targetCount());
+        assertEquals(0.8, recovered.decisions().get(1).urgency(), 1e-6);
+
+        // Trailing object with nested unclosed sequence array and trailing comma should also recover safely
+        String trailingWithNestedSeq = """
+                {"decisions":[
+                  {"botId":"Bot3","state":"BUILD","durationTicks":100,"urgency":"NORMAL","sequence":[{"state":"GATHER","durationTicks":80}
+                """;
+        BatchDecisionResponse recoveredNested = BatchDecisionResponse.parseLenient(trailingWithNestedSeq);
+        assertEquals(1, recoveredNested.decisions().size());
+        assertEquals("Bot3", recoveredNested.decisions().get(0).botId());
+        assertEquals(1, recoveredNested.decisions().get(0).sequence().size());
+
+        // Malformed trailing property value never throws and safely drops only the broken trailing entry
+        String malformedTrailing = """
+                {"decisions":[
+                  {"botId":"BotOk","state":"IDLE","durationTicks":40},
+                  {"botId":"BotBroken","state":
+                """;
+        BatchDecisionResponse safeMalformed = BatchDecisionResponse.parseLenient(malformedTrailing);
+        assertEquals(1, safeMalformed.decisions().size());
+        assertEquals("BotOk", safeMalformed.decisions().get(0).botId());
     }
 }

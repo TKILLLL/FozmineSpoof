@@ -8,8 +8,11 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.List;
+import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -133,6 +136,7 @@ public record BatchDecisionResponse(List<BotCommand> decisions) {
         boolean escaped = false;
         int braceDepth = 0;
         int objStart = -1;
+        Deque<Character> openDelimiters = new ArrayDeque<>();
 
         for (int i = arrContentStart; i < text.length(); i++) {
             char ch = text.charAt(i);
@@ -151,10 +155,15 @@ public record BatchDecisionResponse(List<BotCommand> decisions) {
             } else if (ch == '{') {
                 if (braceDepth == 0) {
                     objStart = i;
+                    openDelimiters.clear();
                 }
+                openDelimiters.push('{');
                 braceDepth++;
             } else if (ch == '}') {
                 if (braceDepth > 0) {
+                    if (!openDelimiters.isEmpty() && openDelimiters.peek() == '{') {
+                        openDelimiters.pop();
+                    }
                     braceDepth--;
                     if (braceDepth == 0 && objStart >= 0) {
                         JsonElement el = tryParseJson(text.substring(objStart, i + 1));
@@ -165,10 +174,43 @@ public record BatchDecisionResponse(List<BotCommand> decisions) {
                             }
                         }
                         objStart = -1;
+                        openDelimiters.clear();
                     }
                 }
-            } else if (ch == ']' && braceDepth == 0) {
-                break;
+            } else if (ch == '[' && braceDepth > 0) {
+                openDelimiters.push('[');
+            } else if (ch == ']') {
+                if (braceDepth == 0) {
+                    break;
+                }
+                if (!openDelimiters.isEmpty() && openDelimiters.peek() == '[') {
+                    openDelimiters.pop();
+                }
+            }
+        }
+
+        if (objStart >= 0 && braceDepth > 0 && !inString && !openDelimiters.isEmpty()) {
+            try {
+                String tail = text.substring(objStart).trim();
+                if (tail.endsWith(",")) {
+                    tail = tail.substring(0, tail.length() - 1).trim();
+                }
+                if (!tail.isEmpty()) {
+                    StringBuilder closed = new StringBuilder(tail.length() + openDelimiters.size());
+                    closed.append(tail);
+                    for (Character open : openDelimiters) {
+                        closed.append(open == '{' ? '}' : ']');
+                    }
+                    JsonElement el = tryParseJson(closed.toString());
+                    if (el != null && el.isJsonObject()) {
+                        BotCommand cmd = parseBotCommand(el.getAsJsonObject());
+                        if (cmd != null && !cmd.botId().isEmpty()) {
+                            recovered.add(cmd);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+                // Best-effort trailing object recovery must never throw
             }
         }
         return recovered;
@@ -215,11 +257,12 @@ public record BatchDecisionResponse(List<BotCommand> decisions) {
         String targetEntity = getString(obj, "targetEntity", "target_entity");
         String chatMessage = getString(obj, "chatMessage", "chat_message");
         int durationTicks = getInt(obj, 0, "durationTicks", "duration_ticks");
-        double urgency = getDouble(obj, 0.5, "urgency");
+        double urgency = parseUrgency(obj, 0.5);
         String reason = getString(obj, "reason");
         List<PlannedStep> sequence = parseSequence(obj.get("sequence"));
         String goalType = getString(obj, "goalType", "goal_type");
         String blueprintId = getString(obj, "blueprintId", "blueprint_id");
+        int targetCount = Math.max(0, getInt(obj, 0, "targetCount", "target_count"));
 
         return new BotCommand(
                 botId,
@@ -234,7 +277,8 @@ public record BatchDecisionResponse(List<BotCommand> decisions) {
                 reason,
                 sequence,
                 goalType,
-                blueprintId
+                blueprintId,
+                targetCount
         );
     }
 
@@ -307,17 +351,44 @@ public record BatchDecisionResponse(List<BotCommand> decisions) {
         return fallback;
     }
 
-    private static double getDouble(JsonObject obj, double fallback, String... keys) {
-        for (String key : keys) {
-            JsonElement el = obj.get(key);
-            if (el != null && el.isJsonPrimitive() && el.getAsJsonPrimitive().isNumber()) {
-                double val = el.getAsDouble();
-                if (Double.isFinite(val)) {
-                    return val;
+    private static double parseUrgency(JsonObject obj, double fallback) {
+        JsonElement el = obj.get("urgency");
+        if (el == null || el.isJsonNull() || !el.isJsonPrimitive()) {
+            return fallback;
+        }
+        var prim = el.getAsJsonPrimitive();
+        if (prim.isNumber()) {
+            return normalizeNumericUrgency(prim.getAsDouble(), fallback);
+        }
+        if (prim.isString()) {
+            String raw = prim.getAsString().trim().toUpperCase(Locale.ROOT);
+            return switch (raw) {
+                case "LOW" -> 0.25;
+                case "NORMAL", "MEDIUM" -> 0.5;
+                case "HIGH" -> 0.8;
+                case "CRITICAL" -> 1.0;
+                default -> {
+                    try {
+                        yield normalizeNumericUrgency(Double.parseDouble(raw), fallback);
+                    } catch (NumberFormatException ignored) {
+                        yield fallback;
+                    }
                 }
-            }
+            };
         }
         return fallback;
+    }
+
+    private static double normalizeNumericUrgency(double val, double fallback) {
+        if (!Double.isFinite(val)) {
+            return fallback;
+        }
+        if (val < 0.0) {
+            return 0.0;
+        }
+        // Values > 2.0 are treated as 0..100 percentages; 1.0..2.0 clamps cleanly to 1.0.
+        double normalized = (val > 2.0) ? (val / 100.0) : val;
+        return Math.max(0.0, Math.min(1.0, normalized));
     }
 
     /**
@@ -381,7 +452,8 @@ public record BatchDecisionResponse(List<BotCommand> decisions) {
             String reason,
             List<PlannedStep> sequence,
             String goalType,
-            String blueprintId
+            String blueprintId,
+            int targetCount
     ) {
         public BotCommand {
             botId = (botId != null) ? botId.trim() : "";
@@ -397,6 +469,38 @@ public record BatchDecisionResponse(List<BotCommand> decisions) {
             sequence = (sequence != null) ? List.copyOf(sequence) : List.of();
             goalType = (goalType != null && !goalType.isBlank()) ? goalType.trim() : null;
             blueprintId = (blueprintId != null && !blueprintId.isBlank()) ? blueprintId.trim() : null;
+            targetCount = Math.max(0, targetCount);
+        }
+
+        public BotCommand(
+                String botId,
+                StrategicState state,
+                Double targetX,
+                Double targetY,
+                Double targetZ,
+                String targetEntity,
+                String chatMessage,
+                int durationTicks,
+                double urgency,
+                String reason,
+                List<PlannedStep> sequence,
+                String goalType,
+                String blueprintId
+        ) {
+            this(botId,
+                    state,
+                    targetX,
+                    targetY,
+                    targetZ,
+                    targetEntity,
+                    chatMessage,
+                    durationTicks,
+                    urgency,
+                    reason,
+                    sequence,
+                    goalType,
+                    blueprintId,
+                    0);
         }
 
         public BotCommand(
@@ -423,7 +527,8 @@ public record BatchDecisionResponse(List<BotCommand> decisions) {
                     reason,
                     List.of(),
                     null,
-                    null);
+                    null,
+                    0);
         }
 
         public BotCommand(
@@ -450,7 +555,8 @@ public record BatchDecisionResponse(List<BotCommand> decisions) {
                     reason,
                     List.of(),
                     null,
-                    null);
+                    null,
+                    0);
         }
     }
 }

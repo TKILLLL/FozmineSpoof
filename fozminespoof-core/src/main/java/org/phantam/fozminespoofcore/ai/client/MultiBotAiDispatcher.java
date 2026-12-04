@@ -46,6 +46,7 @@ import java.util.function.BiPredicate;
 import java.util.function.DoubleSupplier;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -61,6 +62,7 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
 
     private static final double ENTITY_SCAN_RADIUS = 16.0;
     private static final double ENTITY_SCAN_VERTICAL = 8.0;
+    private static final long SKIP_LOG_THROTTLE_TICKS = 300L;
 
     /**
      * Decoupled persona descriptor supplied for each bot snapshot without coupling {@code ai.client}
@@ -122,9 +124,14 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
     private volatile Function<Player, BotPersonaInfo> personaProvider;
     private volatile BiPredicate<Player, String> chatInterceptor;
     private volatile BotPlanController planController;
+    private volatile Predicate<UUID> botEligibilityPredicate = uuid -> true;
 
     private final ConcurrentHashMap<UUID, DirtyEntry> dirtyQueue = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, Long> lastDecisionTickByBot = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<UUID, Long> lastUrgentInterruptTickByBot = new ConcurrentHashMap<>();
+    private final SkipLogThrottle inFlightSkipThrottle = new SkipLogThrottle();
+    private final SkipLogThrottle busyPlanSkipThrottle = new SkipLogThrottle();
+    private final SkipLogThrottle batchCycleSkipThrottle = new SkipLogThrottle();
     private final Object chatGateLock = new Object();
     private final Map<UUID, Long> lastChatMsByBot = new HashMap<>();
     private long lastGlobalChatMs = Long.MIN_VALUE;
@@ -303,6 +310,10 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
         return planController;
     }
 
+    public void setBotEligibilityPredicate(Predicate<UUID> botEligibilityPredicate) {
+        this.botEligibilityPredicate = (botEligibilityPredicate != null) ? botEligibilityPredicate : uuid -> true;
+    }
+
     /**
      * Starts the main-thread periodic flush task at {@code flushIntervalTicks}.
      */
@@ -329,6 +340,10 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
         }
         dirtyQueue.clear();
         lastDecisionTickByBot.clear();
+        lastUrgentInterruptTickByBot.clear();
+        inFlightSkipThrottle.reset();
+        busyPlanSkipThrottle.reset();
+        batchCycleSkipThrottle.reset();
         synchronized (chatGateLock) {
             lastChatMsByBot.clear();
             lastGlobalChatMs = Long.MIN_VALUE;
@@ -347,6 +362,9 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
         }
         String normalizedReason = (reason != null && !reason.isBlank()) ? reason.trim() : "DIRTY";
         long nowTick = tickSupplier.getAsLong();
+        if (isUrgentInterruptReason(normalizedReason)) {
+            lastUrgentInterruptTickByBot.merge(botId, nowTick, Math::max);
+        }
         dirtyQueue.compute(botId, (id, existing) -> {
             if (existing == null) {
                 return new DirtyEntry(id, normalizedReason, nowTick);
@@ -368,6 +386,7 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
         }
         dirtyQueue.remove(botId);
         lastDecisionTickByBot.remove(botId);
+        lastUrgentInterruptTickByBot.remove(botId);
         synchronized (chatGateLock) {
             lastChatMsByBot.remove(botId);
         }
@@ -420,14 +439,22 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
 
     private void dispatchBatchInternal(boolean bypassCooldown, CompletableFuture<BatchDecisionResponse> completionOut) {
         if (!batchInFlight.compareAndSet(false, true)) {
-            AiDebugTracer.trace(AiDebugTracer.Category.BEHAVIOR, logger,
-                    "Skipped batch flush because another batch is already in flight");
+            long nowTick = tickSupplier.getAsLong();
+            inFlightSkipThrottle.logOrSuppress(
+                    AiDebugTracer.Category.BEHAVIOR,
+                    logger,
+                    nowTick,
+                    "IN_FLIGHT",
+                    "Skipped batch flush because another batch is already in flight"
+            );
             completionOut.complete(new BatchDecisionResponse(List.of()));
             return;
         }
 
         try {
             long currentTick = tickSupplier.getAsLong();
+            inFlightSkipThrottle.flushCleared(
+                    AiDebugTracer.Category.BEHAVIOR, logger, currentTick, "In-flight batch skip");
             int maxPerBatch = Math.max(1, config.getMaxBotsPerBatch());
             int cooldownTicks = Math.max(0, config.getMinDecisionCooldownTicks());
             int periodicRefreshTicks = Math.max(1, config.getPeriodicRefreshTicks());
@@ -445,7 +472,7 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
                 if (bot == null || bot.getUniqueId() == null) {
                     continue;
                 }
-                if (isBotInActiveWorld(bot)) {
+                if (isBotAliveAndEligible(bot) && isBotInActiveWorld(bot)) {
                     activeByUuid.put(bot.getUniqueId(), bot);
                     eligibleWorldBots.add(bot);
                 }
@@ -521,21 +548,41 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
 
             int busyPlanSkippedCount = busyPlanSkippedBots.size();
             if (busyPlanSkippedCount > 0) {
-                AiDebugTracer.trace(AiDebugTracer.Category.PLAN, logger,
-                        "Skipped %d busy-plan bot(s) with pending sequence/goal (tick=%d)",
-                        busyPlanSkippedCount, currentTick);
+                busyPlanSkipThrottle.logOrSuppress(
+                        AiDebugTracer.Category.PLAN,
+                        logger,
+                        currentTick,
+                        "busy=" + busyPlanSkippedCount,
+                        String.format(Locale.ROOT,
+                                "Skipped %d busy-plan bot(s) with pending sequence/goal (tick=%d)",
+                                busyPlanSkippedCount, currentTick)
+                );
+            } else {
+                busyPlanSkipThrottle.flushCleared(
+                        AiDebugTracer.Category.PLAN, logger, currentTick, "Busy-plan skip");
             }
 
             if (selected.isEmpty()) {
                 if (cooldownSkippedCount > 0 || busyPlanSkippedCount > 0) {
-                    AiDebugTracer.trace(AiDebugTracer.Category.BEHAVIOR, logger,
-                            "Batch cycle skipped (cooldownSkipped=%d, busyPlanSkipped=%d, tick=%d)",
-                            cooldownSkippedCount, busyPlanSkippedCount, currentTick);
+                    batchCycleSkipThrottle.logOrSuppress(
+                            AiDebugTracer.Category.BEHAVIOR,
+                            logger,
+                            currentTick,
+                            "cd=" + cooldownSkippedCount + ",busy=" + busyPlanSkippedCount,
+                            String.format(Locale.ROOT,
+                                    "Batch cycle skipped (cooldownSkipped=%d, busyPlanSkipped=%d, tick=%d)",
+                                    cooldownSkippedCount, busyPlanSkippedCount, currentTick)
+                    );
+                } else {
+                    batchCycleSkipThrottle.flushCleared(
+                            AiDebugTracer.Category.BEHAVIOR, logger, currentTick, "Batch cycle skip");
                 }
                 batchInFlight.set(false);
                 completionOut.complete(new BatchDecisionResponse(List.of()));
                 return;
             }
+            batchCycleSkipThrottle.flushCleared(
+                    AiDebugTracer.Category.BEHAVIOR, logger, currentTick, "Batch cycle skip");
 
             ServerBehaviorProfile profile = safeProfile();
             String worldTimePhase = safeNonBlank(worldTimePhaseSupplier.get(), "DAY");
@@ -629,9 +676,24 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
                                     AiDebugTracer.truncate(cmd.botId(), 36));
                             continue;
                         }
+                        if (!isBotAliveAndEligible(target)) {
+                            AiDebugTracer.trace(AiDebugTracer.Category.BEHAVIOR, logger,
+                                    "Skipped decision delivery for dead/ineligible bot=%s",
+                                    safeBotName(target));
+                            continue;
+                        }
+                        UUID targetId = target.getUniqueId();
+                        long lastUrgentTick = lastUrgentInterruptTickByBot.getOrDefault(targetId, Long.MIN_VALUE);
+                        if (lastUrgentTick > dispatchedTick && isExecutingDefensiveOrCombatState(targetId)) {
+                            AiDebugTracer.trace(AiDebugTracer.Category.BEHAVIOR, logger,
+                                    "Skipped stale decision for %s (dispatchedTick=%d < urgentInterruptTick=%d, state=%s, reflex=%s)",
+                                    safeBotName(target), dispatchedTick, lastUrgentTick,
+                                    safeStrategicState(targetId), safeReflexState(targetId));
+                            continue;
+                        }
                         BatchDecisionResponse.BotCommand effectiveCmd = applyChatGuardsAndDelegation(
                                 target, cmd, chatSnippet);
-                        lastDecisionTickByBot.put(target.getUniqueId(), applyTick);
+                        lastDecisionTickByBot.put(targetId, applyTick);
                         decisionApplier.applyStrategicDecision(target, effectiveCmd);
                         appliedCommands.add(effectiveCmd);
                         AiDebugTracer.trace(AiDebugTracer.Category.BEHAVIOR, logger,
@@ -647,6 +709,11 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
                             + t.getMessage(), t);
                 } finally {
                     batchInFlight.set(false);
+                    if (inFlightSkipThrottle.hasSuppressed()) {
+                        long clearTick = Math.max(dispatchedTick, tickSupplier.getAsLong());
+                        inFlightSkipThrottle.flushCleared(
+                                AiDebugTracer.Category.BEHAVIOR, logger, clearTick, "In-flight batch skip");
+                    }
                     completionOut.complete(new BatchDecisionResponse(appliedCommands));
                 }
             });
@@ -756,7 +823,8 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
                 nextReason,
                 cmd.sequence(),
                 cmd.goalType(),
-                cmd.blueprintId()
+                cmd.blueprintId(),
+                cmd.targetCount()
         );
     }
 
@@ -1248,7 +1316,7 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
 
     private record SelectedBot(Player bot, String reason) {}
 
-    private static Collection<Player> collectOnlineBotPlayers(FakePlayerManager fakePlayerManager) {
+    static Collection<Player> collectOnlineBotPlayers(FakePlayerManager fakePlayerManager) {
         if (fakePlayerManager == null) {
             return List.of();
         }
@@ -1262,7 +1330,7 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
                 continue;
             }
             Player entity = fakePlayerManager.getOnlineBotEntity(data.getName());
-            if (entity != null && entity.isOnline()) {
+            if (entity != null && entity.isOnline() && !isBotDeadSafe(entity)) {
                 players.add(entity);
             }
         }
@@ -1337,6 +1405,123 @@ public class MultiBotAiDispatcher implements DirtyBotNotifier {
 
     private static String safeTrim(String val) {
         return val != null ? val.trim() : "";
+    }
+
+    private boolean isBotAliveAndEligible(Player bot) {
+        if (bot == null || bot.getUniqueId() == null) {
+            return false;
+        }
+        if (isBotDeadSafe(bot)) {
+            return false;
+        }
+        try {
+            if (bot.getHealth() <= 0.0) {
+                return false;
+            }
+        } catch (Throwable ignored) {
+            // Partial test mocks may throw from getHealth(); treat as alive unless isDead() is true.
+        }
+        Predicate<UUID> predicate = this.botEligibilityPredicate;
+        if (predicate != null) {
+            try {
+                if (!predicate.test(bot.getUniqueId())) {
+                    return false;
+                }
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isBotDeadSafe(Player bot) {
+        try {
+            return bot.isDead();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private boolean isExecutingDefensiveOrCombatState(UUID botId) {
+        StrategicState strategic = safeStrategicState(botId);
+        if (strategic == StrategicState.FLEE
+                || strategic == StrategicState.EAT
+                || strategic == StrategicState.ATTACK) {
+            return true;
+        }
+        ReflexState reflex = safeReflexState(botId);
+        return reflex == ReflexState.AMBUSHED || reflex == ReflexState.LOW_HEALTH_RETREAT;
+    }
+
+    private StrategicState safeStrategicState(UUID botId) {
+        try {
+            StrategicState state = decisionApplier.getCurrentStrategicState(botId);
+            return state != null ? state : StrategicState.IDLE;
+        } catch (Throwable ignored) {
+            return StrategicState.IDLE;
+        }
+    }
+
+    private ReflexState safeReflexState(UUID botId) {
+        try {
+            ReflexState reflex = decisionApplier.getCurrentReflexState(botId);
+            return reflex != null ? reflex : ReflexState.NONE;
+        } catch (Throwable ignored) {
+            return ReflexState.NONE;
+        }
+    }
+
+    private static final class SkipLogThrottle {
+        private long lastLoggedTick = Long.MIN_VALUE;
+        private String lastSignature = null;
+        private int suppressedCount = 0;
+
+        synchronized void logOrSuppress(AiDebugTracer.Category category,
+                                        Logger logger,
+                                        long currentTick,
+                                        String signature,
+                                        String message) {
+            if (!AiDebugTracer.isEnabled()) {
+                return;
+            }
+            boolean stateChanged = !Objects.equals(lastSignature, signature);
+            boolean intervalElapsed = (lastLoggedTick == Long.MIN_VALUE)
+                    || (currentTick - lastLoggedTick >= SKIP_LOG_THROTTLE_TICKS);
+            if (stateChanged || intervalElapsed) {
+                String finalMsg = (suppressedCount > 0)
+                        ? message + " (suppressed=" + suppressedCount + ")"
+                        : message;
+                AiDebugTracer.trace(category, logger, "%s", finalMsg);
+                lastLoggedTick = currentTick;
+                lastSignature = signature;
+                suppressedCount = 0;
+            } else {
+                suppressedCount++;
+            }
+        }
+
+        synchronized void flushCleared(AiDebugTracer.Category category,
+                                       Logger logger,
+                                       long currentTick,
+                                       String clearLabel) {
+            if (suppressedCount > 0 && AiDebugTracer.isEnabled()) {
+                AiDebugTracer.trace(category, logger,
+                        "%s cleared after suppressing %d repeat log(s) (tick=%d)",
+                        clearLabel, suppressedCount, currentTick);
+            }
+            suppressedCount = 0;
+            lastSignature = null;
+        }
+
+        synchronized boolean hasSuppressed() {
+            return suppressedCount > 0;
+        }
+
+        synchronized void reset() {
+            lastLoggedTick = Long.MIN_VALUE;
+            lastSignature = null;
+            suppressedCount = 0;
+        }
     }
 
     boolean isBatchInFlight() {

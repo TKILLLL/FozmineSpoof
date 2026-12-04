@@ -1,6 +1,7 @@
 package org.phantam.fozminespoofcore.ai.client;
 
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import org.junit.jupiter.api.DisplayName;
@@ -253,5 +254,69 @@ class AiBehaviorPromptBuilderTest {
         assertTrue(stepProps.has("state"));
         assertTrue(stepProps.has("durationTicks"));
         assertTrue(stepProps.has("reason"));
+    }
+
+    @Test
+    @DisplayName("BatchDecisionResponseSchema eliminates all NUMBER types and uses integer coords, targetCount, and bounded urgency enum")
+    void testBatchSchemaHasZeroNumberTypesAndPromptGuidesNewFields() {
+        JsonObject batchSchema = AiBehaviorPromptBuilder.buildBatchDecisionResponseSchema();
+        assertNoNumberTypesRecursively(batchSchema, "responseSchema");
+
+        JsonObject itemProps = batchSchema.getAsJsonObject("properties")
+                .getAsJsonObject("decisions")
+                .getAsJsonObject("items")
+                .getAsJsonObject("properties");
+
+        for (String coord : List.of("targetX", "targetY", "targetZ")) {
+            JsonObject coordSchema = itemProps.getAsJsonObject(coord);
+            assertEquals("INTEGER", coordSchema.get("type").getAsString());
+            assertTrue(coordSchema.get("nullable").getAsBoolean());
+        }
+        JsonObject targetCountSchema = itemProps.getAsJsonObject("targetCount");
+        assertEquals("INTEGER", targetCountSchema.get("type").getAsString());
+        assertTrue(targetCountSchema.get("nullable").getAsBoolean());
+
+        JsonObject urgencySchema = itemProps.getAsJsonObject("urgency");
+        assertEquals("STRING", urgencySchema.get("type").getAsString());
+        Set<String> urgencyEnum = new HashSet<>();
+        urgencySchema.getAsJsonArray("enum").forEach(el -> urgencyEnum.add(el.getAsString()));
+        assertEquals(Set.of("LOW", "NORMAL", "HIGH", "CRITICAL"), urgencyEnum);
+
+        JsonObject stepProps = itemProps.getAsJsonObject("sequence")
+                .getAsJsonObject("items")
+                .getAsJsonObject("properties");
+        for (String coord : List.of("targetX", "targetY", "targetZ")) {
+            JsonObject stepCoordSchema = stepProps.getAsJsonObject(coord);
+            assertEquals("INTEGER", stepCoordSchema.get("type").getAsString());
+            assertTrue(stepCoordSchema.get("nullable").getAsBoolean());
+        }
+
+        String sysPrompt = AiBehaviorPromptBuilder.buildBatchDecisionSystemPrompt(null);
+        assertTrue(sysPrompt.contains("LOW|NORMAL|HIGH|CRITICAL"));
+        assertTrue(sysPrompt.contains("targetEntity"));
+        assertTrue(sysPrompt.contains("targetCount"));
+        assertTrue(sysPrompt.contains("goalType"));
+        assertTrue(sysPrompt.contains("integer"));
+    }
+
+    private static void assertNoNumberTypesRecursively(JsonElement element, String path) {
+        if (element == null || element.isJsonNull()) {
+            return;
+        }
+        if (element.isJsonObject()) {
+            JsonObject obj = element.getAsJsonObject();
+            if (obj.has("type") && obj.get("type").isJsonPrimitive()) {
+                assertNotEquals("NUMBER", obj.get("type").getAsString(),
+                        "Found forbidden NUMBER type at " + path);
+            }
+            for (String key : obj.keySet()) {
+                assertNoNumberTypesRecursively(obj.get(key), path + "." + key);
+            }
+        } else if (element.isJsonArray()) {
+            JsonArray arr = element.getAsJsonArray();
+            for (int i = 0; i < arr.size(); i++) {
+                assertNoNumberTypesRecursively(arr.get(i), path + "[" + i + "]");
+            }
+        }
     }
 }
